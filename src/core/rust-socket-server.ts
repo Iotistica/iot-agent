@@ -1,12 +1,14 @@
 import * as path from "path";
 import type { DeviceDataPoint, SocketOutput, Logger } from "../plugins/types.js";
 import type { ISocketServer } from "./socket-server.js";
+import { getDatabasePath } from "../db/db-path.js";
 
 interface NativeIpcBinding {
 	NativeIpcServer: new (
 		socketPath: string,
 		delimiter: string,
 		label?: string,
+		databasePath?: string,
 	) => NativeIpcInstance;
 }
 
@@ -26,11 +28,9 @@ let nativeBinding: NativeIpcBinding | null = null;
 
 function loadNativeBinding(): NativeIpcBinding {
 	if (nativeBinding) return nativeBinding;
-
 	const candidates = [
 		path.join(__dirname, "..", "..", "modules", "ipc", "ipc.node"),
 	];
-
 	for (const candidate of candidates) {
 		try {
 			// eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -40,10 +40,7 @@ function loadNativeBinding(): NativeIpcBinding {
 			continue;
 		}
 	}
-
-	throw new Error(
-		`Failed to load ipc addon. Searched:\n  ${candidates.join("\n  ")}`,
-	);
+	throw new Error(`Failed to load ipc addon. Searched:\n  ${candidates.join("\n  ")}`);
 }
 
 function writeStr(buf: Buffer, s: string, off: number): number {
@@ -54,12 +51,14 @@ function writeStr(buf: Buffer, s: string, off: number): number {
 	return off + len;
 }
 
-const BACKPRESSURE_BYTES_THRESHOLD = 32 * 1024 * 1024; // 32MB
+const BACKPRESSURE_BYTES_THRESHOLD = 32 * 1024 * 1024;
+const SQLITE_BACKPRESSURE_BYTES_THRESHOLD = 24 * 1024 * 1024;
 
 export class RustSocketServer implements ISocketServer {
 	private native: NativeIpcInstance;
 	private config: SocketOutput;
 	private logger: Logger;
+	private readonly sqliteBufferEnabled: boolean;
 	private started = false;
 	private encodeBuf: Buffer | null = null;
 	private consecutiveBackpressure = 0;
@@ -69,20 +68,25 @@ export class RustSocketServer implements ISocketServer {
 	constructor(config: SocketOutput, logger: Logger, label?: string) {
 		this.config = config;
 		this.logger = logger;
+		this.sqliteBufferEnabled =
+			process.env.IPC_SQLITE_BUFFER_ENABLED === "true" &&
+			process.env.SQLITE_READONLY_MODE !== "true";
 		const binding = loadNativeBinding();
 		this.native = new binding.NativeIpcServer(
 			config.socketPath,
 			config.delimiter || "\n",
 			label,
+			this.sqliteBufferEnabled ? getDatabasePath() : undefined,
 		);
 	}
 
 	async start(): Promise<void> {
 		if (this.started) return;
+		// The ipc_buffer_queue migration must already have completed.
 		this.native.start();
 		this.started = true;
 		this.logger.info(
-			`[ipc] Rust IPC server started at ${this.config.socketPath}`,
+			`[ipc] Rust IPC server started at ${this.config.socketPath} (buffering=${this.sqliteBufferEnabled ? "sqlite" : "memory"})`,
 		);
 	}
 
@@ -99,19 +103,20 @@ export class RustSocketServer implements ISocketServer {
 				);
 				this.lastBackpressureLogAt = now;
 			}
-		} else {
-			if (this.consecutiveBackpressure > 0) {
-				this.logger.debug(
-					`[ipc] Backpressure resolved after ${this.consecutiveBackpressure} consecutive drops (${this.totalDropped} pts total)`,
-				);
-				this.consecutiveBackpressure = 0;
-			}
+		} else if (this.consecutiveBackpressure > 0) {
+			this.logger.debug(
+				`[ipc] Ingress accepted batch after ${this.consecutiveBackpressure} consecutive drops (${this.totalDropped} pts total)`,
+			);
+			this.consecutiveBackpressure = 0;
 		}
 	}
 
 	isBackpressured(): boolean {
 		if (!this.started) return false;
-		return this.native.getQueuedBytes() > BACKPRESSURE_BYTES_THRESHOLD;
+		const threshold = this.sqliteBufferEnabled
+			? SQLITE_BACKPRESSURE_BYTES_THRESHOLD
+			: BACKPRESSURE_BYTES_THRESHOLD;
+		return this.native.getQueuedBytes() > threshold;
 	}
 
 	sendControl(payload: Record<string, unknown>, _topic?: string): void {
@@ -127,22 +132,11 @@ export class RustSocketServer implements ISocketServer {
 		this.logger.info("[ipc] Rust IPC server stopped");
 	}
 
-	isRunning(): boolean {
-		return this.native.isRunning();
-	}
+	isRunning(): boolean { return this.native.isRunning(); }
+	getClientCount(): number { return this.native.getClientCount(); }
+	getStats(): string { return this.native.getStats(); }
 
-	getClientCount(): number {
-		return this.native.getClientCount();
-	}
-
-	getStats(): string {
-		return this.native.getStats();
-	}
-
-	/**
-	 * Encode data points into binary format v1 for Rust-side JSON serialization.
-	 * See ipc/src/lib.rs decode_batch_to_json() for the wire format.
-	 */
+	/** Existing binary format v1; intentionally unchanged for the POC. */
 	private encodeBatch(dataPoints: DeviceDataPoint[]): Buffer {
 		const batchTimestamp = new Date().toISOString();
 		const bufSize = 64 + dataPoints.length * 2048;
@@ -151,12 +145,10 @@ export class RustSocketServer implements ISocketServer {
 		}
 		const buf = this.encodeBuf;
 		let off = 0;
-
-		buf[off++] = 1; // format version
+		buf[off++] = 1;
 		buf.writeUInt32LE(dataPoints.length, off);
 		off += 4;
 		off = writeStr(buf, batchTimestamp, off);
-
 		for (const pt of dataPoints) {
 			let mask = 0;
 			if (pt.deviceId) mask |= 1;
@@ -174,23 +166,17 @@ export class RustSocketServer implements ISocketServer {
 			if (pt.pointUuid) mask |= 1 << 12;
 			if (pt.writable) mask |= 1 << 13;
 			if (pt.unit != null) mask |= 1 << 14;
-
 			buf.writeUInt32LE(mask, off);
 			off += 4;
 			off = writeStr(buf, pt.timestamp, off);
 			off = writeStr(buf, pt.deviceName, off);
-
 			if (mask & 1) off = writeStr(buf, pt.deviceId!, off);
 			if (mask & (1 << 1)) off = writeStr(buf, pt.endpoint_uuid!, off);
 			if (mask & (1 << 2)) off = writeStr(buf, pt.device_uuid!, off);
 			if (mask & (1 << 3)) off = writeStr(buf, pt.protocol!, off);
-			if (mask & (1 << 4))
-				off = writeStr(buf, pt.resolvedDisplayName!, off);
-			if (mask & (1 << 5))
-				off = writeStr(buf, pt.deviceDisplayName!, off);
-
+			if (mask & (1 << 4)) off = writeStr(buf, pt.resolvedDisplayName!, off);
+			if (mask & (1 << 5)) off = writeStr(buf, pt.deviceDisplayName!, off);
 			off = writeStr(buf, pt.metric, off);
-
 			const v = pt.value;
 			if (v === null || v === undefined) {
 				buf[off++] = 0;
@@ -204,24 +190,16 @@ export class RustSocketServer implements ISocketServer {
 				buf[off++] = 4;
 				off = writeStr(buf, String(v), off);
 			}
-
 			if (mask & (1 << 14)) off = writeStr(buf, pt.unit!, off);
-
-			buf[off++] =
-				pt.quality === "GOOD" ? 0 : pt.quality === "BAD" ? 1 : 2;
-
+			buf[off++] = pt.quality === "GOOD" ? 0 : pt.quality === "BAD" ? 1 : 2;
 			if (mask & (1 << 6)) off = writeStr(buf, pt.qualityCode!, off);
 			if (mask & (1 << 7)) off = writeStr(buf, pt.rawObjectName!, off);
 			if (mask & (1 << 8)) off = writeStr(buf, pt.rawPointName!, off);
-			if (mask & (1 << 9))
-				off = writeStr(buf, pt.normalizationName!, off);
-			if (mask & (1 << 10))
-				off = writeStr(buf, pt.normalizationDeviceName!, off);
-			if (mask & (1 << 11))
-				off = writeStr(buf, pt.sourceEndpointName!, off);
+			if (mask & (1 << 9)) off = writeStr(buf, pt.normalizationName!, off);
+			if (mask & (1 << 10)) off = writeStr(buf, pt.normalizationDeviceName!, off);
+			if (mask & (1 << 11)) off = writeStr(buf, pt.sourceEndpointName!, off);
 			if (mask & (1 << 12)) off = writeStr(buf, pt.pointUuid!, off);
 		}
-
 		return buf.subarray(0, off);
 	}
 }

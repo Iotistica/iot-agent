@@ -777,10 +777,6 @@ export async function initFeatures(ctx: AgentInitContext): Promise<void> {
 	await initAnomalyDetection(ctx);
 	await configureAnomalyFeed(ctx);
 
-	const { initMaintenanceEnergy, configureMaintenanceEnergyFeed } = await import('./maintenance-energy.js');
-	await initMaintenanceEnergy(ctx);
-	configureMaintenanceEnergyFeed(ctx);
-
 	const { initSimulationMode } = await import('./simulation.js');
 	await initSimulationMode(ctx);
 

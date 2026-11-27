@@ -319,6 +319,8 @@ struct SubscribeParams {
     nodes: Vec<NodeConfig>,
     publishing_interval_ms: f64,
     sampling_interval_ms: f64,
+    deadband_type: u32,
+    deadband_value: f64,
     on_data: Arc<ThreadsafeFunction<Buffer, ErrorStrategy::Fatal>>,
 }
 
@@ -452,6 +454,8 @@ fn do_subscribe_arc(inner_arc: &Arc<SubscriberInner>) -> std::result::Result<(),
                 nodes: p.nodes.clone(),
                 publishing_interval_ms: p.publishing_interval_ms,
                 sampling_interval_ms: p.sampling_interval_ms,
+                deadband_type: p.deadband_type,
+                deadband_value: p.deadband_value,
                 on_data: p.on_data.clone(),
             },
             None => return Err("No subscribe params stored".into()),
@@ -466,6 +470,8 @@ fn do_subscribe_arc(inner_arc: &Arc<SubscriberInner>) -> std::result::Result<(),
     let nodes = &params.nodes;
     let publishing_interval_ms = params.publishing_interval_ms;
     let sampling_interval_ms = params.sampling_interval_ms;
+    let deadband_type = params.deadband_type;
+    let deadband_value = params.deadband_value;
     let on_data = &params.on_data;
     let node_count = nodes.len();
 
@@ -685,12 +691,14 @@ fn do_subscribe_arc(inner_arc: &Arc<SubscriberInner>) -> std::result::Result<(),
         };
 
         eprintln!(
-            "[opcua-rust] Subscription {} created (interval={}ms, items={}, batch {}/{})",
+            "[opcua-rust] Subscription {} created (interval={}ms, items={}, batch {}/{}, deadband={}:{})",
             subscription_id,
             publishing_interval_ms,
             sub_valid.len(),
             sub_idx + 1,
-            sub_count
+            sub_count,
+            match deadband_type { 0 => "none", 1 => "absolute", 2 => "percent", _ => "unknown" },
+            deadband_value,
         );
 
         for (chunk_idx, chunk) in sub_valid.chunks(chunk_size).enumerate()
@@ -701,6 +709,18 @@ fn do_subscribe_arc(inner_arc: &Arc<SubscriberInner>) -> std::result::Result<(),
                     let node_id =
                         NodeId::from_str(&nodes[orig_idx].node_id)
                             .unwrap_or(NodeId::null());
+                    let filter = if deadband_type > 0 {
+                        ExtensionObject::from_encodable(
+                            ObjectId::DataChangeFilter_Encoding_DefaultBinary,
+                            &DataChangeFilter {
+                                trigger: DataChangeTrigger::StatusValue,
+                                deadband_type,
+                                deadband_value,
+                            },
+                        )
+                    } else {
+                        ExtensionObject::null()
+                    };
                     MonitoredItemCreateRequest {
                         item_to_monitor: ReadValueId {
                             node_id,
@@ -712,9 +732,9 @@ fn do_subscribe_arc(inner_arc: &Arc<SubscriberInner>) -> std::result::Result<(),
                         requested_parameters: MonitoringParameters {
                             client_handle: orig_idx as u32,
                             sampling_interval: sampling_interval_ms,
+                            filter,
                             queue_size: 1,
                             discard_oldest: true,
-                            ..Default::default()
                         },
                     }
                 })
@@ -985,9 +1005,22 @@ impl OpcuaSubscriber {
         publishing_interval_ms: f64,
         sampling_interval_ms: f64,
         on_data: ThreadsafeFunction<Buffer, ErrorStrategy::Fatal>,
+        deadband_type: Option<u32>,
+        deadband_value: Option<f64>,
     ) -> Result<()> {
         let inner = self.inner.clone();
         let on_data = Arc::new(on_data);
+        let db_type = deadband_type.unwrap_or(0);
+        let db_value = deadband_value.unwrap_or(0.0);
+
+        if db_type > 0 {
+            eprintln!(
+                "[opcua-rust] Deadband configured: type={} ({}), value={}",
+                db_type,
+                match db_type { 1 => "absolute", 2 => "percent", _ => "unknown" },
+                db_value,
+            );
+        }
 
         // Store params for reconnection
         {
@@ -995,6 +1028,8 @@ impl OpcuaSubscriber {
                 nodes: nodes.clone(),
                 publishing_interval_ms,
                 sampling_interval_ms,
+                deadband_type: db_type,
+                deadband_value: db_value,
                 on_data: on_data.clone(),
             });
         }

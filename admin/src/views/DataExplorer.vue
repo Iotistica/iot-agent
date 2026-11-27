@@ -473,18 +473,29 @@ function onTableChange(_pagination: unknown, _filters: unknown, sorter: { field?
   tableSortField.value = sorter.order ? key : null
   tableSortOrder.value = sorter.order ?? null
 }
+async function traceRequest<T>(name: string, request: () => Promise<T>): Promise<T> {
+  const started = performance.now()
+  try {
+    return await request()
+  } catch (err) {
+    console.error(`[DataFlowView] ${name} failed after ${Math.round(performance.now() - started)}ms:`, err)
+    throw err
+  }
+}
+
 async function loadSourceMetadata() {
   try {
     const [deviceResponse, endpointRows] = await Promise.all([
-      client.get<{ devices: DeviceRecord[] }>('/v1/devices'),
-      sourcesApi.getAll(),
+      traceRequest('GET /v1/devices', () => client.get<{ devices: DeviceRecord[] }>('/v1/devices')),
+      traceRequest('sourcesApi.getAll', () => sourcesApi.getAll()),
     ])
     devices.value = deviceResponse.data.devices
     sources.value = endpointRows
     sourceMetadataReady.value = true
     configuredRevision.value++
     metadataError.value = ''
-  } catch {
+  } catch (err) {
+    console.error('[DataFlowView] Metadata refresh failed:', err)
     metadataError.value = 'Unable to refresh source and device names. Showing the last available names.'
     nextMetadataRefresh = Date.now() + 5000
   }
@@ -496,14 +507,20 @@ async function poll() {
   try {
     const refreshMetadata = Date.now() >= nextMetadataRefresh
     if (refreshMetadata) nextMetadataRefresh = Date.now() + 30000
-    const [subs, readings, overview] = await Promise.all([pipelineApi.getSubscriptions(), pipelineApi.getPoints(), pipelineApi.getOverview(), refreshMetadata ? loadSourceMetadata() : Promise.resolve()])
+    const [subs, readings, overview] = await Promise.all([
+      traceRequest('GET /v1/pipeline/subscriptions', () => pipelineApi.getSubscriptions()),
+      traceRequest('GET /v1/pipeline/points', () => pipelineApi.getPoints()),
+      traceRequest('GET /v1/pipeline/overview', () => pipelineApi.getOverview()),
+      refreshMetadata ? loadSourceMetadata() : Promise.resolve(),
+    ])
     subscriptions.value = subs
     latestReadings.value = readings
     observedPointCount.value = overview.activePoints
     error.value = ''
     lastSync.value = new Date().toLocaleTimeString()
     now.value = Date.now()
-  } catch {
+  } catch (err) {
+    console.error('[DataFlowView] Poll failed:', err)
     error.value = 'Unable to refresh readings. Showing the last available data.'
   } finally {
     loading.value = false
@@ -575,11 +592,11 @@ onUnmounted(() => { if (timer) clearInterval(timer); clearTimeout(persistFavTime
       <a-alert v-if="metadataError" type="warning" show-icon :message="metadataError" style="margin-bottom: 14px" />
       <a-alert v-if="configuredCount.error && activeTab !== 'configured'" type="warning" show-icon :message="configuredCount.error" style="margin-bottom: 14px" />
       <div class="stats">
-        <a-card size="small" class="metric-card" data-testid="stat-observed-points"><div class="metric-inner"><span class="metric-icon icon-points"><BarChartOutlined /></span><a-statistic title="Live points" :value="observedPointCount" /></div></a-card>
-        <a-card size="small" class="metric-card" data-testid="stat-source-points"><div class="metric-inner" :title="metadataError || configuredCount.error || undefined"><span class="metric-icon icon-points"><DatabaseOutlined /></span><a-statistic title="Source points" :value="configuredTotalLabel" /></div></a-card>
+        <a-card size="small" class="metric-card" data-testid="stat-observed-points"><div class="metric-inner"><span class="metric-icon icon-points"><BarChartOutlined /></span><a-statistic title="Observed points" :value="observedPointCount" /></div></a-card>
+        <a-card size="small" class="metric-card" data-testid="stat-source-points"><div class="metric-inner" :title="metadataError || configuredCount.error || undefined"><span class="metric-icon icon-points"><DatabaseOutlined /></span><a-statistic title="Discovered points" :value="configuredTotalLabel" /></div></a-card>
         <a-card size="small" class="metric-card" data-testid="stat-subscriptions"><div class="metric-inner"><span class="metric-icon icon-subscriptions"><WifiOutlined /></span><a-statistic title="Active subscriptions" :value="subscriptions.length" /></div></a-card>
         <a-card size="small" class="metric-card"><div class="metric-inner"><span class="metric-icon icon-quality"><WarningOutlined /></span><a-statistic title="Bad quality" :value="qualityCounts.bad" /></div></a-card>
-        <a-card size="small" class="metric-card"><div class="metric-inner"><span class="metric-icon icon-stale"><ClockCircleOutlined /></span><a-statistic title="No update in 60s" :value="qualityCounts.stale" /></div></a-card>
+        <a-card size="small" class="metric-card"><div class="metric-inner"><span class="metric-icon icon-stale"><ClockCircleOutlined /></span><a-statistic title="Stale points" :value="qualityCounts.stale" /></div></a-card>
       </div>
       <a-card size="small" class="browser-card">
         <div class="filters">
@@ -607,9 +624,9 @@ onUnmounted(() => { if (timer) clearInterval(timer); clearTimeout(persistFavTime
         </div>
         <div class="views-bar">
           <div class="views-list">
-            <button type="button" data-testid="data-tab-live" :class="['view-tab', { active: activeTab === 'all' }]" @click="activateTab('all')">Live Points ({{ livePointCount }})</button>
+            <button type="button" data-testid="data-tab-live" :class="['view-tab', { active: activeTab === 'all' }]" @click="activateTab('all')">Observed Points ({{ livePointCount }})</button>
             <button type="button" data-testid="data-tab-configured" :class="['view-tab', { active: activeTab === 'configured' }]"
-              :title="metadataError || configuredCount.error || undefined" @click="activateTab('configured')">Source Points ({{ configuredCountLabel }})</button>
+              :title="metadataError || configuredCount.error || undefined" @click="activateTab('configured')">Discovered  Points ({{ configuredCountLabel }})</button>
             <button type="button" data-testid="data-tab-favorites" :class="['view-tab', { active: activeTab === 'favorites' }]" @click="activateTab('favorites')"> Favorites ({{ favoriteCount }})</button>
             <div v-for="view in savedViews.filter(v => openViewIds.includes(v.id))" :key="view.id" :class="['saved-view-tab', { active: activeTab === view.id }]">
               <button type="button" @click="activateTab(view.id)">{{ view.name }} ({{ new Set(view.pointKeys.map(normalizeDataExplorerPointKey)).size }})</button>

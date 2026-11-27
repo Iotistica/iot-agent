@@ -54,6 +54,7 @@ export interface ProcessedChunk {
 }
 
 export interface BatchTiming {
+  jsonParseMs: number;
   flattenMs: number;
   chunkMs: number;
   enrichMs: number;

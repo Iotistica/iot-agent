@@ -1842,7 +1842,7 @@ export const replaceEndpoint = async (
 
 	let mqttAuth: Record<string, any> | undefined;
 	const resolvedConnection = { ...body.connection };
-	const resolvedDataPoints = body.data_points ? [...body.data_points] : [];
+	const resolvedDataPoints = body.data_points ? [...body.data_points] : (existing.data_points ? [...existing.data_points] : []);
 
 	if (body.protocol === 'mqtt') {
 		const username = body.connection?.username as string | undefined;

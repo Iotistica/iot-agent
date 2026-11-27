@@ -57,7 +57,7 @@ watch(
         connection: connectionWithDefaults(props.editing.protocol, props.editing.connection),
         poll_interval: props.editing.poll_interval,
         enabled: props.editing.enabled,
-        data_points: props.editing.data_points ? [...props.editing.data_points] : undefined,
+        data_points: props.editing.protocol === 'modbus' && props.editing.data_points ? [...props.editing.data_points] : undefined,
         metadata: props.editing.metadata ? { ...props.editing.metadata } : undefined,
       }
     } else if (props.prefill) {
@@ -112,7 +112,11 @@ async function submit() {
       }
     }
     if (props.editing) {
-      await sourcesApi.replace(props.editing.uuid, form.value)
+      const { data_points: _dp, ...configOnly } = form.value
+      const payload = form.value.protocol === 'modbus' && form.value.data_points
+        ? form.value
+        : configOnly as typeof form.value
+      await sourcesApi.replace(props.editing.uuid, payload)
       message.success('Source updated')
     } else {
       await sourcesApi.create(form.value)

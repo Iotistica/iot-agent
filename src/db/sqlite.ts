@@ -5,19 +5,66 @@ let directDb: DatabaseSync | undefined;
 
 export function getDatabase(): DatabaseSync {
 	if (!directDb) {
-		const db = new DatabaseSync(getDatabasePath());
-		const busyTimeoutMs = Number.parseInt(process.env.SQLITE_BUSY_TIMEOUT_MS || '15000', 10);
-		const safeBusyTimeoutMs = Number.isFinite(busyTimeoutMs) && busyTimeoutMs > 0 ? busyTimeoutMs : 15000;
+		const dbPath = getDatabasePath();
 
-		db.exec(`PRAGMA journal_mode = WAL`);
-		db.exec('PRAGMA foreign_keys = ON');
-		db.exec(`PRAGMA busy_timeout = ${safeBusyTimeoutMs}`);
+		console.info('[SQLite] Opening database:', dbPath);
 
-		if (process.env.SQLITE_READONLY_MODE === 'true') {
-			db.exec('PRAGMA query_only = ON');
+		const db = new DatabaseSync(dbPath);
+
+		const busyTimeoutMs = Number.parseInt(
+			process.env.SQLITE_BUSY_TIMEOUT_MS || '15000',
+			10
+		);
+
+		const safeBusyTimeoutMs =
+			Number.isFinite(busyTimeoutMs) && busyTimeoutMs > 0
+				? busyTimeoutMs
+				: 15000;
+
+		let step = 'initialization';
+
+		try {
+			step = 'busy_timeout';
+			db.exec(`PRAGMA busy_timeout = ${safeBusyTimeoutMs}`);
+
+			step = 'quick_check';
+			const integrity = db.prepare('PRAGMA quick_check').all();
+			console.info('[SQLite] Integrity check:', integrity);
+
+			if (integrity.some(row => row.quick_check !== 'ok')) {
+				throw new Error('SQLite integrity check failed');
+			}
+
+			step = 'journal_mode';
+			const journal = db.prepare('PRAGMA journal_mode = WAL').get();
+			console.info('[SQLite] Journal mode:', journal);
+
+			step = 'foreign_keys';
+			db.exec('PRAGMA foreign_keys = ON');
+
+			if (process.env.SQLITE_READONLY_MODE === 'true') {
+				step = 'query_only';
+				db.exec('PRAGMA query_only = ON');
+			}
+
+			directDb = db;
+
+			console.info('[SQLite] Database initialized successfully');
+		} catch (error) {
+			console.error('[SQLite] Initialization failed', {
+				path: dbPath,
+				step,
+				error,
+			});
+
+			try {
+				db.close();
+			} catch {
+				// Preserve the original initialization error.
+			}
+
+			throw error;
 		}
-
-		directDb = db;
 	}
 
 	return directDb;

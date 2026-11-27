@@ -32,6 +32,8 @@ import {
 	ClientMonitoredItemGroup,
 	coerceNodeId,
 } from 'node-opcua-client';
+// @ts-ignore - Optional dependency
+import { DataChangeFilter, DataChangeTrigger, DeadbandType } from 'node-opcua-service-subscription';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { BaseProtocolAdapter, type GenericDeviceConfig } from '../base.js';
 import { type DeviceDataPoint, type Logger, type IProtocolAdapter as _IProtocolAdapter } from '../types.js';
@@ -1315,11 +1317,19 @@ export class OPCUAAdapter extends BaseProtocolAdapter  {
 			// Create every monitored item for this subscription's batch in ONE network
 			// round-trip via ClientMonitoredItemGroup, instead of one subscription.monitor()
 			// call per node.
-			const parameters = {
+			const parameters: Record<string, unknown> = {
 				samplingInterval: connection.samplingInterval || 500,
 				discardOldest: true,
 				queueSize: connection.queueSize ?? 1,
 			};
+			if (connection.deadbandType && connection.deadbandType !== 'none') {
+				parameters.filter = new DataChangeFilter({
+					trigger: DataChangeTrigger.StatusValue,
+					deadbandType: connection.deadbandType === 'absolute' ? DeadbandType.Absolute : DeadbandType.Percent,
+					deadbandValue: connection.deadbandValue ?? 0,
+				});
+				this.logger.info(`[opcua] Deadband filter: type=${connection.deadbandType}, value=${connection.deadbandValue ?? 0}`);
+			}
 
 			const itemsToMonitor = batchDataPoints.map(dp => ({
 				nodeId: dp.nodeId,

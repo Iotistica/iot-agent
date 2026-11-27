@@ -1,3 +1,4 @@
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use crossbeam_channel::{bounded, Sender, TrySendError};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -79,6 +80,11 @@ impl ClientState {
 }
 
 struct ServerInner {
+    disk_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    database_path: Option<String>,
+    disk_bytes: AtomicU64,
+    disk_failures: AtomicU64,
+    disk_written: AtomicU64,
     socket_path: String,
     delimiter: Vec<u8>,
     label: String,
@@ -128,9 +134,17 @@ fn enlarge_send_buffer(_stream: &UnixStream, _size: i32) {}
 #[napi]
 impl NativeIpcServer {
     #[napi(constructor)]
-    pub fn new(socket_path: String, delimiter: String, label: Option<String>) -> Self {
+    pub fn new(socket_path: String, delimiter: String, label: Option<String>, database_path: Option<String>) -> Self {
         Self {
             inner: Arc::new(ServerInner {
+                disk_worker: Mutex::new(None),
+                database_path: database_path.map(|path| {
+                    std::path::Path::new(&path).with_file_name("ipc-buffer.sqlite")
+                        .to_string_lossy().into_owned()
+                }),
+                disk_bytes: AtomicU64::new(0),
+                disk_failures: AtomicU64::new(0),
+                disk_written: AtomicU64::new(0),
                 socket_path,
                 delimiter: delimiter.into_bytes(),
                 label: label.unwrap_or_else(|| "ipc".into()),
@@ -157,6 +171,15 @@ impl NativeIpcServer {
             return Ok(());
         }
 
+        if self.inner.disk_worker.lock().unwrap().is_some() {
+            return Err(Error::from_reason("IPC disk worker stopped; call stop before restarting"));
+        }
+        // Open and validate the dedicated Rust-owned spool before accepting traffic.
+        let disk = match self.inner.database_path.as_ref() {
+            Some(path) => Some(open_disk(path, &self.inner.socket_path)
+                .map_err(|e| Error::from_reason(format!("IPC SQLite initialization path={path}: {e:?}")))?),
+            None => None,
+        };
         let (write_tx, write_rx) = bounded::<WriteMsg>(SEND_CHANNEL_CAP);
         *self.inner.write_tx.lock().unwrap() = Some(write_tx);
 
@@ -198,9 +221,14 @@ impl NativeIpcServer {
                                 continue;
                             }
                             enlarge_send_buffer(&stream, 4 * 1024 * 1024);
-                            let client = ClientState::new(stream, id);
-                            inner.clients.lock().unwrap().push(client);
-                            inner.client_count.fetch_add(1, Ordering::Relaxed);
+                            let mut clients = inner.clients.lock().unwrap();
+                            if inner.database_path.is_some() && !clients.is_empty() {
+                                stream.shutdown(Shutdown::Both).ok();
+                                continue;
+                            }
+                            clients.push(ClientState::new(stream, id));
+                            inner.client_count.store(clients.len() as u32, Ordering::Relaxed);
+                            drop(clients);
                             eprintln!("[ipc] Client {id} connected (total: {})",
                                 inner.client_count.load(Ordering::Relaxed));
                         }
@@ -223,6 +251,14 @@ impl NativeIpcServer {
             .map_err(|e| Error::from_reason(format!("spawn acceptor: {e}")))?;
 
         // Writer threads
+        if let Some(conn) = disk {
+            let inner = self.inner.clone();
+            let worker = std::thread::Builder::new().name(format!("{}-disk", inner.label))
+                .spawn(move || disk_loop(write_rx, inner, conn))
+                .map_err(|e| Error::from_reason(format!("spawn disk worker: {e}")))?;
+            *self.inner.disk_worker.lock().unwrap() = Some(worker);
+            return Ok(());
+        }
         for t in 0..WRITER_THREADS {
             let rx = write_rx.clone();
             let inner = self.inner.clone();
@@ -264,13 +300,15 @@ impl NativeIpcServer {
         frame.extend_from_slice(&self.inner.delimiter);
         let frame_len = frame.len() as u64;
 
+        let cap = if self.inner.database_path.is_some() { 32 * 1024 * 1024 } else { MAX_QUEUED_BYTES };
+        if self.inner.queued_bytes.load(Ordering::Relaxed).saturating_add(frame_len) > cap { return false; }
+        self.inner.queued_bytes.fetch_add(frame_len, Ordering::Relaxed);
         match tx.try_send(WriteMsg::Data(frame, Instant::now())) {
-            Ok(()) => {
-                self.inner.queued_bytes.fetch_add(frame_len, Ordering::Relaxed);
-                true
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                self.inner.queued_bytes.fetch_sub(frame_len, Ordering::Relaxed);
+                false
             }
-            Err(TrySendError::Full(_)) => false,
-            Err(TrySendError::Disconnected(_)) => false,
         }
     }
 
@@ -299,13 +337,15 @@ impl NativeIpcServer {
         let bytes = data.to_vec();
         let len = bytes.len() as u64;
 
+        let cap = if self.inner.database_path.is_some() { 32 * 1024 * 1024 } else { MAX_QUEUED_BYTES };
+        if self.inner.queued_bytes.load(Ordering::Relaxed).saturating_add(len) > cap { return false; }
+        self.inner.queued_bytes.fetch_add(len, Ordering::Relaxed);
         match tx.try_send(WriteMsg::Batch(bytes, Instant::now())) {
-            Ok(()) => {
-                self.inner.queued_bytes.fetch_add(len, Ordering::Relaxed);
-                true
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                self.inner.queued_bytes.fetch_sub(len, Ordering::Relaxed);
+                false
             }
-            Err(TrySendError::Full(_)) => false,
-            Err(TrySendError::Disconnected(_)) => false,
         }
     }
 
@@ -331,7 +371,7 @@ impl NativeIpcServer {
         let buf_total: usize = clients.iter().map(|c| c.pending_bytes).sum();
         let stalled_count = clients.iter().filter(|c| c.stalled_since.is_some()).count();
         format!(
-            "queued={:.1}MB written={:.1}MB msgs={} client_bufs={:.1}MB evicted={} evicted_mb={:.1} stall_disconnects={} stalled_clients={}",
+            "queued={:.1}MB written={:.1}MB msgs={} client_bufs={:.1}MB evicted={} evicted_mb={:.1} stall_disconnects={} stalled_clients={} disk_bytes={} disk_failures={} disk_socket_completed={}",
             queued as f64 / 1_048_576.0,
             written as f64 / 1_048_576.0,
             msgs,
@@ -340,6 +380,9 @@ impl NativeIpcServer {
             evicted_mb,
             stalls,
             stalled_count,
+            self.inner.disk_bytes.load(Ordering::Relaxed),
+            self.inner.disk_failures.load(Ordering::Relaxed),
+            self.inner.disk_written.load(Ordering::Relaxed),
         )
     }
 
@@ -366,9 +409,12 @@ impl NativeIpcServer {
         self.inner.running.store(false, Ordering::Relaxed);
 
         if let Some(tx) = self.inner.write_tx.lock().unwrap().take() {
-            let _ = tx.send(WriteMsg::Stop);
+            drop(tx);
         }
 
+        if let Some(worker) = self.inner.disk_worker.lock().unwrap().take() {
+            if worker.join().is_err() { eprintln!("[ipc] disk worker panicked during shutdown"); }
+        }
         let mut clients = self.inner.clients.lock().unwrap();
         for client in clients.drain(..) {
             client.stream.shutdown(Shutdown::Both).ok();
@@ -829,4 +875,206 @@ fn decode_batch_to_json(buf: &[u8]) -> Option<Vec<u8>> {
     }
 
     Some(out)
+}
+
+
+// SQLite POC: single consumer, write-ahead spool, socket-write completion only.
+// No application ACK: reconnect may replay a partially delivered batch.
+const DISK_CAP: u64 = 1024 * 1024 * 1024;
+// Never open the application database from this addon. The constructor derives
+// the dedicated sibling path even when the existing TS wrapper passes agent.sqlite.
+fn open_disk(path: &str, source: &str) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE)?;
+    conn.busy_timeout(Duration::from_millis(1000))?;
+    let mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS ipc_buffer_queue (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        reading_count INTEGER NOT NULL,
+        payload_size INTEGER NOT NULL,
+        payload BLOB NOT NULL
+    ); CREATE INDEX IF NOT EXISTS idx_ipc_buffer_queue_source_id
+        ON ipc_buffer_queue(source_id,id);")?;
+    let mut stmt = conn.prepare("PRAGMA quick_check")?;
+    let checks = stmt.query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    if checks.len() != 1 || checks[0] != "ok" {
+        eprintln!("[ipc] FATAL integrity check path={path} source={source} errors={:?}", checks);
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            Some("IPC spool quick_check failed".into())));
+    }
+    let version: String = conn.query_row("SELECT sqlite_source_id()", [], |r| r.get(0))?;
+    let bytes: i64 = conn.query_row("SELECT COALESCE(SUM(payload_size),0) FROM ipc_buffer_queue WHERE source_id=?1", [source], |r| r.get(0))?;
+    eprintln!("[ipc] disk ready path={path} source={source} journal={mode} sqlite={version} quick_check=ok pending_bytes={bytes}");
+    Ok(conn)
+}
+
+fn disk_error(inner: &ServerInner, last: &mut Option<Instant>, operation: &str,
+              error: &rusqlite::Error, row: Option<i64>) -> bool {
+    let retry = matches!(error, rusqlite::Error::SqliteFailure(e, _)
+        if matches!(e.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked));
+    inner.disk_failures.fetch_add(1, Ordering::Relaxed);
+    if !retry || last.map_or(true, |t| t.elapsed() >= Duration::from_secs(10)) {
+        eprintln!("[ipc] disk {} operation={} path={:?} source={} row={:?} error={:?} pending_bytes={} queued_bytes={} failures={}",
+            if retry { "WARN" } else { "FATAL" }, operation, inner.database_path,
+            inner.socket_path, row, error, inner.disk_bytes.load(Ordering::Relaxed),
+            inner.queued_bytes.load(Ordering::Relaxed), inner.disk_failures.load(Ordering::Relaxed));
+        *last = Some(Instant::now());
+    }
+    if retry { std::thread::sleep(Duration::from_millis(100)); }
+    retry
+}
+
+fn disk_loop(rx: crossbeam_channel::Receiver<WriteMsg>, inner: Arc<ServerInner>, mut conn: Connection) {
+    let source = inner.socket_path.as_str();
+    let mut bytes: u64 = match conn.query_row("SELECT COALESCE(SUM(payload_size),0) FROM ipc_buffer_queue WHERE source_id=?1", [source], |r| r.get(0)) {
+        Ok(n) => n,
+        Err(e) => { disk_error(&inner, &mut None, "startup", &e, None); inner.running.store(false, Ordering::Relaxed); inner.write_tx.lock().unwrap().take(); return; }
+    };
+    inner.disk_bytes.store(bytes, Ordering::Relaxed);
+    // (row id, payload bytes, client id); at most one expanded frame in flight.
+    let mut pending: Option<(i64, u64, u32)> = None;
+    let mut completed: Option<(i64, u64)> = None;
+    let mut closed = false;
+    let mut last_error = None;
+    let mut last_summary = Instant::now();
+    let mut rejected_total = 0u64;
+    let mut fatal = false;
+    loop {
+        if last_summary.elapsed() >= Duration::from_secs(30) {
+            eprintln!("[ipc] disk stats source={} pending_bytes={} queued_bytes={} socket_completed={} failures={} rejected_frames={}", source, bytes, inner.queued_bytes.load(Ordering::Relaxed), inner.disk_written.load(Ordering::Relaxed), inner.disk_failures.load(Ordering::Relaxed), rejected_total);
+            last_summary = Instant::now();
+        }
+        let mut incoming = Vec::new();
+        match rx.recv_timeout(Duration::from_millis(if bytes > 0 && inner.client_count.load(Ordering::Relaxed) > 0 { 1 } else { 5 })) {
+            Ok(WriteMsg::Stop) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => closed = true,
+            Ok(msg) => incoming.push(msg),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+        }
+        while incoming.len() < 20 {
+            match rx.try_recv() {
+                Ok(WriteMsg::Stop) => { closed = true; break; }
+                Ok(msg) => incoming.push(msg),
+                Err(_) => break,
+            }
+        }
+        if !incoming.is_empty() {
+            let mut added = 0u64;
+            let mut rejected = 0u64;
+            let result = (|| -> rusqlite::Result<()> {
+                let tx = conn.transaction()?;
+                for msg in &incoming {
+                    let (raw, count) = match msg {
+                        WriteMsg::Batch(raw, _) if raw.len() >= 5 => (raw, u32::from_le_bytes([raw[1],raw[2],raw[3],raw[4]])),
+                        WriteMsg::Data(raw, _) => (raw, 0),
+                        _ => { rejected += 1; continue; }
+                    };
+                    if matches!(msg, WriteMsg::Batch(_, _)) && count == 0 { rejected += 1; continue; }
+                    let len = raw.len() as u64;
+                    if bytes.saturating_add(added).saturating_add(len) > DISK_CAP { rejected += 1; continue; }
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+                    tx.execute("INSERT INTO ipc_buffer_queue(source_id,created_at,reading_count,payload_size,payload) VALUES (?1,?2,?3,?4,?5)", params![source,now,count,len,raw])?;
+                    added += len;
+                }
+                tx.commit()
+            })();
+            if let Err(e) = result {
+                fatal = !disk_error(&inner, &mut last_error, "insert_transaction", &e, None);
+                rejected = incoming.len() as u64;
+            } else { bytes += added; }
+            for msg in incoming {
+                let len = match msg { WriteMsg::Data(v, _) | WriteMsg::Batch(v, _) => v.len(), _ => 0 };
+                inner.queued_bytes.fetch_sub(len as u64, Ordering::Relaxed);
+            }
+            if rejected > 0 {
+                inner.disk_failures.fetch_add(rejected, Ordering::Relaxed);
+                rejected_total += rejected;
+            }
+            inner.disk_bytes.store(bytes, Ordering::Relaxed);
+        }
+        if fatal || closed { break; }
+        if !inner.running.load(Ordering::Relaxed) { continue; }
+        flush_pending_buffers(&inner);
+        if let Some((id, len, client_id)) = pending {
+            let clients = inner.clients.lock().unwrap();
+            match clients.iter().find(|c| c.id == client_id) {
+                Some(c) if c.write_buf.is_empty() => { completed = Some((id,len)); pending = None; }
+                None => { pending = None; } // retain row for reconnect
+                _ => {}
+            }
+        }
+        if let Some((id,len)) = completed {
+            match conn.execute("DELETE FROM ipc_buffer_queue WHERE source_id=?1 AND id=?2", params![source,id]) {
+                Ok(_) => {
+                    bytes = bytes.saturating_sub(len);
+                    inner.disk_bytes.store(bytes, Ordering::Relaxed);
+                    inner.disk_written.fetch_add(1, Ordering::Relaxed);
+                    completed = None;
+                }
+                Err(e) => { if !disk_error(&inner, &mut last_error, "delete", &e, Some(id)) { fatal = true; break; } continue; }
+            }
+        }
+        if pending.is_some() || inner.client_count.load(Ordering::Relaxed) == 0 { continue; }
+        let row: rusqlite::Result<Option<(i64,u32,Vec<u8>)>> = conn.query_row(
+            "SELECT id,reading_count,payload FROM ipc_buffer_queue WHERE source_id=?1 ORDER BY id LIMIT 1", [source],
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional();
+        let (id,count,raw) = match row {
+            Ok(Some(row)) => row,
+            Ok(None) => continue,
+            Err(e) => { if !disk_error(&inner, &mut last_error, "read", &e, None) { fatal = true; break; } continue; }
+        };
+        let len = raw.len() as u64;
+        let frame = if count == 0 { Some(raw) } else { decode_batch_to_json(&raw).map(|mut v| { v.extend_from_slice(&inner.delimiter); v }) };
+        let frame = match frame {
+            Some(v) if v.len() <= PER_CLIENT_BUF_CAP => Arc::new(v),
+            _ => {
+                // Explicitly discard invalid/oversize rows rather than wedge FIFO.
+                match conn.execute("DELETE FROM ipc_buffer_queue WHERE source_id=?1 AND id=?2", params![source,id]) {
+                    Ok(_) => {
+                    bytes = bytes.saturating_sub(len);
+                    inner.disk_bytes.store(bytes, Ordering::Relaxed);
+                    inner.disk_failures.fetch_add(1, Ordering::Relaxed);
+                    rejected_total += 1;
+                    }
+                    Err(e) => { if !disk_error(&inner, &mut last_error, "discard_invalid", &e, Some(id)) { fatal = true; break; } }
+                }
+                continue;
+            }
+        };
+        let mut clients = inner.clients.lock().unwrap();
+        if let Some(client) = clients.first_mut() {
+            if client.write_buf.is_empty() && client.queue(&frame) {
+                pending = Some((id,len,client.id));
+                inner.msgs_written.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    if fatal {
+        // Close ingress before draining the channel, so no new sends can race cleanup.
+        inner.running.store(false, Ordering::Relaxed);
+        inner.write_tx.lock().unwrap().take();
+        let mut lost = 0u64;
+        for msg in rx.try_iter() {
+            if let WriteMsg::Data(v, _) | WriteMsg::Batch(v, _) = msg {
+                inner.queued_bytes.fetch_sub(v.len() as u64, Ordering::Relaxed);
+                lost += 1;
+            }
+        }
+        inner.disk_failures.fetch_add(lost, Ordering::Relaxed);
+        let mut clients = inner.clients.lock().unwrap();
+        for client in clients.drain(..) { client.stream.shutdown(Shutdown::Both).ok(); }
+        inner.client_count.store(0, Ordering::Relaxed);
+        eprintln!("[ipc] disk worker halted source={source} unpersisted_frames_discarded={lost} rejected_frames={rejected_total} persisted_bytes={bytes}; restart required",);
+    } else {
+        eprintln!("[ipc] disk worker stopped source={source} pending_bytes={bytes} rejected_frames={rejected_total}");
+    }
+
 }

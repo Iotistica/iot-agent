@@ -82,6 +82,7 @@ pub struct ProcessedChunk {
 
 #[napi(object)]
 pub struct BatchTiming {
+    pub json_parse_ms: f64,
     pub flatten_ms: f64,
     pub chunk_ms: f64,
     pub enrich_ms: f64,
@@ -142,9 +143,14 @@ impl PublishFormatter {
         let json_bytes = json_buf.to_vec();
         tokio::task::spawn_blocking(move || {
             set_thread_name("publish-batch");
+            let parse_start = Instant::now();
             let messages: Value = serde_json::from_slice(&json_bytes)
                 .map_err(|e| Error::from_reason(format!("JSON parse: {e}")))?;
-            process_batch_impl(messages, config)
+            let json_parse_ms = parse_start.elapsed().as_secs_f64() * 1000.0;
+            let mut result = process_batch_impl(messages, config)?;
+            result.timing.json_parse_ms = json_parse_ms;
+            result.timing.total_ms += json_parse_ms;
+            Ok(result)
         })
         .await
         .map_err(|e| Error::from_reason(format!("Task panicked: {e}")))?
@@ -307,6 +313,7 @@ fn process_batch_impl(messages: Value, config: BatchConfig) -> Result<BatchResul
         total_readings_input,
         successfully_chunked,
         timing: BatchTiming {
+            json_parse_ms: 0.0,
             flatten_ms,
             chunk_ms,
             enrich_ms,

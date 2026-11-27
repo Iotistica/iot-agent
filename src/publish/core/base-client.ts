@@ -33,6 +33,13 @@ export abstract class BaseMqttClient extends EventEmitter implements MqttConnect
 	private baseClientId?: string;
 	private connectedAt = 0;
 	private rapidDropCount = 0;
+	private connectionPromise: Promise<void> | null = null;
+	private disconnectPromise: Promise<void> | null = null;
+	private cancelConnect?: (error: Error) => void;
+
+	private runtimeLogContext(client: MqttClient): Record<string, unknown> {
+		return { ...this.getLogContext(), clientId: client.options.clientId };
+	}
 
 	constructor(protected readonly logger?: AgentLogger) {
 		super();
@@ -62,127 +69,117 @@ export abstract class BaseMqttClient extends EventEmitter implements MqttConnect
 	}
 
 	public async connect(): Promise<void> {
-		const options = this.buildMqttOptions();
-		this.baseClientId = typeof options.clientId === 'string' ? options.clientId : undefined;
-		this.rapidDropCount = 0;
+		if (this.disconnectPromise) await this.disconnectPromise;
+		if (this.client?.connected && this.connected) return;
+		if (this.connectionPromise) return this.connectionPromise;
 
-		await new Promise<void>((resolve, reject) => {
-			const client = mqtt.connect(options as any);
-			// Assign immediately so disconnect() can always call end(), even if
-			// the initial connection fails and this.client would otherwise stay null.
+		// MQTT.js owns automatic reconnection. Reuse its existing transport.
+		const options = this.client ? undefined : this.buildMqttOptions();
+		const client = this.client ?? mqtt.connect(options as IClientOptions);
+		if (!this.client) {
 			this.client = client;
-			let initialized = false;
+			this.baseClientId = client.options.clientId;
+			this.rapidDropCount = 0;
+			this.attachLifecycle(client);
+		}
+		if (client.connected) return;
 
-			const markConnected = () => {
-				const wasConnected = this.connected;
-				this.connected = true;
-				this.connectedAt = Date.now();
-
-				if (!wasConnected) {
-					this.logger?.infoSync('Destination connected', {
-						component: LogComponents.agent,
-						destination: this.providerName,
-						...this.getLogContext(),
-					});
-					this.emit('connect');
-					this.onConnected();
-				}
+		const attempt = new Promise<void>((resolve, reject) => {
+			const cleanup = () => {
+				clearTimeout(timer);
+				client.removeListener('connect', onConnect);
+				client.removeListener('error', onError);
+				this.cancelConnect = undefined;
 			};
-
-			const onConnect = () => {
-				markConnected();
-				if (!initialized) {
-					initialized = true;
-					client.removeListener('error', onError);
-					resolve();
-				}
-			};
-
-			const onCloseLike = () => {
-				const wasConnected = this.connected;
-				this.connected = false;
-				if (wasConnected) {
-					this.logger?.infoSync('Destination disconnected', {
-						component: LogComponents.agent,
-						destination: this.providerName,
-						...this.getLogContext(),
-					});
-					this.trackRapidDrop(client);
-				}
-			};
-
-			const onDisconnect = () => {
-				onCloseLike();
-				this.emit('disconnect');
-			};
-
-			const onOffline = () => {
-				onCloseLike();
-			};
-
-			const onReconnect = () => {
-				this.logger?.infoSync('Destination reconnecting', {
-					component: LogComponents.agent,
-					destination: this.providerName,
-					...this.getLogContext(),
-				});
-			};
-
-			const onEnd = () => {
-				onCloseLike();
-			};
-
-			const onClose = () => {
-				onCloseLike();
-			};
-
-			const onError = (err: Error) => {
-				if (!initialized) {
-					initialized = true;
-					// Keep onConnect registered — mqtt.js will keep reconnecting
-					// internally, and markConnected() must fire when it succeeds.
-					reject(err);
-				}
-			};
-
-			client.on('connect', onConnect);
+			const onConnect = () => { cleanup(); resolve(); };
+			const onError = (error: Error) => { cleanup(); reject(error); };
+			const timer = setTimeout(() => onError(new Error(`${this.providerName}: connection timed out`)),
+				client.options.connectTimeout ?? 30000);
+			this.cancelConnect = onError;
+			client.once('connect', onConnect);
 			client.once('error', onError);
+		});
+		this.connectionPromise = attempt;
+		try {
+			await attempt;
+		} finally {
+			if (this.connectionPromise === attempt) this.connectionPromise = null;
+		}
+	}
 
-			client.on('error', (err) => {
-				if (!this.client) return;
-				this.logger?.debugSync('Destination connection error', {
-					component: LogComponents.agent,
-					destination: this.providerName,
-					error: err instanceof Error ? err.message : String(err),
-					...this.getLogContext(),
+	private attachLifecycle(client: MqttClient): void {
+		const current = () => this.client === client;
+		client.on('connect', () => {
+			if (!current()) return;
+			const wasConnected = this.connected;
+			this.connected = true;
+			this.connectedAt = Date.now();
+			if (!wasConnected) {
+				this.logger?.infoSync('Destination connected', {
+					component: LogComponents.agent, destination: this.providerName,
+					...this.runtimeLogContext(client),
 				});
-				if (this.listenerCount('error') > 0) {
-					this.emit('error', err);
-				}
+				this.emit('connect');
+				this.onConnected();
+			}
+		});
+		const onCloseLike = () => {
+			if (!current() || !this.connected) return;
+			this.connected = false;
+			this.logger?.infoSync('Destination disconnected', {
+				component: LogComponents.agent, destination: this.providerName,
+				...this.runtimeLogContext(client),
 			});
-
-			client.on('disconnect', onDisconnect);
-			client.on('offline', onOffline);
-			client.on('reconnect', onReconnect);
-			client.on('end', onEnd);
-			client.on('close', onClose);
-			client.on('message', (receivedTopic, payload, packet) => {
-				const handler = this.messageHandlers.get(receivedTopic);
-				if (handler) handler(receivedTopic, payload, !!packet.retain);
+			this.trackRapidDrop(client);
+		};
+		client.on('disconnect', () => {
+			if (!current()) return;
+			onCloseLike();
+			this.emit('disconnect');
+		});
+		for (const event of ['offline', 'close', 'end'] as const) client.on(event, onCloseLike);
+		client.on('reconnect', () => {
+			if (!current()) return;
+			this.logger?.infoSync('Destination reconnecting', {
+				component: LogComponents.agent, destination: this.providerName,
+				...this.runtimeLogContext(client),
 			});
+		});
+		client.on('error', (err) => {
+			if (!current()) return;
+			this.logger?.debugSync('Destination connection error', {
+				component: LogComponents.agent, destination: this.providerName,
+				error: err.message, ...this.runtimeLogContext(client),
+			});
+			if (this.listenerCount('error') > 0) this.emit('error', err);
+		});
+		client.on('message', (topic, payload, packet) => {
+			if (!current()) return;
+			this.messageHandlers.get(topic)?.(topic, payload, !!packet.retain);
 		});
 	}
 
 	public async disconnect(): Promise<void> {
+		if (this.disconnectPromise) return this.disconnectPromise;
 		this.onPreDisconnect();
-		if (!this.client) return;
 		const client = this.client;
+		if (!client) return;
 		this.client = null;
 		this.connected = false;
 		this.rapidDropCount = 0;
-		// force=true stops any pending reconnect timer immediately
-		await new Promise<void>((resolve) => client.end(true, {}, () => resolve()));
-		this.emit('disconnect');
+		this.connectedAt = 0;
+		this.cancelConnect?.(new Error(`${this.providerName}: connection cancelled`));
+		this.connectionPromise = null;
+		const closing = Promise.resolve().then(() => new Promise<void>((resolve) => {
+			client.end(true, {}, () => resolve());
+		}));
+		this.disconnectPromise = closing;
+		try {
+			await closing;
+			this.emit('disconnect');
+		} finally {
+			if (this.disconnectPromise === closing) this.disconnectPromise = null;
+		}
 	}
 
 	/**
@@ -207,14 +204,15 @@ export abstract class BaseMqttClient extends EventEmitter implements MqttConnect
 
 		const suffix = randomBytes(3).toString('hex');
 		const newClientId = `${this.baseClientId}-${suffix}`;
+		const previousClientId = client.options.clientId;
 		client.options.clientId = newClientId;
 		this.rapidDropCount = 0;
 
-		this.logger?.warnSync('Destination clientId collision detected, rotating', {
+		this.logger?.warnSync('Suspected destination clientId collision, rotating', {
 			component: LogComponents.agent,
 			destination: this.providerName,
 			...this.getLogContext(),
-			previousClientId: this.baseClientId,
+			previousClientId,
 			newClientId,
 		});
 	}

@@ -64,7 +64,7 @@ This is the main publish cycle. It runs when the batcher emits 'flush'.
 - `[Metrics] Socket paused for batcher drain` — messageCount, remainingInBatcher, cappedAt
 - `[Metrics] Publish cycle phase breakdown` — interceptorMs, qualitySampleMs, driftMs, anomalyMs, buildPayloadMs, publishOnlineMs, totalMs
 - `[Metrics] publishOnline phase breakdown` — persistMs, compressCacheMs, routeMs, totalOnlineMs
-- `[Publish:Rust] batch completed` — metaMs, stringifyMs, jsonBytes, wallMs, flattenMs, chunkMs, enrichMs, serializeMs, compressMs, totalOffThreadMs, mainThreadMs
+- `[Publish:Rust] batch completed` — metaMs, stringifyMs, jsonParseMs, jsonBytes, wallMs, flattenMs, chunkMs, enrichMs, serializeMs, compressMs, totalOffThreadMs, mainThreadMs
 - `[R3] Batch processing started/completed` — batchSize, totalDurationMs, avgMsPerItem, concurrency
 - `[Metrics] Publish cycle completed` — publishCycleDurationMs
 
@@ -72,9 +72,19 @@ This is the main publish cycle. It runs when the batcher emits 'flush'.
 
 **Problem**: unbounded `take()` drains ALL accumulated messages. If a cycle takes longer than the production interval, the next cycle gets even more messages → snowball → IPC buffer-full disconnects.
 
-**Solution**: `MAX_MESSAGES_PER_CYCLE = 20` constant in manager.ts. `batcher.takeUpTo(20)` takes at most 20 messages per cycle, leaving the rest. The `finally` block self-retriggers with `setImmediate` if messages remain.
+**Solution**: `MAX_MESSAGES_PER_CYCLE = 50` constant in manager.ts. `batcher.takeUpTo(50)` takes at most 50 messages per cycle, leaving the rest. The `finally` block self-retriggers with `setImmediate` if messages remain.
 
-**Math**: 20 messages × ~500 readings/msg = ~10K readings per cycle. At ~1s per bounded cycle, throughput is ~20 msgs/sec vs ~15 msgs/sec production rate → system keeps up.
+**Math**: 50 messages × ~500 readings/msg = ~25K readings per cycle. At ~4.5s per bounded cycle, throughput is ~11 msgs/sec.
+
+## Backlog Cap (Anti-OOM)
+
+**Problem**: When production rate exceeds consumption rate (e.g. 100K points, no deadband), the batcher accumulates unboundedly. At 5,892 messages the parsed JS objects consume ~1.4GB of heap → OOM crash.
+
+**Solution**: `MAX_BACKLOG_MESSAGES = 500` in manager.ts, passed to `MessageBatcher` as `maxBacklog`. When `_messages.length > maxBacklog`, the batcher sheds the oldest messages down to 80% of the limit (400). This keeps heap usage bounded at ~125MB for the batcher.
+
+**Log**: `[Backlog] Shed N oldest messages for 'endpoint'` with `backlog was X, capped to Y, lifetime shed: Z`. The drain metrics log includes `totalShed` for ongoing visibility.
+
+**Trade-off**: At 100K points with no deadband, the system publishes at its max sustainable rate and drops the oldest messages it can't keep up with. Once users enable OPC UA deadband (reducing effective rate by 60-80%), shedding stops and everything gets published.
 
 ## buildPayload() — CAUTION: Format Mismatch
 
@@ -110,17 +120,20 @@ Format resolution: `resolvePayloadFormatForBinding()` reads `subscription.payloa
 
 3. **`serialize_payload(payload, compress, level)`** — standalone JSON+zstd serialization. Used by the JS fallback path.
 
-### Rust batch phases (process_batch_impl)
+### Rust batch phases (process_batch_from_json path)
 
 ```
-1. flatten_messages()     — unwrap .readings[] arrays into flat Vec<&Value>
-2. chunk_readings()       — size-estimate + split into bounded chunks
+0. serde_json::from_slice()  — parse JSON buffer into Value (timed as json_parse_ms, included in totalMs)
+1. flatten_messages()        — unwrap .readings[] arrays into flat Vec<&Value>
+2. chunk_readings()          — size-estimate + split into bounded chunks
 3. per-chunk:
    a. enrich (tags/ml/custom envelope)
    b. serde_json::to_string (serialize)
    c. zstd::encode_all (compress, if enabled)
 4. Return BatchResult { chunks[], timing, quarantined_count }
 ```
+
+**mainThreadMs** = wallMs - timing.totalMs = pure event-loop contention (promise resolution delay). All Rust work including JSON parse is in totalOffThreadMs.
 
 Thread naming: Rust threads show as `publish-batch` in `top` (via `prctl(PR_SET_NAME)`).
 
@@ -245,6 +258,11 @@ Runs inside `publishBatch()` between anomaly and buildPayload. Accumulates messa
 ### Rust mainThreadMs much larger than stringify + offThread
 **Cause**: Event loop congestion delaying promise resolution. The wall time includes waiting for the `spawn_blocking` promise to resolve, which depends on event loop availability.
 **Fix**: Reduce synchronous work earlier in the cycle to free the event loop.
+
+### Heap exhaustion from batcher backlog
+**Log**: `[Backlog] Shed N oldest messages` or no log at all (OOM crash before shedding was added)
+**Cause**: Production rate exceeds consumption rate → batcher accumulates indefinitely → 1.4GB+ heap at 5K+ messages
+**Fix**: `MAX_BACKLOG_MESSAGES = 500` sheds oldest messages. If shedding is frequent, users should enable OPC UA deadband to reduce production rate.
 
 ### "Publish batch skipped: previous cycle still running"
 **Log**: Appears with increasing `pendingMessages` count

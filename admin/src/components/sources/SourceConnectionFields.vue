@@ -222,6 +222,23 @@ onMounted(() => { if (props.protocol === 'bacnet') loadVendors() })
           style="width: 100%"
         />
       </a-form-item>
+      <a-form-item label="Deadband Type" extra="Suppress notifications for small value changes. Absolute uses engineering units; Percent uses % of the value range.">
+        <a-select :value="get('deadbandType', 'none')" @update:value="set('deadbandType', $event)">
+          <a-select-option value="none">None (report every change)</a-select-option>
+          <a-select-option value="absolute">Absolute</a-select-option>
+          <a-select-option value="percent">Percent</a-select-option>
+        </a-select>
+      </a-form-item>
+      <a-form-item v-if="get('deadbandType', 'none') !== 'none'" label="Deadband Value"
+        :extra="(get('deadbandType', 'none') as string) === 'absolute' ? 'Minimum change in engineering units to trigger a notification.' : 'Minimum change as % of the value range.'">
+        <a-input-number
+          :value="get('deadbandValue', 0.5)"
+          :min="0"
+          :step="0.1"
+          style="width: 100%"
+          @update:value="(v: number) => set('deadbandValue', v)"
+        />
+      </a-form-item>
     </template>
     <a-form-item label="Security Mode" :name="['connection', 'securityMode']">
       <a-select :value="get('securityMode', 'None')" @update:value="set('securityMode', $event)">

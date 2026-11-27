@@ -1221,7 +1221,10 @@ export class AdapterManager extends EventEmitter {
 
 			const publishInterval = (device.connection as any)?.publishingInterval ?? (device as any).pollInterval ?? 1000;
 			const samplingInterval = (device.connection as any)?.samplingInterval ?? 500;
-			await subscriber.subscribe(nodeConfigs, publishInterval, samplingInterval);
+			const deadbandTypeStr = (device.connection as any)?.deadbandType as string | undefined;
+			const deadbandType = deadbandTypeStr === 'absolute' ? 1 : deadbandTypeStr === 'percent' ? 2 : 0;
+			const deadbandValue = (device.connection as any)?.deadbandValue as number | undefined;
+			await subscriber.subscribe(nodeConfigs, publishInterval, samplingInterval, deadbandType, deadbandValue ?? 0);
 
 			this.rustOpcuaSubscribers.set(device.name, subscriber);
 			this.logger.info(

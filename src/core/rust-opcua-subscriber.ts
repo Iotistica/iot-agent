@@ -71,6 +71,8 @@ interface NativeSubscriberInstance {
 		publishingIntervalMs: number,
 		samplingIntervalMs: number,
 		onData: (batch: Buffer) => void,
+		deadbandType?: number,
+		deadbandValue?: number,
 	): Promise<void>;
 	disconnect(): Promise<void>;
 	isConnected(): boolean;
@@ -146,9 +148,11 @@ export class RustOpcuaSubscriber {
 		nodes: NodeConfig[],
 		publishingIntervalMs: number,
 		samplingIntervalMs: number,
+		deadbandType?: number,
+		deadbandValue?: number,
 	): Promise<void> {
 		this.logger.info(
-			`[opcua-rust] Subscribing to ${nodes.length} nodes (pub=${publishingIntervalMs}ms, sample=${samplingIntervalMs}ms)`,
+			`[opcua-rust] Subscribing to ${nodes.length} nodes (pub=${publishingIntervalMs}ms, sample=${samplingIntervalMs}ms, deadband=${deadbandType ?? 0}:${deadbandValue ?? 0})`,
 		);
 
 		const nativeNodes = nodes.map((n) => ({
@@ -200,6 +204,8 @@ export class RustOpcuaSubscriber {
 					}
 				}
 			},
+			deadbandType,
+			deadbandValue,
 		);
 
 		const subscribed = this.native.getSubscribedCount();
@@ -211,6 +217,8 @@ export class RustOpcuaSubscriber {
 			requestedNodes: nodes.length,
 			publishingIntervalMs: publishingIntervalMs,
 			samplingIntervalMs: samplingIntervalMs,
+			deadbandType: deadbandType ?? 0,
+			deadbandValue: deadbandValue ?? 0,
 		});
 	}
 

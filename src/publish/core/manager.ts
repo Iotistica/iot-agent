@@ -52,7 +52,11 @@ const QUEUE_PAUSE_THRESHOLD_BYTES = 50 * 1024 * 1024;  // 50 MB warning threshol
 // Max IPC messages per publish cycle — prevents the snowball effect where
 // unbounded take() drains ALL accumulated messages, causing each cycle to
 // take longer and accumulate even more for the next one.
-const MAX_MESSAGES_PER_CYCLE = 20;
+const MAX_MESSAGES_PER_CYCLE = 50;
+// Hard ceiling on batcher backlog — sheds oldest messages beyond this to
+// prevent heap exhaustion when publish can't keep up with production rate.
+// 500 msgs × ~250KB ≈ 125MB — well within Node.js heap limits.
+const MAX_BACKLOG_MESSAGES = 500;
 const QUEUE_RESUME_THRESHOLD_BYTES = 10 * 1024 * 1024; // 10 MB resume threshold
 const QUEUE_CHECK_INTERVAL_MS = 1000;                   // Check every 1 second
 
@@ -321,7 +325,7 @@ export class PublishManager extends EventEmitter {
 	) {
 		super();
 
-		this.batcher = new MessageBatcher(config, MAX_BATCH_MESSAGES, MAX_BATCH_BYTES, logger);
+		this.batcher = new MessageBatcher(config, MAX_BATCH_MESSAGES, MAX_BATCH_BYTES, logger, MAX_BACKLOG_MESSAGES);
 		this.connection = new SocketConnection(config, logger);
 		this.compressor = new PayloadCompressor(
 			{ useMsgpack: useMsgpackPoc, useKeyCompaction: useKeyCompactionPoc, useDeflate: useDeflatePoc },
@@ -797,6 +801,7 @@ export class PublishManager extends EventEmitter {
 				messageCount: batch.messageCount,
 				remainingInBatcher: remainingAfterTake,
 				cappedAt: MAX_MESSAGES_PER_CYCLE,
+				totalShed: this.batcher.totalShed,
 				queueBytes: batch.totalBytes,
 				queueMB: (batch.totalBytes / (1024 * 1024)).toFixed(2),
 			});
@@ -1565,6 +1570,7 @@ export class PublishManager extends EventEmitter {
 					quarantined: batchResult.quarantinedCount,
 					metaMs: metaMs.toFixed(2),
 					stringifyMs: stringifyMs.toFixed(2),
+					jsonParseMs: batchResult.timing.jsonParseMs.toFixed(2),
 					jsonBytes: jsonBuf.length,
 					wallMs: rustWallMs.toFixed(2),
 					flattenMs: batchResult.timing.flattenMs.toFixed(2),

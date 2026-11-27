@@ -18,18 +18,22 @@ export class MessageBatcher extends EventEmitter {
 	private _totalBytes = 0;
 	private _firstMessageTime = Date.now();
 	private _totalReceived = 0;  // lifetime counter (never reset)
+	private _totalShed = 0;      // lifetime counter of messages dropped by backlog cap
 
 	private readonly delimiterRegex: RegExp;
 	private readonly delimiterLiteral?: string;
 	private readonly delimiterLiteralBytes?: Buffer;
+	private readonly maxBacklog: number;
 
 	constructor(
     private readonly config: DeviceConfig,
     private readonly maxMessages: number,
     private readonly maxBytes: number,
     private readonly logger?: Logger,
+    maxBacklog = 500,
 	) {
 		super();
+		this.maxBacklog = maxBacklog;
 		if (!this.isAsciiSafe(config.eomDelimiter)) {
 			throw new Error(`Invalid eom_delimiter: ${config.eomDelimiter}. Delimiter must be ASCII-safe.`);
 		}
@@ -52,6 +56,7 @@ export class MessageBatcher extends EventEmitter {
 	get firstMessageTime(): number { return this._firstMessageTime; }
 	get messageCount(): number { return this._messages.length; }
 	get totalReceived(): number { return this._totalReceived; }
+	get totalShed(): number { return this._totalShed; }
 
 
 	/** Called by EndpointConnection whenever data arrives on the socket. */
@@ -253,11 +258,32 @@ export class MessageBatcher extends EventEmitter {
 		this._totalReceived++;
 		this.emit('message-added');
 
+		// Backlog cap: shed oldest messages to prevent unbounded heap growth.
+		// This triggers when the publish cycle can't keep up with the production
+		// rate — the flush fires but gets skipped because a cycle is running,
+		// so messages accumulate. Without this, the heap grows until OOM.
+		if (this._messages.length > this.maxBacklog) {
+			const target = Math.floor(this.maxBacklog * 0.8);
+			const dropCount = this._messages.length - target;
+			const dropped = this._messages.splice(0, dropCount);
+			const droppedBytes = dropped.reduce(
+				(sum, msg) => sum + (typeof msg === 'string' ? Buffer.byteLength(msg, 'utf8') : 250),
+				0,
+			);
+			this._totalBytes = Math.max(0, this._totalBytes - droppedBytes);
+			this._totalShed += dropCount;
+			this.logger?.warn(
+				`[Backlog] Shed ${dropCount} oldest messages for '${deviceName}' ` +
+				`(backlog was ${this._messages.length + dropCount}, capped to ${this._messages.length}, ` +
+				`lifetime shed: ${this._totalShed})`,
+			);
+		}
+
 		// Safety: force flush if batch grows past hard limits
 		if (this._messages.length >= this.maxMessages || this._totalBytes >= this.maxBytes) {
 			this.logger?.warn(
 				`Batch safety limit reached for '${deviceName}' ` +
-        `(${this._messages.length} msgs / ${(this._totalBytes / (1024 * 1024)).toFixed(1)} MB). Force flushing.`,
+				`(${this._messages.length} msgs / ${(this._totalBytes / (1024 * 1024)).toFixed(1)} MB). Force flushing.`,
 			);
 			this.emit('flush');
 			return;

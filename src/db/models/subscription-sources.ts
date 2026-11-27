@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { PublishSubscriptionRoute } from './models/publish-subscriptions.model.js';
+import type { PublishSubscriptionRoute } from './publish-subscriptions.model.js';
 
 export function writeSubscriptionSources(
 	db: DatabaseSync,

@@ -87,6 +87,12 @@ export const OPCUAConnectionSchema = z.object({
   
 	/** Subscription sampling interval in milliseconds (only if useSubscription=true) */
 	samplingInterval: z.number().int().positive().default(500),
+
+	/** Deadband type for monitored items: 'none' reports every change, 'absolute' uses engineering units, 'percent' uses % of range */
+	deadbandType: z.enum(['none', 'absolute', 'percent']).default('none'),
+
+	/** Deadband threshold value (meaning depends on deadbandType) */
+	deadbandValue: z.number().min(0).default(0),
   
 	/** Maximum monitored items per subscription (default: 5000) */
 	maxMonitoredItemsPerSubscription: z.number().int().positive().default(5000),

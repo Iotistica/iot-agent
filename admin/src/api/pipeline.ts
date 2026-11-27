@@ -1,5 +1,7 @@
 import { client } from './client'
 
+const PIPELINE_TIMEOUT_MS = 30000
+
 export interface SubscriptionActivity {
   key: string
   subscriptionId: number | null
@@ -64,15 +66,22 @@ export interface PipelineOverview {
 }
 
 export const pipelineApi = {
-  getSubscriptions(): Promise<SubscriptionActivity[]> {
-    return client.get<{ subscriptions: SubscriptionActivity[] }>('/v1/pipeline/subscriptions').then(r => r.data.subscriptions)
+   getSubscriptions(): Promise<SubscriptionActivity[]> {
+    return client.get<{ subscriptions: SubscriptionActivity[] }>(
+      '/v1/pipeline/subscriptions',
+      { timeout: PIPELINE_TIMEOUT_MS }
+    ).then(r => r.data.subscriptions)
   },
   getEvents(limit = 100, protocol?: string): Promise<ActivityEvent[]> {
     const query = protocol ? `?limit=${limit}&protocol=${encodeURIComponent(protocol)}` : `?limit=${limit}`
     return client.get<{ events: ActivityEvent[] }>(`/v1/pipeline/events${query}`).then(r => r.data.events)
   },
   getPoints(): Promise<ActivityEvent[]> {
-    return client.get<{ points: ActivityEvent[] }>('/v1/pipeline/points').then(r => r.data.points)
+    return client
+      .get<{ points: ActivityEvent[] }>('/v1/pipeline/points', {
+        timeout: PIPELINE_TIMEOUT_MS
+      })
+      .then(r => r.data.points)
   },
   getPointHistory(key: string): Promise<Array<{ ts: number; value: unknown }>> {
     return client.get<{ samples: Array<{ ts: number; value: unknown }> }>('/v1/pipeline/points/history', { params: { key } }).then(r => r.data.samples)
@@ -81,6 +90,9 @@ export const pipelineApi = {
     return client.get<{ counters: Record<string, number> }>('/v1/pipeline/throughput').then(r => r.data.counters)
   },
   getOverview(): Promise<PipelineOverview> {
-    return client.get<{ overview: PipelineOverview }>('/v1/pipeline/overview').then(r => r.data.overview)
+    return client.get<{ overview: PipelineOverview }>(
+      '/v1/pipeline/overview',
+      { timeout: PIPELINE_TIMEOUT_MS }
+    ).then(r => r.data.overview)
   },
 }

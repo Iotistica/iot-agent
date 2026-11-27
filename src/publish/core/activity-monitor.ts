@@ -94,10 +94,14 @@ const MAX_EVENTS_PER_PROTOCOL = 2000;
 // Per-point value history (bounded ring per point, trailing window) backing the
 // Data Explorer history chart. Separate from the per-protocol event feed so a
 // busy protocol can't crowd a point's samples out.
-const MAX_HISTORY_SAMPLES_PER_POINT = 720;
+const MAX_HISTORY_SAMPLES_PER_POINT = 500;
 const HISTORY_WINDOW_MS = 60 * 60 * 1000;
 const MAX_HISTORY_POINTS = 5000;
 const EVICTION_HEADROOM = 500;
+// Short-lived UI snapshots; never delay or throttle the publishing path.
+const POINT_SNAPSHOT_TTL_MS = 500;
+const OVERVIEW_SNAPSHOT_TTL_MS = 1000;
+const POINT_STALE_MS = 60 * 60 * 1000;
 
 class EventRing {
 	private buf: (ActivityEvent | undefined)[];
@@ -134,6 +138,49 @@ class EventRing {
 
 export interface PointHistorySample { ts: number; value: unknown }
 
+// Grow lazily up to capacity, then overwrite the oldest sample in O(1).
+class HistoryRing {
+	private samples: PointHistorySample[] = [];
+	private head = 0;
+	private count = 0;
+
+	last(): PointHistorySample | undefined {
+		return this.count ? this.samples[(this.head + this.count - 1) % MAX_HISTORY_SAMPLES_PER_POINT] : undefined;
+	}
+
+	push(sample: PointHistorySample): void {
+		const capacity = MAX_HISTORY_SAMPLES_PER_POINT;
+		if (this.count === capacity) {
+			this.samples[this.head] = sample;
+			this.head = (this.head + 1) % capacity;
+		} else {
+			this.samples[(this.head + this.count) % capacity] = sample;
+			this.count++;
+		}
+	}
+
+	prune(cutoff: number): void {
+		while (this.count && this.samples[this.head].ts < cutoff) {
+			// Release references to expired values without shifting the array.
+			delete this.samples[this.head];
+			this.head = (this.head + 1) % MAX_HISTORY_SAMPLES_PER_POINT;
+			this.count--;
+		}
+	}
+
+	read(cutoff: number): PointHistorySample[] {
+		const result: PointHistorySample[] = [];
+		for (let i = 0; i < this.count; i++) {
+			const sample = this.samples[(this.head + i) % MAX_HISTORY_SAMPLES_PER_POINT];
+			if (sample.ts >= cutoff) result.push(sample);
+		}
+		return result;
+	}
+}
+
+type OverviewStats = { activePoints: number; activeDevices: number; goodQualityPct: number | null };
+
+
 export function pointHistoryKey(p: { protocol: string; endpointName: string; pointIdentityEndpointName?: string; metric: string; normalizedName?: string }): string {
 	return JSON.stringify([p.protocol, p.pointIdentityEndpointName || p.endpointName, p.normalizedName || p.metric]);
 }
@@ -167,7 +214,9 @@ class ActivityMonitor {
 	private bySubscription = new Map<string, SubscriptionActivity>();
 	// Separate from the bounded event history so each point remains visible while
 	// it is active, even when other points generate more recent events.
-	private latestByPoint = new Map<string, ActivityEvent>();
+	private latestByPoint = new Map<string, { event: ActivityEvent; ts: number }>();
+	private pointsSnapshot?: { expiresAt: number; points: ActivityEvent[] };
+	private overviewSnapshot?: { expiresAt: number; stats: OverviewStats };
 	// Keyed by lowercased protocol — each protocol gets its own ring buffer so a
 	// high-volume one (e.g. many BACnet points polling every few seconds) can
 	// never evict a quieter protocol's history. `id` stays a single monotonic
@@ -175,7 +224,7 @@ class ActivityMonitor {
 	// into one correctly-ordered feed.
 	private eventsByProtocol = new Map<string, EventRing>();
 	private nextEventId = 1;
-	private historyByPoint = new Map<string, PointHistorySample[]>();
+	private historyByPoint = new Map<string, HistoryRing>();
 	private _flushNow: string | undefined;
 	private _flushNowMs: number | undefined;
 	// Monotonic, never-evicted point counter per protocol (unlike eventsByProtocol,
@@ -345,7 +394,7 @@ class ActivityMonitor {
 		};
 
 		const protocolKey = params.protocol.toLowerCase();
-		this.latestByPoint.set(`${protocolKey}\0${params.endpointName}\0${params.metric}`, event);
+		this.latestByPoint.set(`${protocolKey}\0${params.endpointName}\0${params.metric}`, { event, ts: nowMs });
 		this._recordHistory(event, nowMs);
 		let ring = this.eventsByProtocol.get(protocolKey);
 		if (!ring) {
@@ -404,37 +453,43 @@ class ActivityMonitor {
 					this.historyByPoint.delete(k);
 				}
 			}
-			this.historyByPoint.set(key, [{ ts: nowMs, value: event.value }]);
+			const history = new HistoryRing();
+			history.push({ ts: nowMs, value: event.value });
+			this.historyByPoint.set(key, history);
 			return;
 		}
-		const last = samples[samples.length - 1];
+		const last = samples.last();
 		if (last && nowMs - last.ts < 1000 && last.value === event.value) return;
 		samples.push({ ts: nowMs, value: event.value });
-		const cutoff = nowMs - HISTORY_WINDOW_MS;
-		let drop = Math.max(0, samples.length - MAX_HISTORY_SAMPLES_PER_POINT);
-		while (drop < samples.length && samples[drop].ts < cutoff) drop++;
-		if (drop > 0) samples.splice(0, drop);
+		samples.prune(nowMs - HISTORY_WINDOW_MS);
 		this.historyByPoint.delete(key);
 		this.historyByPoint.set(key, samples);
 	}
 
 	getPointHistory(key: string): PointHistorySample[] {
 		const cutoff = Date.now() - HISTORY_WINDOW_MS;
-		return (this.historyByPoint.get(key) ?? []).filter((s) => s.ts >= cutoff);
+		return this.historyByPoint.get(key)?.read(cutoff) ?? [];
 	}
 
 	getLatestPoints(): ActivityEvent[] {
 		const now = Date.now();
-		const staleBefore = now - 60 * 60 * 1000;
-		const points: ActivityEvent[] = [];
-		for (const [key, event] of this.latestByPoint) {
-			if (Date.parse(event.timestamp) < staleBefore) {
+		if (this.pointsSnapshot && now < this.pointsSnapshot.expiresAt) {
+			return this.pointsSnapshot.points;
+		}
+		const staleBefore = now - POINT_STALE_MS;
+		const entries: { event: ActivityEvent; ts: number }[] = [];
+		for (const [key, entry] of this.latestByPoint) {
+			if (entry.ts < staleBefore) {
 				this.latestByPoint.delete(key);
 				continue;
 			}
-			points.push({ ...event, endpointName: displayEndpointName(event.endpointName) });
+			entries.push(entry);
 		}
-		return points.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+		entries.sort((a, b) => b.ts - a.ts);
+		const points = entries.map(({ event }) => ({ ...event, endpointName: displayEndpointName(event.endpointName) }));
+		// Snapshot is read-only by convention (REST serialization does not mutate it).
+		this.pointsSnapshot = { expiresAt: now + POINT_SNAPSHOT_TTL_MS, points };
+		return points;
 	}
 
 	/** Cumulative points recorded per protocol since agent start — never resets or evicts. */
@@ -511,8 +566,12 @@ class ActivityMonitor {
 	 * decommissioned device/point doesn't linger in lastSeenByPoint forever. Cheap to
 	 * scan at the cardinalities this agent sees (low thousands of distinct points).
 	 */
-	getOverviewStats(windowMs = 5 * 60 * 1000): { activePoints: number; activeDevices: number; goodQualityPct: number | null } {
+	getOverviewStats(windowMs = 5 * 60 * 1000): OverviewStats {
 		const now = Date.now();
+		const cacheable = windowMs === 5 * 60 * 1000;
+		if (cacheable && this.overviewSnapshot && now < this.overviewSnapshot.expiresAt) {
+			return { ...this.overviewSnapshot.stats };
+		}
 		const STALE_MS = 60 * 60 * 1000; // 1 hour — bounds memory for decommissioned points
 		let activePoints = 0;
 		const activeDeviceKeys = new Set<string>();
@@ -529,11 +588,13 @@ class ActivityMonitor {
 			}
 		}
 
-		return {
+		const stats = {
 			activePoints,
 			activeDevices: activeDeviceKeys.size,
 			goodQualityPct: this.getRollingQualityPct(windowMs),
 		};
+		if (cacheable) this.overviewSnapshot = { expiresAt: now + OVERVIEW_SNAPSHOT_TTL_MS, stats };
+		return { ...stats };
 	}
 }
 

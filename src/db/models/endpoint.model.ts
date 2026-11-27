@@ -6,6 +6,7 @@
 import { randomUUID } from 'crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { getDatabase, transact } from '../sqlite';
+import { EndpointDataPointModel } from './endpoint-data-points.model';
 import { EndpointOutputModel } from './endpoint-outputs.model';
 
 export interface Endpoint {
@@ -28,7 +29,6 @@ export interface Endpoint {
 type EndpointRow = Omit<Endpoint, 'enabled' | 'connection' | 'data_points' | 'metadata'> & {
   enabled: number;
   connection: string | Record<string, any>;
-  data_points?: string | any[] | null;
   metadata?: string | Record<string, any> | null;
   group_name?: string | null;
 };
@@ -50,12 +50,13 @@ export class DuplicateEndpointConnectionError extends Error {
 
 export class EndpointModel {
 	private static table = 'endpoints';
+	private static columns = 'id, uuid, fingerprint, name, protocol, group_name, enabled, poll_interval, connection, metadata, lastSeenAt, created_at, updated_at';
 
 	private static getDb(): DatabaseSync {
 		return getDatabase();
 	}
 
-	private static parseRow(row: EndpointRow | undefined): Endpoint | null {
+	private static parseRow(row: EndpointRow | undefined, includeDataPoints = true): Endpoint | null {
 		if (!row) {
 			return null;
 		}
@@ -70,7 +71,7 @@ export class EndpointModel {
 			enabled: !!row.enabled,
 			poll_interval: row.poll_interval,
 			connection: typeof row.connection === 'string' ? JSON.parse(row.connection) : row.connection,
-			data_points: row.data_points ? (typeof row.data_points === 'string' ? JSON.parse(row.data_points) : row.data_points) : null,
+			...(includeDataPoints ? { data_points: EndpointDataPointModel.getByEndpoint(row.id!) } : {}),
 			metadata: row.metadata ? (typeof row.metadata === 'string' ? JSON.parse(row.metadata) : row.metadata) : null,
 			lastSeenAt: row.lastSeenAt ? new Date(row.lastSeenAt as any) : undefined,
 			created_at: row.created_at ? new Date(row.created_at as any) : undefined,
@@ -78,9 +79,9 @@ export class EndpointModel {
 		};
 	}
 
-	private static parseRows(rows: EndpointRow[]): Endpoint[] {
+	private static parseRows(rows: EndpointRow[], includeDataPoints = true): Endpoint[] {
 		return rows
-			.map((row) => this.parseRow(row))
+			.map((row) => this.parseRow(row, includeDataPoints))
 			.filter((row): row is Endpoint => row !== null);
 	}
 
@@ -95,7 +96,6 @@ export class EndpointModel {
 		if (endpoint.enabled !== undefined || includeDefaults) serialized.enabled = endpoint.enabled === undefined ? 1 : (endpoint.enabled ? 1 : 0);
 		if (endpoint.poll_interval !== undefined || includeDefaults) serialized.poll_interval = endpoint.poll_interval ?? 5000;
 		if (endpoint.connection !== undefined) serialized.connection = JSON.stringify(endpoint.connection);
-		if (endpoint.data_points !== undefined) serialized.data_points = endpoint.data_points ? JSON.stringify(endpoint.data_points) : null;
 		if (endpoint.metadata !== undefined) serialized.metadata = endpoint.metadata ? JSON.stringify(endpoint.metadata) : null;
 		if (endpoint.lastSeenAt !== undefined) {
 			serialized.lastSeenAt = endpoint.lastSeenAt instanceof Date ? endpoint.lastSeenAt.toISOString() : endpoint.lastSeenAt;
@@ -107,29 +107,29 @@ export class EndpointModel {
 	/**
    * Get all protocol adapter devices
    */
-	static async getAll(protocol?: string): Promise<Endpoint[]> {
+	static async getAll(protocol?: string, includeDataPoints = true): Promise<Endpoint[]> {
 		const devices = protocol
-			? this.getDb().prepare(`SELECT * FROM ${this.table} WHERE protocol = ? ORDER BY name ASC`).all(protocol) as unknown as EndpointRow[]
-			: this.getDb().prepare(`SELECT * FROM ${this.table} ORDER BY name ASC`).all() as unknown as EndpointRow[];
+			? this.getDb().prepare(`SELECT ${this.columns} FROM ${this.table} WHERE protocol = ? ORDER BY name ASC`).all(protocol) as unknown as EndpointRow[]
+			: this.getDb().prepare(`SELECT ${this.columns} FROM ${this.table} ORDER BY name ASC`).all() as unknown as EndpointRow[];
 
-		return this.parseRows(devices);
+		return this.parseRows(devices, includeDataPoints);
 	}
 
 	/**
    * Get device by name
    */
-	static async getByName(name: string): Promise<Endpoint | null> {
+	static async getByName(name: string, includeDataPoints = true): Promise<Endpoint | null> {
 		const device = this.getDb()
-			.prepare(`SELECT * FROM ${this.table} WHERE name = ? LIMIT 1`)
+			.prepare(`SELECT ${this.columns} FROM ${this.table} WHERE name = ? LIMIT 1`)
 			.get(name) as unknown as EndpointRow | undefined;
 
-		return this.parseRow(device);
+		return this.parseRow(device, includeDataPoints);
 	}
 
 	/**
    * Get device by UUID (recommended method for cloud/edge sync)
    */
-	static async getByUuid(uuid: string): Promise<Endpoint | null> {
+	static async getByUuid(uuid: string, includeDataPoints = true): Promise<Endpoint | null> {
 		// Guard: UUID must be defined
 		if (!uuid) {
 			console.warn('[WARN] getByUuid called with undefined/empty uuid');
@@ -138,10 +138,10 @@ export class EndpointModel {
     
 		try {
 			const device = this.getDb()
-				.prepare(`SELECT * FROM ${this.table} WHERE uuid = ? LIMIT 1`)
+				.prepare(`SELECT ${this.columns} FROM ${this.table} WHERE uuid = ? LIMIT 1`)
 				.get(uuid) as unknown as EndpointRow | undefined;
 
-			return this.parseRow(device);
+			return this.parseRow(device, includeDataPoints);
 		} catch (error: any) {
 			console.error('[ERROR] getByUuid failed', {
 				uuid,
@@ -157,12 +157,12 @@ export class EndpointModel {
    * Get device by fingerprint (cryptographic hash of physical identity)
    * This is the RECOMMENDED lookup method for discovery - survives name changes
    */
-	static async getByFingerprint(fingerprint: string): Promise<Endpoint | null> {
+	static async getByFingerprint(fingerprint: string, includeDataPoints = true): Promise<Endpoint | null> {
 		const device = this.getDb()
-			.prepare(`SELECT * FROM ${this.table} WHERE fingerprint = ? LIMIT 1`)
+			.prepare(`SELECT ${this.columns} FROM ${this.table} WHERE fingerprint = ? LIMIT 1`)
 			.get(fingerprint) as unknown as EndpointRow | undefined;
 
-		return this.parseRow(device);
+		return this.parseRow(device, includeDataPoints);
 	}
 
 	/**
@@ -176,21 +176,58 @@ export class EndpointModel {
 	 * confirmed duplicate-connection bug; extend the switch if another
 	 * protocol needs the same protection.
 	 */
-	static async findDuplicateConnection(protocol: string, connection: Record<string, any>, excludeUuid?: string): Promise<Endpoint | null> {
-		if (protocol !== 'opcua' || !connection?.endpointUrl) return null;
-		const candidates = await this.getAll(protocol);
-		return candidates.find((e) => (!excludeUuid || e.uuid !== excludeUuid) && e.enabled && e.connection?.endpointUrl === connection.endpointUrl) ?? null;
+	static async findDuplicateConnection(
+    protocol: string,
+    connection: Record<string, any>,
+    excludeUuid?: string
+	): Promise<Endpoint | null> {
+
+		if (protocol !== 'opcua' || !connection?.endpointUrl) {
+			return null;
+		}
+
+		const row = this.getDb().prepare(`
+			SELECT
+				id,
+				uuid,
+				fingerprint,
+				name,
+				protocol,
+				group_name,
+				enabled,
+				poll_interval,
+				connection,
+				metadata,
+				lastSeenAt,
+				created_at,
+				updated_at
+			FROM endpoints
+			WHERE protocol = ?
+			AND enabled = 1
+			AND json_extract(
+				connection, '$.endpointUrl'
+			) = ?
+			AND (? IS NULL OR uuid IS NOT ?)
+			LIMIT 1
+		`).get(
+			protocol,
+			connection.endpointUrl,
+			excludeUuid ?? null,
+			excludeUuid ?? null
+		) as unknown as EndpointRow | undefined;
+
+		return this.parseRow(row, false);
 	}
 
 	/**
    * Get enabled devices for a protocol
    */
-	static async getEnabled(protocol: string): Promise<Endpoint[]> {
+	static async getEnabled(protocol: string, includeDataPoints = true): Promise<Endpoint[]> {
 		const devices = this.getDb()
-			.prepare(`SELECT * FROM ${this.table} WHERE protocol = ? AND enabled = 1 ORDER BY name ASC`)
+			.prepare(`SELECT ${this.columns} FROM ${this.table} WHERE protocol = ? AND enabled = 1 ORDER BY name ASC`)
 			.all(protocol) as unknown as EndpointRow[];
 
-		return this.parseRows(devices);
+		return this.parseRows(devices, includeDataPoints);
 	}
 
 	/**
@@ -209,13 +246,19 @@ export class EndpointModel {
 
 		const columns = Object.keys(serialized);
 		const values = Object.values(serialized);
-		const result = this.getDb()
-			.prepare(
+		const db = this.getDb();
+		let id = 0;
+		transact(db, () => {
+			const result = db.prepare(
 				`INSERT INTO ${this.table} (${columns.map((c) => `"${c}"`).join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`,
-			)
-			.run(...values);
+			).run(...values);
+			id = Number(result.lastInsertRowid);
+			if (device.data_points !== undefined) {
+				EndpointDataPointModel.replaceInTransaction(db, id, device.protocol, device.data_points);
+			}
+		});
+		return await this.getById(id);
 
-		return await this.getById(Number(result.lastInsertRowid));
 	}
 
 	/**
@@ -227,12 +270,12 @@ export class EndpointModel {
 		// Primary: Lookup by fingerprint (if available)
 		let existing: Endpoint | null = null;
 		if (device.fingerprint) {
-			existing = await this.getByFingerprint(device.fingerprint);
+			existing = await this.getByFingerprint(device.fingerprint, false);
 		}
     
 		// Fallback: Lookup by name (for legacy devices or manual configs)
 		if (!existing) {
-			existing = await this.getByName(device.name);
+			existing = await this.getByName(device.name, false);
 		}
     
 		if (existing) {
@@ -260,9 +303,8 @@ export class EndpointModel {
    * Update endpoint (by name - legacy method)
    */
 	static async update(name: string, updates: Partial<Endpoint>): Promise<Endpoint | null> {
-		this.updateEndpointRow('name', name, updates);
-
-		return await this.getByName(name);
+		const id = this.updateEndpointRow('name', name, updates);
+		return id === null ? null : await this.getById(id);
 	}
 
 	/**
@@ -274,9 +316,8 @@ export class EndpointModel {
 			console.warn('[WARN] updateByUuid called with undefined/empty uuid');
 			return null;
 		}
-		this.updateEndpointRow('uuid', uuid, updates);
-
-		return await this.getByUuid(uuid);
+		const id = this.updateEndpointRow('uuid', uuid, updates);
+		return id === null ? null : await this.getById(id);
 	}
 
 	/**
@@ -284,34 +325,43 @@ export class EndpointModel {
    * Uses fingerprint for lookup, preserves UUID and other stable fields
    */
 	static async updateByFingerprint(fingerprint: string, updates: Partial<Endpoint>): Promise<Endpoint | null> {
-		this.updateEndpointRow('fingerprint', fingerprint, updates);
-
-		return await this.getByFingerprint(fingerprint);
+		const id = this.updateEndpointRow('fingerprint', fingerprint, updates);
+		return id === null ? null : await this.getById(id);
 	}
 
 	private static updateEndpointRow(
 		lookupColumn: 'name' | 'uuid' | 'fingerprint',
 		lookupValue: string,
 		updates: Partial<Endpoint>,
-	): void {
+	): number | null {
 		const db = this.getDb();
 		const now = new Date().toISOString();
 		const updateData = { ...this.serializeEndpoint(updates), updated_at: now };
 		const columns = Object.keys(updateData);
-		const values = [...Object.values(updateData), lookupValue];
+		const values = Object.values(updateData);
+		let updatedId: number | null = null;
 
 		transact(db, () => {
 			const existing = db
-				.prepare(`SELECT id, enabled FROM ${this.table} WHERE "${lookupColumn}" = ? LIMIT 1`)
-				.get(lookupValue) as { id: number; enabled: number | boolean } | undefined;
-			db.prepare(`UPDATE ${this.table} SET ${columns.map((c) => `"${c}" = ?`).join(', ')} WHERE "${lookupColumn}" = ?`)
-				.run(...values);
+				.prepare(`SELECT id, enabled, protocol FROM ${this.table} WHERE "${lookupColumn}" = ? LIMIT 1`)
+				.get(lookupValue) as { id: number; enabled: number | boolean; protocol: string } | undefined;
+			if (!existing) return;
+			updatedId = existing.id;
+			if (updates.protocol !== undefined && updates.protocol !== existing.protocol && updates.data_points === undefined) {
+				throw new Error('Protocol changes require an explicit data_points replacement');
+			}
+			db.prepare(`UPDATE ${this.table} SET ${columns.map((c) => `"${c}" = ?`).join(', ')} WHERE id = ?`)
+				.run(...values, existing.id);
+			if (updates.data_points !== undefined) {
+				EndpointDataPointModel.replaceInTransaction(db, existing.id, updates.protocol ?? existing.protocol, updates.data_points);
+			}
 
 			if (existing && typeof updates.enabled === 'boolean' && Boolean(existing.enabled) !== updates.enabled) {
 				db.prepare('UPDATE devices SET enabled = ?, updated_at = ? WHERE endpoint_id = ?')
 					.run(updates.enabled ? 1 : 0, now, existing.id);
 			}
 		});
+		return updatedId;
 	}
 
 	/**
@@ -348,27 +398,27 @@ export class EndpointModel {
 	/**
    * Get endpoint by ID
    */
-	static async getById(id: number): Promise<Endpoint> {
+	static async getById(id: number, includeDataPoints = true): Promise<Endpoint> {
 		const device = this.getDb()
-			.prepare(`SELECT * FROM ${this.table} WHERE id = ? LIMIT 1`)
+			.prepare(`SELECT ${this.columns} FROM ${this.table} WHERE id = ? LIMIT 1`)
 			.get(id) as unknown as EndpointRow | undefined;
 
-		return this.parseRow(device) as Endpoint;
+		return this.parseRow(device, includeDataPoints) as Endpoint;
 	}
 
 	/**
    * Get stale endpoints (not seen in X days)
    * NEVER auto-deletes - just marks for user review
    */
-	static async getStaleDevices(daysThreshold = 1): Promise<Endpoint[]> {
+	static async getStaleDevices(daysThreshold = 1, includeDataPoints = true): Promise<Endpoint[]> {
 		const cutoffDate = new Date();
 		cutoffDate.setDate(cutoffDate.getDate() - daysThreshold);
 
 		const devices = this.getDb()
-			.prepare(`SELECT * FROM ${this.table} WHERE lastSeenAt < ? OR lastSeenAt IS NULL ORDER BY lastSeenAt ASC`)
+			.prepare(`SELECT ${this.columns} FROM ${this.table} WHERE lastSeenAt < ? OR lastSeenAt IS NULL ORDER BY lastSeenAt ASC`)
 			.all(cutoffDate.toISOString()) as unknown as EndpointRow[];
 
-		return this.parseRows(devices);
+		return this.parseRows(devices, includeDataPoints);
 	}
 
 	/**
@@ -406,7 +456,8 @@ export class EndpointModel {
 						.get(device.name);
 
 					if (!existing) {
-						db
+						const points = device.data_points ?? device.registers ?? [];
+						const result = db
 							.prepare(`
                 INSERT INTO ${this.table} (
                   uuid,
@@ -415,9 +466,8 @@ export class EndpointModel {
                   enabled,
                   poll_interval,
                   connection,
-                  data_points,
                   metadata
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
               `)
 							.run(
 								randomUUID(),
@@ -426,9 +476,9 @@ export class EndpointModel {
 								device.enabled !== undefined ? (device.enabled ? 1 : 0) : 1,
 								device.pollInterval || 5000,
 								JSON.stringify(device.connection),
-								device.registers ? JSON.stringify(device.registers) : null,
 								device.slaveId ? JSON.stringify({ slaveId: device.slaveId }) : null,
 							);
+						EndpointDataPointModel.replaceInTransaction(db, Number(result.lastInsertRowid), protocol, points);
 					}
 				}
 			}

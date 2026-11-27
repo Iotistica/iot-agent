@@ -220,6 +220,7 @@ const DEFAULT_MAX_READINGS_PER_MESSAGE = 100;
 
 export class MqttPublishPlugin extends BasePublishPlugin {
 	private destBufferSync?: MessageBufferSync;
+	private isBuffering = false;
 	private readonly maxReadingsPerMessage: number;
 	private readonly chunkCalculator: PayloadChunkCalculator;
 
@@ -366,8 +367,8 @@ export class MqttPublishPlugin extends BasePublishPlugin {
 				batchSize: batch.length,
 				action: 'buffer_offline',
 			});
-			try {
-				await this.bufferBatch(batch);
+			// Non-blocking: don't stall the publish pipeline on slow SQLite writes
+			this.bufferBatch(batch).then(() => {
 				const elapsedMs = Date.now() - startTime;
 				this.agentLogger?.debugSync('MQTT publishBatch() exit - buffered offline', {
 					component: LogComponents.agent,
@@ -377,7 +378,7 @@ export class MqttPublishPlugin extends BasePublishPlugin {
 					itemsBuffered: batch.length,
 					elapsedMs,
 				});
-			} catch (bufferError) {
+			}).catch((bufferError) => {
 				const errorMsg = bufferError instanceof Error ? bufferError.message : String(bufferError);
 				this.agentLogger?.errorSync(
 					'Failed to buffer batch during offline condition',
@@ -390,7 +391,7 @@ export class MqttPublishPlugin extends BasePublishPlugin {
 						error: errorMsg,
 					},
 				);
-			}
+			});
 			return;
 		}
 
@@ -400,7 +401,7 @@ export class MqttPublishPlugin extends BasePublishPlugin {
 
 		// Phase 6-R3: Concurrent MQTT publishing (4 at a time, not sequential)
 		// CRITICAL: Limit concurrency to avoid event loop starvation with large batches (100k+)
-		const MQTT_PUBLISH_CONCURRENCY = 4;
+		const MQTT_PUBLISH_CONCURRENCY = 8;
 		const pending = new Set<Promise<void>>();
 		const batchStartMs = Date.now();
 		let eventLoopYieldCount = 0;
@@ -528,15 +529,15 @@ export class MqttPublishPlugin extends BasePublishPlugin {
 			});
 
 			if (this.destBufferSync) {
-				try {
-					await this.bufferBatch(failedChunks);
+				// Non-blocking: don't stall the publish pipeline on slow SQLite writes
+				this.bufferBatch(failedChunks).then(() => {
 					this.agentLogger?.debugSync('Successfully buffered failed items', {
 						component: LogComponents.agent,
 						batchId,
 						destinationId: this.destinationId,
 						itemsBuffered: failedChunks.length,
 					});
-				} catch (bufferError) {
+				}).catch((bufferError) => {
 					const errorMsg = bufferError instanceof Error ? bufferError.message : String(bufferError);
 					this.agentLogger?.errorSync(
 						'Failed to buffer items after publish failure',
@@ -549,7 +550,7 @@ export class MqttPublishPlugin extends BasePublishPlugin {
 							error: errorMsg,
 						},
 					);
-				}
+				});
 			} else {
 				this.agentLogger?.errorSync(
 					'MQTT batch items failed and buffering disabled — data loss risk',
@@ -570,6 +571,15 @@ export class MqttPublishPlugin extends BasePublishPlugin {
 	}
 
 	private async bufferBatch(batch: PublishBatchItem[]): Promise<void> {
+		if (this.isBuffering) {
+			this.agentLogger?.debugSync('bufferBatch() skipped — previous buffer write still in progress', {
+				component: LogComponents.agent,
+				destinationId: this.destinationId,
+				batchSize: batch.length,
+			});
+			return;
+		}
+		this.isBuffering = true;
 		const bufferId = Math.random().toString(36).substring(7);
 		const startTime = Date.now();
 
