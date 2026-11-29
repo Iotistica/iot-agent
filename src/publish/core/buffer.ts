@@ -32,6 +32,7 @@ export interface BufferSyncConfig {
   flushTriggerThreshold: number; // Trigger immediate flush request above this threshold
   maxFlushPerCycle: number; // Hard cap of records handled in a single flush run
   bufferEvenWhenOnline: boolean; // Store-and-forward mode even while connected
+  skipCodecProcessing: boolean; // Skip MQTT codec (msgId injection, serializePayload) on flush — for non-MQTT destinations
   /**
    * When set, records are stored and dequeued with this exact endpoint_name instead of
    * the topic-derived name. Use this to partition per-destination buffers.
@@ -98,6 +99,7 @@ export class MessageBufferSync {
 			flushTriggerThreshold: 1000,
 			maxFlushPerCycle: 1000,
 			bufferEvenWhenOnline: false,
+			skipCodecProcessing: false,
 			...config
 		};
 	}
@@ -276,11 +278,11 @@ export class MessageBufferSync {
 			component: LogComponents.agent,
 			reason: 'connected',
 		});
-    
+
 		// Keep the request flag set so the periodic timer can retry if this immediate attempt is skipped.
 		this.requestFlush();
 
-		void this.periodicFlush().catch((error: unknown) => {
+		void this.drainBufferedMessages().catch((error: unknown) => {
 			this.logger?.errorSync(
 				'Immediate buffer flush trigger failed',
 				error instanceof Error ? error : new Error(String(error)),
@@ -289,6 +291,14 @@ export class MessageBufferSync {
 				}
 			);
 		});
+	}
+
+	private async drainBufferedMessages(): Promise<void> {
+		while (this.isFlushRequested && this.mqttManager.isConnected()) {
+			await this.periodicFlush();
+			if (!this.isFlushRequested) break;
+			await new Promise<void>((resolve) => setTimeout(resolve, 1000));
+		}
 	}
 
 	/**
@@ -378,51 +388,61 @@ export class MessageBufferSync {
 				const failedRecords: Array<{ id: number; error: string }> = [];
 				const retryCountById = new Map<number, number>();
 
-				// Publish each message
-				for (const record of records) {
-					try {
-						// Try to parse as JSON and inject msgId for deduplication
-						let payload: Buffer | string = record.payload;
-						try {
-							const json = JSON.parse(record.payload);
-							const msgIdGen = this.mqttManager.getMessageIdGenerator?.();
-							let mqttPayload;
-							if (record.msg_id) {
-								mqttPayload = createJsonPayload({ ...json, msgId: record.msg_id });
-							} else if (typeof json?.msgId === 'string' && json.msgId.length > 0) {
-								mqttPayload = createJsonPayload(json);
-							} else {
-								mqttPayload = createJsonPayload(json, msgIdGen);
+				const FLUSH_CONCURRENCY = 8;
+				for (let i = 0; i < records.length; i += FLUSH_CONCURRENCY) {
+					const chunk = records.slice(i, i + FLUSH_CONCURRENCY);
+					const results = await Promise.allSettled(
+						chunk.map(async (record) => {
+							let payload: Buffer | string = record.payload;
+							if (!this.config.skipCodecProcessing) {
+								try {
+									const json = JSON.parse(record.payload);
+									const msgIdGen = this.mqttManager.getMessageIdGenerator?.();
+									let mqttPayload;
+									if (record.msg_id) {
+										mqttPayload = createJsonPayload({ ...json, msgId: record.msg_id });
+									} else if (typeof json?.msgId === 'string' && json.msgId.length > 0) {
+										mqttPayload = createJsonPayload(json);
+									} else {
+										mqttPayload = createJsonPayload(json, msgIdGen);
+									}
+									payload = serializePayload(mqttPayload);
+								} catch {
+									// Not JSON - use as-is (Buffer or string)
+								}
 							}
-							payload = serializePayload(mqttPayload);
-						} catch {
-							// Not JSON - use as-is (Buffer or string)
-						}
-            
-						await this.mqttManager.publish(
-							record.topic,
-							payload,
-							{ qos: record.qos as 0 | 1 | 2 }
-						);
-            
-						successfulIds.push(record.id!);
-					} catch (error: any) {
-						const errorMsg = error?.message || String(error);
-						retryCountById.set(record.id!, record.retry_count);
-            
-						// Check if message should be retried or dropped
-						if (record.retry_count >= this.config.maxRetries) {
-							this.logger?.warnSync('Buffer message dropped (max retries)', {
-								component: LogComponents.agent,
-								recordId: record.id,
-								source: record.endpoint_name,
-								retries: record.retry_count,
-								error: errorMsg,
-							});
-              
-							droppedIds.push(record.id!);
+
+							await this.mqttManager.publish(
+								record.topic,
+								payload,
+								{ qos: record.qos as 0 | 1 | 2 }
+							);
+							return record;
+						})
+					);
+
+					for (let j = 0; j < results.length; j++) {
+						const result = results[j];
+						const record = chunk[j];
+						if (result.status === 'fulfilled') {
+							successfulIds.push(record.id!);
 						} else {
-							failedRecords.push({ id: record.id!, error: errorMsg });
+							const errorMsg = result.reason?.message || String(result.reason);
+							retryCountById.set(record.id!, record.retry_count);
+
+							if (record.retry_count >= this.config.maxRetries) {
+								this.logger?.warnSync('Buffer message dropped (max retries)', {
+									component: LogComponents.agent,
+									recordId: record.id,
+									source: record.endpoint_name,
+									retries: record.retry_count,
+									error: errorMsg,
+								});
+
+								droppedIds.push(record.id!);
+							} else {
+								failedRecords.push({ id: record.id!, error: errorMsg });
+							}
 						}
 					}
 				}

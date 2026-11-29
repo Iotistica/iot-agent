@@ -167,10 +167,11 @@ JS fallback: msgpack encoding, dictionary key compaction.
 
 `MqttPublishPlugin.publishBatch()` publishes pre-chunked payloads concurrently:
 
-- `MQTT_PUBLISH_CONCURRENCY = 4` — max in-flight publishes
+- `MQTT_PUBLISH_CONCURRENCY = 8` — max in-flight publishes
 - Uses `Promise.race()` to wait for a slot
 - Yields to event loop every 50 items via `setImmediate`
 - Logs: `[R3] Batch processing started/completed` with avgMsPerItem, successCount, failureCount
+- **Offline buffering**: When `isConnected()` is false at batch entry, entire batch is buffered non-blocking via `bufferBatch()`. Failed items during the batch loop are also buffered after the loop.
 
 Typical: 44 chunks at 24ms avg = ~1s for the MQTT phase.
 
@@ -206,6 +207,55 @@ SQLite-based message buffer for reliability:
 - The buffer stored the wrong format (global vs per-subscription mismatch)
 - IoT streaming data tolerates a lost batch on crash
 - The error path (`handlePublishFailure`) lazy-computes jsonString if needed
+
+## Destination Offline Buffer (src/publish/core/buffer.ts)
+
+`MessageBufferSync` manages per-destination SQLite-backed offline buffering. When a destination's MQTT broker goes offline, messages are stored in the `message_buffer` table and replayed on reconnect.
+
+### Buffering trigger
+- `MqttPublishPlugin.publishBatch()` checks `isConnected()` at batch entry and before each item
+- When offline: calls `bufferBatch()` (non-blocking) to enqueue into SQLite
+- Failed direct publishes also go to `failedChunks` → buffered after the loop
+
+### Reconnect flush chain
+```
+MQTT.js 'connect' → BaseMqttClient.attachLifecycle (sets connected=true, emits 'connect')
+  → ExternalMqttFlushProxy relays event → MessageBufferSync.connectListener
+  → flushNow() → drainBufferedMessages() loop
+```
+
+### Drain loop (`drainBufferedMessages`)
+On reconnect, the buffer drains continuously — not gated by the 30-second periodic timer:
+- Calls `periodicFlush()` → `flushBuffer()` in a tight loop
+- 1-second pause between cycles for event loop breathing
+- Stops when `isFlushRequested` is false (buffer empty) or connection drops
+- The 30-second `setInterval` timer still runs as a fallback for missed events
+
+### Flush concurrency
+`flushBuffer()` publishes records 8 at a time using `Promise.allSettled` (matching `publishBatch()`'s concurrency). Each cycle processes up to `maxFlushPerCycle: 1000` records.
+
+### Publish timeout → fast offline detection
+`BaseMqttClient.publish()` has a 30-second per-attempt timeout. When a publish times out, it immediately sets `connected = false` — no retries on a dead connection. This reduces the detection window from ~90 seconds (MQTT keepalive) to ~30 seconds. After the first timeout:
+- Remaining items in the batch go to `failedChunks` → buffered
+- Next publish cycle sees `isConnected() = false` → buffers immediately
+
+### Key config (`MessageBufferSync`)
+| Config | Default | Purpose |
+|--------|---------|---------|
+| `flushBatchSize` | 100 | Records dequeued from SQLite per batch |
+| `flushIntervalMs` | 30000 | Periodic flush timer (fallback) |
+| `maxFlushPerCycle` | 1000 | Records handled before yielding to next drain cycle |
+| `maxRetries` | 3 | Per-record retry limit before dropping |
+| `maxBufferRecords` | 10000 | Hard cap on SQLite buffer size |
+| `scopeEndpointName` | `ext-dest-{id}` | Partitions buffer per destination |
+
+### Key files
+| File | Role |
+|------|------|
+| `src/publish/core/buffer.ts` | `MessageBufferSync` — drain loop, flush logic, enqueue |
+| `src/publish/core/base-client.ts` | `BaseMqttClient` — publish timeout, `connected` flag, lifecycle events |
+| `src/publish/plugins/mqtt.ts` | `ExternalMqttFlushProxy` — relays connect/isConnected to buffer |
+| `src/db/models/buffer.model.ts` | `MessageBufferModel` — SQLite CRUD, `getExplorerDestinationQueue()` |
 
 ## Compression Options
 
@@ -263,6 +313,11 @@ Runs inside `publishBatch()` between anomaly and buildPayload. Accumulates messa
 **Log**: `[Backlog] Shed N oldest messages` or no log at all (OOM crash before shedding was added)
 **Cause**: Production rate exceeds consumption rate → batcher accumulates indefinitely → 1.4GB+ heap at 5K+ messages
 **Fix**: `MAX_BACKLOG_MESSAGES = 500` sheds oldest messages. If shedding is frequent, users should enable OPC UA deadband to reduce production rate.
+
+### Destination offline detection gap
+**Symptom**: Published points/s = 0, Buffered messages = 0 for ~30 seconds after broker dies
+**Cause**: When a broker container is killed (no graceful disconnect), TCP stays open until MQTT keepalive detects the dead connection (~90s with keepalive=60). During this window, `isConnected()` returns true but publishes hang.
+**Mitigation**: Publish timeout (30s) immediately marks `connected = false`, cutting the detection window from ~90s to ~30s. At typical 100K-point rates (~12 msgs/s), the batcher accumulates ~360 messages in 30s — well under the 500 backlog cap, so no data is shed.
 
 ### "Publish batch skipped: previous cycle still running"
 **Log**: Appears with increasing `pendingMessages` count

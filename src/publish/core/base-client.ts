@@ -276,6 +276,18 @@ export abstract class BaseMqttClient extends EventEmitter implements MqttConnect
 				const asError = error instanceof Error ? error : new Error(String(error));
 				lastError = asError;
 
+				const isTimeout = asError.message.includes('timed out');
+				if (isTimeout && this.connected) {
+					this.connected = false;
+					this.logger?.warnSync('Publish timeout — marking destination offline', {
+						component: LogComponents.agent,
+						provider: this.providerName,
+						targetTopic,
+						attempt: attempt + 1,
+					});
+					throw asError;
+				}
+
 				const isLast = attempt === this.maxPublishRetries - 1;
 				const isTransient = this.isTransientPublishError(asError);
 
