@@ -105,11 +105,14 @@ export class FeatureInitializer {
    * - DevicePublishFeature: Connect to Unix sockets and publish to MQTT
    */
 	async initDeviceFeatures(): Promise<void> {
-		// Initialize protocol adapters FIRST (they create the Unix sockets)
-		await this.adapterInitializer.initProtocolAdapters();
-
-		// Initialize Device Publish (connects to sockets created by protocol adapters)
-		await this.initDevicePublish();
+		// Run protocol adapters and device publish in parallel to eliminate the
+		// startup gap where data flows before the publish pipeline is ready.
+		// SocketConnection retries on ENOENT (500ms backoff), so the publish
+		// pipeline connects once the adapter creates its socket server.
+		await Promise.all([
+			this.adapterInitializer.initProtocolAdapters(),
+			this.initDevicePublish(),
+		]);
 
 		// Store discoveryService reference if available
 		if (this.context.discoveryService) {
@@ -288,6 +291,12 @@ export class FeatureInitializer {
 		const { logger, deviceInfo, maintenanceEnergyService } = this.context;
 		const anomalyService = this.isAnomalyDetectionEnabled() ? this.context.anomalyService : undefined;
 
+		logger.infoSync('[initDevicePublish] called', {
+			component: LogComponents.agent,
+			existingInstance: !!this.features.devicePublish,
+			caller: new Error().stack?.split('\n').slice(1, 4).map(l => l.trim()).join(' <- '),
+		});
+
 		const devicePublishEnabled = this.isDevicePublishEnabled();
 		if (!devicePublishEnabled) {
 			const wasRunning = !!this.features.devicePublish;
@@ -372,9 +381,11 @@ export class FeatureInitializer {
 			);
 
 			if (enabledDevices.size === 0) {
-				logger.infoSync('No enabled devices found', {
+				logger.infoSync('[initDevicePublish] No enabled devices found — returning early', {
 					component: LogComponents.agent,
-					note: 'Enable devices in database before starting Device Publish'
+					totalEndpoints: allDevices.length,
+					validEndpoints: validDevices.length,
+					protocols: validDevices.map((s: any) => `${s.name}(enabled=${s.enabled})`),
 				});
 				return;
 			}
@@ -401,9 +412,10 @@ export class FeatureInitializer {
 				}));
 
 			if (devices.length === 0) {
-				logger.infoSync('No pipes to read from', {
+				logger.infoSync('[initDevicePublish] No pipes to read from', {
 					component: LogComponents.agent,
-					enabledProtocols: Array.from(enabledDevices)
+					enabledProtocols: Array.from(enabledDevices),
+					outputProtocols: deviceOutputs.map((o: any) => o.protocol),
 				});
 				return;
 			}
@@ -441,7 +453,7 @@ export class FeatureInitializer {
 			await this.features.devicePublish.start();
 			setDevicePublish(this.features.devicePublish);
 
-			logger.debugSync('Device Publish Feature initialized', {
+			logger.infoSync('[initDevicePublish] Device Publish Feature initialized successfully', {
 				component: LogComponents.agent,
 				pipeCount: devices.length,
 				enabledProtocols: Array.from(enabledDevices),

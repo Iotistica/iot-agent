@@ -32,7 +32,7 @@ import { isEventLoopHealthy, getEventLoopDelayMs } from "../system/memory.js";
 import { RustOpcuaSubscriber, isRustOpcuaAvailable } from "../core/rust-opcua-subscriber.js";
 
 // Type-only import.
-import type { OPCUAAdapterConfig } from "./opcua/types.js";
+import type { OPCUAAdapterConfig, OPCUADeviceConfig, OPCUADataPoint } from "./opcua/types.js";
 import type { OPCUAAdapter, OpcuaNamespaceEvidence, OpcuaShadowOptions } from "./opcua/adapter.js";
 import { OPCUAConnectionSchema } from "./opcua/types.js";
 import { BACnetAdapter } from "./bacnet/adapter.js";
@@ -1167,6 +1167,18 @@ export class AdapterManager extends EventEmitter {
 			throw new Error("[opcua-rust] Native addon not found — OPCUA_ENGINE=rust but addon is missing");
 		}
 
+		if (this.rustOpcuaSubscribers.size > 0) {
+			this.logger.info(`[opcua-rust] Cleaning up ${this.rustOpcuaSubscribers.size} existing subscriber(s) before restart`);
+			for (const [name, subscriber] of this.rustOpcuaSubscribers) {
+				try {
+					await subscriber.disconnect();
+				} catch (e) {
+					this.logger.warn(`[opcua-rust] Error stopping stale subscriber ${name}: ${e}`);
+				}
+			}
+			this.rustOpcuaSubscribers.clear();
+		}
+
 		const dbDevices = await EndpointModel.getEnabled("opcua");
 		if (dbDevices.length === 0) {
 			this.logger.info("[opcua-rust] No enabled OPC UA endpoints, skipping");
@@ -1235,6 +1247,74 @@ export class AdapterManager extends EventEmitter {
 		this.logger.info(
 			`[opcua-rust] Started ${this.rustOpcuaSubscribers.size} Rust OPC UA subscriber(s)`,
 		);
+
+		const uuidMap = this.buildUuidMap(dbDevices);
+		for (const device of dbDevices) {
+			const subscriber = this.rustOpcuaSubscribers.get(device.name);
+			if (!subscriber || !subscriber.isConnected()) continue;
+			subscriber.onReconnect(() => {
+				this.logger.info(`[opcua-rust] ${device.name}: reconnect detected, refreshing namespace evidence`);
+				void this.collectRustOpcuaEvidence(device, subscriber, uuidMap);
+			});
+			void this.collectRustOpcuaEvidence(device, subscriber, uuidMap);
+		}
+	}
+
+	private async collectRustOpcuaEvidence(
+		dbDevice: Endpoint,
+		subscriber: RustOpcuaSubscriber,
+		uuidMap: Map<string, string>,
+	): Promise<void> {
+		try {
+			if (!dbDevice.uuid || !subscriber.isConnected()) return;
+			const connection = this.normalizeOpcuaConnection(dbDevice.name, dbDevice.connection);
+			const namespaceArray = Object.freeze(await subscriber.getNamespaceArray());
+			if (!subscriber.isConnected()) return;
+
+			const subscribedNodeIds = new Set(subscriber.getSubscribedNodeIds());
+			const dataPoints = (dbDevice.data_points || []) as Array<Record<string, any>>;
+			const validatedNodeIds = new Set(
+				dataPoints
+					.map(dp => dp.nodeId as string)
+					.filter(nodeId => subscribedNodeIds.has(nodeId)),
+			);
+
+			const parsedConnection = OPCUAConnectionSchema.parse(connection);
+			const parsedDataPoints = dataPoints as OPCUADataPoint[];
+			const deviceConfig: OPCUADeviceConfig = {
+				name: dbDevice.name,
+				protocol: "opcua" as const,
+				enabled: true,
+				pollInterval: dbDevice.poll_interval ?? 5000,
+				connection: parsedConnection,
+				dataPoints: parsedDataPoints,
+				metadata: dbDevice.metadata as any,
+			};
+
+			const baseReconnectCount = subscriber.getReconnectCount();
+			const evidence: OpcuaNamespaceEvidence = {
+				deviceName: dbDevice.name,
+				device: deviceConfig,
+				transportConnection: parsedConnection,
+				namespaceArray,
+				validatedNodeIds,
+				isCurrent: () => subscriber.isConnected() &&
+					subscriber.getReconnectCount() === baseReconnectCount,
+			};
+
+			await this.resolveOpcuaPointIdentities(evidence, uuidMap);
+			this.logger.info(`[opcua-rust] ${dbDevice.name}: namespace evidence collected, identity resolution complete`);
+		} catch (error) {
+			this.logger.warn(
+				`[opcua-rust] Failed to collect namespace evidence for ${dbDevice.name}: ${error instanceof Error ? error.message : String(error)}`,
+			);
+			const timer = setTimeout(() => {
+				if (subscriber.isConnected()) {
+					void this.collectRustOpcuaEvidence(dbDevice, subscriber, uuidMap);
+				}
+			}, 5000);
+			timer.unref();
+		}
 	}
 
 	private async startOPCUAAdapter(): Promise<void> {
@@ -1679,6 +1759,18 @@ export class AdapterManager extends EventEmitter {
 			}
 			this.adapters.delete(groupName);
 			this.groupProtocol.delete(groupName);
+		}
+
+		if (normalizedProtocol === "opcua" && this.rustOpcuaSubscribers.size > 0) {
+			for (const [name, subscriber] of this.rustOpcuaSubscribers) {
+				try {
+					await subscriber.disconnect();
+					this.logger.debug(`[opcua-rust] Subscriber ${name} stopped for reload`);
+				} catch (e) {
+					this.logger.warn(`[opcua-rust] Error stopping subscriber ${name} during reload: ${e}`);
+				}
+			}
+			this.rustOpcuaSubscribers.clear();
 		}
 
 		const oldSocket = this.socketServers.get(normalizedProtocol);

@@ -4153,8 +4153,35 @@ router.get('/v1/pipeline/events', (req: Request, res: Response) => {
 	res.json({ events: activityMonitor.getRecentEvents(limit, protocol) });
 });
 
-router.get('/v1/pipeline/points', (_req: Request, res: Response) => {
-	res.json({ points: activityMonitor.getLatestPoints() });
+router.get('/v1/pipeline/points/stats', (_req: Request, res: Response) => {
+	const stats = activityMonitor.getPointStats();
+	res.set('ETag', `"${stats.revision}"`);
+	res.json({ stats });
+});
+
+router.get('/v1/pipeline/points', (req: Request, res: Response) => {
+	const limit = req.query.limit !== undefined ? Math.min(Math.max(parseInt(String(req.query.limit), 10) || 1000, 1), 5000) : undefined;
+	const offset = req.query.offset !== undefined ? Math.max(parseInt(String(req.query.offset), 10) || 0, 0) : undefined;
+	const search = typeof req.query.search === 'string' && req.query.search.trim() ? req.query.search.trim() : undefined;
+	const protocol = typeof req.query.protocol === 'string' && req.query.protocol.trim() ? req.query.protocol.trim() : undefined;
+	const sourceUuid = typeof req.query.source === 'string' && req.query.source.trim() ? req.query.source.trim() : undefined;
+	const quality = typeof req.query.quality === 'string' && req.query.quality.trim() ? req.query.quality.trim() : undefined;
+	const sort = typeof req.query.sort === 'string' && req.query.sort.trim() ? req.query.sort.trim() : undefined;
+	const order = req.query.order === 'asc' ? 'asc' as const : 'desc' as const;
+
+	if (limit !== undefined || offset !== undefined || search || protocol || sourceUuid || quality || sort) {
+		const result = activityMonitor.getLatestPointsPaginated({ limit, offset, search, protocol, sourceUuid, quality, sort, order });
+		const etag = `"${result.revision}"`;
+		if (req.headers['if-none-match'] === etag) return res.status(304).end();
+		res.set('ETag', etag);
+		return res.json(result);
+	}
+	const points = activityMonitor.getLatestPoints();
+	const revision = activityMonitor.getPointsRevision();
+	const etag = `"${revision}"`;
+	if (req.headers['if-none-match'] === etag) return res.status(304).end();
+	res.set('ETag', etag);
+	res.json({ points, total: points.length, revision });
 });
 
 router.get('/v1/pipeline/points/history', (req: Request, res: Response) => {
@@ -4174,6 +4201,18 @@ router.get('/v1/pipeline/throughput', (_req: Request, res: Response) => {
 // Point-in-time snapshot (not a counter to diff) of distinct-point/device activity
 // and quality mix over the trailing window — powers the Dashboard's "Data Overview"
 // tiles. Wrapped under `overview` for consistency with the sibling routes above.
+import { explorerNativeSnapshot } from "../publish/core/explorer-metrics.js";
+import { MessageBufferModel as ExplorerBufferModel } from "../db/models/buffer.model.js";
+let explorerQueueCache: { at: number; value: { count: number; bytes: number } | null } = { at: 0, value: null };
+router.get('/v1/pipeline/explorer-health', async (_req: Request, res: Response) => {
+	if (Date.now() - explorerQueueCache.at >= 5000) {
+		let value: { count: number; bytes: number } | null = null;
+		try { value = await ExplorerBufferModel.getExplorerDestinationQueue(); } catch { /* unavailable */ }
+		explorerQueueCache = { at: Date.now(), value };
+	}
+	res.json({ ...activityMonitor.getExplorerHealth(), ...explorerNativeSnapshot(), destinationQueue: explorerQueueCache.value });
+});
+
 router.get('/v1/pipeline/overview', (_req: Request, res: Response) => {
 	res.json({ overview: activityMonitor.getOverviewStats() });
 });

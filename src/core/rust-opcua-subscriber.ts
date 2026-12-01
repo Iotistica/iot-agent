@@ -1,3 +1,4 @@
+import { explorerMetrics, monitoredReaders, ipcReaders } from "../publish/core/explorer-metrics.js";
 import * as path from "path";
 import type { Logger } from "../plugins/types.js";
 import type { ISocketServer } from "./socket-server.js";
@@ -79,6 +80,9 @@ interface NativeSubscriberInstance {
 	getStats(): string;
 	getSubscribedCount(): number;
 	getDataChangeCount(): number;
+	getNamespaceArray(): Promise<string[]>;
+	getSubscribedNodeIds(): string[];
+	getReconnectCount(): number;
 }
 
 let nativeBinding: NativeSubscriberBinding | null = null;
@@ -87,7 +91,7 @@ function loadNativeBinding(): NativeSubscriberBinding {
 	if (nativeBinding) return nativeBinding;
 
 	const candidates = [
-		path.join(__dirname, "..", "..", "modules", "opcua", "opcua.node"),
+		path.join(__dirname, "..", "..", "modules", "adapters", "opcua", "opcua.node"),
 	];
 
 	for (const candidate of candidates) {
@@ -116,6 +120,8 @@ export class RustOpcuaSubscriber {
 	private prevDataChanges = 0;
 	private prevBatches = 0;
 	private prevBytes = 0;
+	private reconnectCallback: (() => void) | null = null;
+	private lastReconnectCount = 0;
 
 	constructor(config: SubscriberConfig, logger: Logger) {
 		this.logger = logger;
@@ -135,6 +141,7 @@ export class RustOpcuaSubscriber {
 
 	setIpcServer(server: ISocketServer): void {
 		this.ipcServer = server;
+		ipcReaders.set(this, () => { const native = (this.ipcServer as any)?.native; return { server: this.ipcServer, stats: native?.getStats?.() ?? "" }; });
 	}
 
 	async connect(): Promise<void> {
@@ -142,6 +149,7 @@ export class RustOpcuaSubscriber {
 		await this.native.connect();
 		this.logger.info("[opcua-rust] Connected");
 		this.startStatsReporter();
+		monitoredReaders.set(this, () => this.native.isConnected() ? this.native.getSubscribedCount() : 0);
 	}
 
 	async subscribe(
@@ -180,13 +188,18 @@ export class RustOpcuaSubscriber {
 			publishingIntervalMs,
 			samplingIntervalMs,
 			(batch: Buffer) => {
+				const count = batch.length >= 5 && batch[0] === 1 ? batch.readUInt32LE(1) : 0;
+				explorerMetrics.acquisitionSeen = true;
+				explorerMetrics.incomingReadings += count;
 				this.batchesForwarded++;
 				this.bytesForwarded += batch.length;
 
+				if (!this.ipcServer) explorerMetrics.ipcRejectedReadings += count;
 				if (this.ipcServer) {
 					const server = this.ipcServer as any;
 					if (typeof server.native?.sendBatch === "function") {
 						if (!server.native.sendBatch(batch)) {
+							explorerMetrics.ipcRejectedReadings += count;
 							this.forwardErrors++;
 							if (this.forwardErrors === 1 || this.forwardErrors % 100 === 0) {
 								this.logger.warn(
@@ -195,7 +208,8 @@ export class RustOpcuaSubscriber {
 							}
 						}
 					} else {
-						this.forwardErrors++;
+						explorerMetrics.ipcRejectedReadings += count;
+							this.forwardErrors++;
 						if (this.forwardErrors <= 3) {
 							this.logger.warn(
 								"[opcua-rust] IPC server does not support sendBatch — data lost",
@@ -222,7 +236,25 @@ export class RustOpcuaSubscriber {
 		});
 	}
 
+	async getNamespaceArray(): Promise<string[]> {
+		return this.native.getNamespaceArray();
+	}
+
+	getSubscribedNodeIds(): string[] {
+		return this.native.getSubscribedNodeIds();
+	}
+
+	getReconnectCount(): number {
+		return this.native.getReconnectCount();
+	}
+
+	onReconnect(callback: () => void): void {
+		this.reconnectCallback = callback;
+	}
+
 	async disconnect(): Promise<void> {
+		monitoredReaders.delete(this);
+		ipcReaders.delete(this);
 		this.stopStatsReporter();
 		this.logger.info("[opcua-rust] Disconnecting...");
 		await this.native.disconnect();
@@ -249,6 +281,13 @@ export class RustOpcuaSubscriber {
 
 	private startStatsReporter(): void {
 		this.statsInterval = setInterval(() => {
+			const currentReconnects = this.native.getReconnectCount();
+			if (currentReconnects !== this.lastReconnectCount) {
+				this.lastReconnectCount = currentReconnects;
+				if (this.reconnectCallback) {
+					try { this.reconnectCallback(); } catch { /* ignore */ }
+				}
+			}
 			if (!this.native.isConnected()) {
 				this.logger.debug("[opcua-rust] heartbeat: not connected (watchdog will reconnect)");
 				return;

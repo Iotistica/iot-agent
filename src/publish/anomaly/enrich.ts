@@ -1,4 +1,4 @@
-import type { Protocol } from "../../plugins/protocol.js";
+import type { Protocol } from "../../plugins/types.js";
 import type { Logger } from "../core/types.js";
 import type { CanonicalDeviceState } from "./device-state.js";
 import {

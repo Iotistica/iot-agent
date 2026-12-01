@@ -3,50 +3,87 @@ import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import type { TableColumnType } from 'ant-design-vue'
 import { Modal } from 'ant-design-vue'
 import AppLayout from '@/components/layout/AppLayout.vue'
-import { client } from '@/api/client'
-import { pipelineApi, type SubscriptionActivity, type ActivityEvent } from '@/api/pipeline'
+import { pipelineApi, connectStatsWebSocket, type ActivityEvent, type ExplorerHealth, type PointStats } from '@/api/pipeline'
 import { datasetsApi, type MlDataset } from '@/api/ml-datasets'
 import { protocolColor, protocolLabel } from '@/utils/protocol'
-import { BarChartOutlined, LineChartOutlined, WifiOutlined, WarningOutlined, ClockCircleOutlined, SaveOutlined, CloseOutlined, DatabaseOutlined, CopyOutlined, EditOutlined, DeleteOutlined, DownloadOutlined, ReloadOutlined, PauseOutlined, PlayCircleOutlined, PushpinOutlined, PushpinFilled } from '@ant-design/icons-vue'
+import { BarChartOutlined, LineChartOutlined, WifiOutlined, WarningOutlined, ClockCircleOutlined, SaveOutlined, CloseOutlined, DatabaseOutlined, CopyOutlined, EditOutlined, DeleteOutlined, DownloadOutlined, ReloadOutlined, PushpinOutlined, PushpinFilled, InfoCircleOutlined } from '@ant-design/icons-vue'
 import CreateDatasetDrawer from '@/components/CreateDatasetDrawer.vue'
 import CreateViewDrawer from '@/components/CreateViewDrawer.vue'
 import PointDetailsDrawer from '@/components/data/PointDetailsDrawer.vue'
 import PointHistoryModal from '@/components/data/PointHistoryModal.vue'
 import { viewsApi, type SavedView as SavedViewType } from '@/api/views'
-import { sourcesApi } from '@/api/sources'
-import type { Endpoint } from '@/types'
-import { dataExplorerPointName, dataExplorerPoints, dataExplorerSourceLookup, dataExplorerSourceName, matchesDataExplorerView, missingDataExplorerViewPointCount, normalizeDataExplorerPointKey, orderDataExplorerViewPoints, type DataExplorerPointRow } from '@/utils/data-explorer-point-key'
+import { dataExplorerPointName, dataExplorerPoints, matchesDataExplorerView, missingDataExplorerViewPointCount, normalizeDataExplorerPointKey, orderDataExplorerViewPoints, type DataExplorerPointRow } from '@/utils/data-explorer-point-key'
 import { mergePinnedDataExplorerPoints } from '@/utils/data-explorer-pins'
 import { restoreDataExplorerTabs } from '@/utils/data-explorer-tabs'
 import SourcePointsPanel from '@/components/sources/SourcePointsPanel.vue'
 
 type PointRow = DataExplorerPointRow
-type DeviceRecord = { uuid: string; endpoint_id: number; name: string; protocol: string; metadata?: Record<string, unknown> }
-const subscriptions = ref<SubscriptionActivity[]>([])
 const latestReadings = ref<ActivityEvent[]>([])
-const devices = ref<DeviceRecord[]>([])
-const sources = ref<Endpoint[]>([])
-const observedPointCount = ref(0)
+const health = ref<ExplorerHealth | null>(null)
+const processingRate = ref<number | null>(null)
+const healthUnavailable = ref(true)
+const incomingRate = ref<number | null>(null)
+const publishedReadingRate = ref<number | null>(null)
+const publishedMsgRate = ref<number | null>(null)
+let previousHealth: ExplorerHealth | null = null
+const DELIVERY_RATE_WINDOW = 6
+const deliveryRateHistory = ref<Array<{ incoming: number; published: number }>>([])
 const loading = ref(true)
 const error = ref('')
-const metadataError = ref('')
-const sourceMetadataReady = ref(false)
 const search = ref('')
 const protocolFilter = ref<string | undefined>(undefined)
 const sourceFilter = ref<string | undefined>(undefined)
 const qualityFilter = ref<string | undefined>(undefined)
 const identityFilter = ref<string | undefined>(undefined)
 const configuredRevision = ref(0)
+const refreshInterval = ref(-1)
+const refreshOptions = [
+  { value: -1, label: 'Auto' },
+  { value: 5000, label: '5s' },
+  { value: 10000, label: '10s' },
+  { value: 30000, label: '30s' },
+  { value: 60000, label: '1m' },
+  { value: 300000, label: '5m' },
+  { value: 0, label: 'Off' },
+]
+let refreshTimer: ReturnType<typeof setInterval> | undefined
+let nowTimer: ReturnType<typeof setInterval> | undefined
+let pendingWsData: { stats: PointStats; health: ExplorerHealth; configuredTotal: number } | null = null
+function applyWsData(data: { stats: PointStats; health: ExplorerHealth; configuredTotal: number }) {
+  pointStats.value = data.stats
+  statsEtag = `"${data.stats.revision}"`
+  applyHealth(data.health)
+  if (data.configuredTotal != null) wsConfiguredTotal.value = data.configuredTotal
+}
+function flushWsData() {
+  if (pendingWsData) { applyWsData(pendingWsData); pendingWsData = null }
+}
+function startRefreshTimer() {
+  if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = undefined }
+  const ms = refreshInterval.value === -1 ? 5000 : refreshInterval.value
+  if (ms > 0) {
+    refreshTimer = setInterval(() => {
+      flushWsData()
+      if (activeTab.value === 'configured') configuredRevision.value++
+      else poll()
+    }, ms)
+  }
+}
+function manualRefresh() {
+  flushWsData()
+  if (activeTab.value === 'configured') configuredRevision.value++
+  else poll()
+}
 const configuredCount = ref({ count: 0, total: 0, loading: true, error: '' })
-const configuredCountLabel = computed(() => (!sourceMetadataReady.value && metadataError.value) || configuredCount.value.error ? '!'
-  : !sourceMetadataReady.value || configuredCount.value.loading ? '…' : configuredCount.value.count)
-const configuredTotalLabel = computed(() => (!sourceMetadataReady.value && metadataError.value) || configuredCount.value.error ? '!'
-  : !sourceMetadataReady.value || configuredCount.value.loading ? '…' : configuredCount.value.total)
+const wsConfiguredTotal = ref<number | null>(null)
+const configuredTotalLabel = computed(() => {
+  if (configuredCount.value.error) return '!'
+  return wsConfiguredTotal.value ?? '…'
+})
 const selected = ref<PointRow | null>(null)
 const drawerOpen = ref(false)
 const historyPoint = ref<PointRow | null>(null)
 const historyOpen = ref(false)
-const paused = ref(false)
 const favorites = ref<string[]>([])
 const pinnedKeys = ref<string[]>([])
 const pinnedPointCache = ref(new Map<string, PointRow>())
@@ -69,6 +106,10 @@ const activeViewIds = computed(() => new Set((activeSavedView.value?.pointKeys |
 const pageSize = ref(20)
 const tableSortField = ref<string | null>(null)
 const tableSortOrder = ref<'ascend' | 'descend' | null>(null)
+watch([refreshInterval, activeTab], () => {
+  startRefreshTimer()
+  try { localStorage.setItem('iot-explorer-refresh-interval', String(refreshInterval.value)) } catch {}
+})
 watch(activeTab, tab => {
   if (tab === 'all' && tableSortField.value === 'device') {
     tableSortField.value = null
@@ -78,27 +119,18 @@ watch(activeTab, tab => {
 const lastSync = ref('')
 const refreshing = ref(false)
 const now = ref(Date.now())
-const POLL_MS = 5000
 const UNKNOWN_SOURCE = '__unknown__'
-let timer: ReturnType<typeof setInterval> | undefined
 let busy = false
 let viewsLoaded = false
-let nextMetadataRefresh = 0
+const pointStats = ref<PointStats | null>(null)
+const serverTotal = ref(0)
+let statsEtag: string | undefined
+let pointsEtag: string | undefined
+let searchDebounceTimer: ReturnType<typeof setTimeout> | undefined
+let statsWsHandle: { close: () => void } | undefined
 
-const deviceNames = computed(() => {
-  const map = new Map<string, string>()
-  for (const d of devices.value) {
-    const friendly = (d.metadata?.objectName as string | undefined) || d.name
-    map.set(`${friendly}-${d.uuid.slice(0, 8)}`, friendly)
-    map.set(friendly, friendly)
-  }
-  return map
-})
-function friendlyDevice(name: string) { return deviceNames.value.get(name) || name }
-function deviceName(row: PointRow) { return row.deviceDisplayName || friendlyDevice(row.endpointName) }
-const sourceLookup = computed(() => dataExplorerSourceLookup(sources.value, devices.value))
-function sourceFor(row: PointRow) { return sourceLookup.value(row) }
-function sourceName(row: PointRow) { return dataExplorerSourceName(sourceFor(row)) }
+function deviceName(row: PointRow) { return row.deviceDisplayName || row.endpointName }
+function sourceName(row: PointRow) { return row.endpointName }
 function pointName(row: PointRow) { return dataExplorerPointName(row) }
 function originalName(row: PointRow) { return row.rawPointName || row.rawObjectName || row.metric }
 const pointDisplayNames = computed(() => {
@@ -141,11 +173,11 @@ function age(iso: string) {
 }
 function isStale(iso: string) {
   const t = new Date(iso).getTime()
-  return Number.isFinite(t) && now.value - t > 60000
+  return Number.isFinite(t) && now.value - t > 300000
 }
 // Events are a bounded recent sample, not a historical database or a full point inventory.
 // Subscription snapshots can also contain readings absent from the recent sample.
-const points = computed<PointRow[]>(() => dataExplorerPoints(latestReadings.value, subscriptions.value))
+const points = computed<PointRow[]>(() => dataExplorerPoints(latestReadings.value, []))
 function persistFavorites() {
   try {
     localStorage.setItem('iot-explorer-favorites', JSON.stringify(favorites.value))
@@ -187,21 +219,26 @@ watch([points, pinnedKeys], () => {
   }
   debouncedPersistPinned()
 })
+watch([protocolFilter, sourceFilter, qualityFilter], () => {
+  pointsEtag = undefined
+  if (!busy) poll()
+})
+watch(search, () => {
+  clearTimeout(searchDebounceTimer)
+  searchDebounceTimer = setTimeout(() => {
+    pointsEtag = undefined
+    if (!busy) poll()
+  }, 300)
+})
 const sourceOptions = computed(() => {
   const options = new Map<string, string>()
-  for (const source of sources.value) options.set(source.uuid, dataExplorerSourceName(source))
   for (const point of points.value) {
-    const source = sourceFor(point)
-    options.set(source?.uuid ?? UNKNOWN_SOURCE, dataExplorerSourceName(source))
+    options.set(point.sourceEndpointUuid ?? point.endpointName, point.endpointName)
   }
   return [...options].sort((a, b) => a[1].localeCompare(b[1]))
     .map(([value, label]) => ({ value, label }))
 })
-const protocolOptions = computed(() => [...new Set([
-  ...points.value.map(p => p.protocol),
-  ...devices.value.map(d => d.protocol),
-  ...sources.value.map(s => s.protocol),
-])].sort()
+const protocolOptions = computed(() => [...new Set(points.value.map(p => p.protocol))].sort()
   .map(v => ({ value: v, label: protocolLabel(v) })))
 function columnSort(a: PointRow, b: PointRow): number {
   const field = tableSortField.value
@@ -237,7 +274,7 @@ const pointsMatchingFilters = computed(() => {
   return source.filter(p => {
     if (q && !(searchIndex.value.get(p.key) ?? '').includes(q)) return false
     if (proto && p.protocol !== proto) return false
-    if (srcUuid !== undefined && (sourceFor(p)?.uuid ?? UNKNOWN_SOURCE) !== srcUuid) return false
+    if (srcUuid !== undefined && (p.sourceEndpointUuid ?? p.endpointName) !== srcUuid) return false
     if (qual) {
       if (qual === 'STALE' && !isStale(p.timestamp)) return false
       if (qual === 'BAD' && p.quality !== 'BAD') return false
@@ -246,7 +283,8 @@ const pointsMatchingFilters = computed(() => {
     return true
   })
 })
-const livePointCount = computed(() => pointsMatchingFilters.value.length)
+const hasFilter = computed(() => !!(search.value.trim() || protocolFilter.value || sourceFilter.value || qualityFilter.value))
+const livePointCount = computed(() => hasFilter.value ? serverTotal.value : (pointStats.value?.total ?? points.value.length))
 const TABLE_LIMIT = 1000
 const allFilteredPoints = computed(() => {
   const favSet = favoritesSet.value
@@ -263,7 +301,8 @@ const allFilteredPoints = computed(() => {
   return filtered.sort(columnSort)
 })
 const filteredPoints = computed(() => allFilteredPoints.value.slice(0, TABLE_LIMIT))
-const isTruncated = computed(() => allFilteredPoints.value.length > TABLE_LIMIT)
+const isTruncated = computed(() => serverTotal.value > filteredPoints.value.length || allFilteredPoints.value.length > TABLE_LIMIT)
+const totalMatchingCount = computed(() => Math.max(serverTotal.value, allFilteredPoints.value.length))
 const favoriteCount = computed(() => favorites.value.length)
 const missingViewCount = computed(() => missingDataExplorerViewPointCount(points.value, activeViewIds.value))
 const candidateViewPoints = computed(() =>
@@ -427,13 +466,22 @@ function exportViewCsv(view: SavedView) {
   const viewPoints = points.value.filter(p => matchesDataExplorerView(p, viewKeys))
   downloadCsv(viewPoints, `${view.name.replace(/[^a-zA-Z0-9_-]/g, '_')}.csv`)
 }
+const deliveryRate = computed(() => {
+  if (deliveryRateHistory.value.length < 2) return null
+  const totalIncoming = deliveryRateHistory.value.reduce((s, d) => s + d.incoming, 0)
+  const totalPublished = deliveryRateHistory.value.reduce((s, d) => s + d.published, 0)
+  if (totalIncoming === 0) return null
+  return Math.min(100, Math.round((totalPublished / totalIncoming) * 100))
+})
 const qualityCounts = computed(() => {
-  let bad = 0, stale = 0
+  if (pointStats.value) return { bad: pointStats.value.bad, stale: pointStats.value.stale, recent: pointStats.value.recentIn5m }
+  let bad = 0, stale = 0, recent = 0
   for (const p of points.value) {
     if (p.quality === 'BAD') bad++
-    else if (isStale(p.timestamp)) stale++
+    if (isStale(p.timestamp)) stale++
+    if (Number.isFinite(p._ts) && now.value - p._ts! <= 300000) recent++
   }
-  return { bad, stale }
+  return { bad, stale, recent }
 })
 function sortOrderFor(key: string) { return tableSortField.value === key ? tableSortOrder.value : null }
 const columns = computed<TableColumnType<PointRow>[]>(() => {
@@ -467,11 +515,21 @@ const datasetColumns: TableColumnType<MlDataset>[] = [
   { title: 'Actions', key: 'actions', width: 130, fixed: 'right' },
 ]
 
+function serverSortField(): string | undefined {
+  const map: Record<string, string> = { source: 'source', device: 'source', point: 'point', value: 'value', updated: 'updated' }
+  return tableSortField.value ? map[tableSortField.value] : undefined
+}
+function serverSortOrder(): 'asc' | 'desc' | undefined {
+  if (!tableSortOrder.value) return undefined
+  return tableSortOrder.value === 'ascend' ? 'asc' : 'desc'
+}
 function onTableChange(_pagination: unknown, _filters: unknown, sorter: { field?: string; columnKey?: string; order?: 'ascend' | 'descend' | null }) {
   if (!sorter || (!sorter.columnKey && !sorter.field)) return
   const key = sorter.columnKey as string || sorter.field as string || null
   tableSortField.value = sorter.order ? key : null
   tableSortOrder.value = sorter.order ?? null
+  pointsEtag = undefined
+  if (!busy) poll()
 }
 async function traceRequest<T>(name: string, request: () => Promise<T>): Promise<T> {
   const started = performance.now()
@@ -483,39 +541,55 @@ async function traceRequest<T>(name: string, request: () => Promise<T>): Promise
   }
 }
 
-async function loadSourceMetadata() {
-  try {
-    const [deviceResponse, endpointRows] = await Promise.all([
-      traceRequest('GET /v1/devices', () => client.get<{ devices: DeviceRecord[] }>('/v1/devices')),
-      traceRequest('sourcesApi.getAll', () => sourcesApi.getAll()),
-    ])
-    devices.value = deviceResponse.data.devices
-    sources.value = endpointRows
-    sourceMetadataReady.value = true
-    configuredRevision.value++
-    metadataError.value = ''
-  } catch (err) {
-    console.error('[DataFlowView] Metadata refresh failed:', err)
-    metadataError.value = 'Unable to refresh source and device names. Showing the last available names.'
-    nextMetadataRefresh = Date.now() + 5000
+function applyHealth(h: ExplorerHealth) {
+  healthUnavailable.value = false
+  const prior = previousHealth
+  if (prior && h.timestamp > prior.timestamp && h.uptimeSeconds >= prior.uptimeSeconds && h.processingSamples >= prior.processingSamples) {
+    const seconds = (h.timestamp - prior.timestamp) / 1000
+    if (h.acquisitionSeen && prior.acquisitionSeen && h.incomingReadings >= prior.incomingReadings) incomingRate.value = Math.round((h.incomingReadings - prior.incomingReadings) / seconds)
+    if (h.destinationSeen && prior.destinationSeen && h.destinationPublishedMessages >= prior.destinationPublishedMessages) publishedMsgRate.value = Math.round((h.destinationPublishedMessages - prior.destinationPublishedMessages) / seconds)
+    if (h.destinationSeen && prior.destinationSeen && h.destinationPublishedReadings >= prior.destinationPublishedReadings) publishedReadingRate.value = Math.round((h.destinationPublishedReadings - prior.destinationPublishedReadings) / seconds)
+    processingRate.value = Math.round((h.processingSamples - prior.processingSamples) * 1000 / (h.timestamp - prior.timestamp))
+    const incomingDelta = h.acquisitionSeen && prior.acquisitionSeen ? h.incomingReadings - prior.incomingReadings : 0
+    const publishedDelta = h.destinationSeen && prior.destinationSeen ? h.destinationPublishedReadings - prior.destinationPublishedReadings : 0
+    if (incomingDelta >= 0 && publishedDelta >= 0) {
+      deliveryRateHistory.value.push({ incoming: incomingDelta, published: publishedDelta })
+      if (deliveryRateHistory.value.length > DELIVERY_RATE_WINDOW) deliveryRateHistory.value.shift()
+    }
   }
+  health.value = h
+  previousHealth = h
 }
 async function poll() {
   if (busy) return
   busy = true
   refreshing.value = true
   try {
-    const refreshMetadata = Date.now() >= nextMetadataRefresh
-    if (refreshMetadata) nextMetadataRefresh = Date.now() + 30000
-    const [subs, readings, overview] = await Promise.all([
-      traceRequest('GET /v1/pipeline/subscriptions', () => pipelineApi.getSubscriptions()),
-      traceRequest('GET /v1/pipeline/points', () => pipelineApi.getPoints()),
-      traceRequest('GET /v1/pipeline/overview', () => pipelineApi.getOverview()),
-      refreshMetadata ? loadSourceMetadata() : Promise.resolve(),
+    const sortField = serverSortField()
+    const sortOrd = serverSortOrder()
+    const needsPoints = activeTab.value !== 'configured'
+    const [pageResult, statsResult] = await Promise.all([
+      needsPoints ? traceRequest('GET /v1/pipeline/points', () => pipelineApi.getPointsPaginated({
+        limit: TABLE_LIMIT,
+        search: search.value.trim() || undefined,
+        protocol: protocolFilter.value,
+        source: sourceFilter.value && sourceFilter.value !== UNKNOWN_SOURCE ? sourceFilter.value : undefined,
+        quality: qualityFilter.value,
+        sort: sortField,
+        order: sortOrd,
+        etag: pointsEtag,
+      })).catch(() => null) : Promise.resolve(null),
+      pointStats.value ? Promise.resolve(null) : pipelineApi.getPointStats(statsEtag).catch(() => null),
     ])
-    subscriptions.value = subs
-    latestReadings.value = readings
-    observedPointCount.value = overview.activePoints
+    if (pageResult) {
+      latestReadings.value = pageResult.points
+      serverTotal.value = pageResult.total
+      pointsEtag = `"${pageResult.revision}"`
+    }
+    if (statsResult) {
+      pointStats.value = statsResult
+      statsEtag = `"${statsResult.revision}"`
+    }
     error.value = ''
     lastSync.value = new Date().toLocaleTimeString()
     now.value = Date.now()
@@ -537,6 +611,13 @@ watch(points, () => {
 onMounted(async () => {
   let savedTabs: string | null = null
   try { savedTabs = localStorage.getItem('iot-explorer-tabs') } catch {}
+  try {
+    const savedRefresh = localStorage.getItem('iot-explorer-refresh-interval')
+    if (savedRefresh != null) {
+      const n = Number(savedRefresh)
+      if (refreshOptions.some(o => o.value === n)) refreshInterval.value = n
+    }
+  } catch {}
   try {
     const saved = JSON.parse(localStorage.getItem('iot-explorer-favorites') || '[]')
     if (Array.isArray(saved)) {
@@ -576,9 +657,14 @@ onMounted(async () => {
     if (favorites.value.includes(fk)) favPointCache.value.set(fk, p)
   }
   persistFavorites()
-  timer = setInterval(() => { now.value = Date.now(); if (!paused.value) poll() }, POLL_MS)
+  startRefreshTimer()
+  nowTimer = setInterval(() => { now.value = Date.now() }, 1000)
+  statsWsHandle = connectStatsWebSocket((data) => {
+    if (refreshInterval.value === -1) applyWsData(data)
+    else pendingWsData = data
+  })
 })
-onUnmounted(() => { if (timer) clearInterval(timer); clearTimeout(persistFavTimer); clearTimeout(persistPinTimer) })
+onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer); if (nowTimer) clearInterval(nowTimer); clearTimeout(persistFavTimer); clearTimeout(persistPinTimer); clearTimeout(searchDebounceTimer); statsWsHandle?.close() })
 </script>
 
 <template>
@@ -586,17 +672,40 @@ onUnmounted(() => { if (timer) clearInterval(timer); clearTimeout(persistFavTime
     <div class="explorer">
 
       <div class="heading">
-        <p>Search, inspect and export the latest readings across your connected sources.</p>
+        <p>Search, inspect and export the latest readings across your connected sources.
+          
+        </p>
       </div>
       <a-alert v-if="error"  type="warning" show-icon :message="error" style="margin-bottom: 14px" />
-      <a-alert v-if="metadataError" type="warning" show-icon :message="metadataError" style="margin-bottom: 14px" />
       <a-alert v-if="configuredCount.error && activeTab !== 'configured'" type="warning" show-icon :message="configuredCount.error" style="margin-bottom: 14px" />
+      <div class="refresh-bar">
+        <span v-if="lastSync" class="refresh-sync">Last sync {{ lastSync }}</span>
+        <div class="refresh-controls">
+          <a-button size="small" data-testid="data-refresh" @click="manualRefresh">
+            <ReloadOutlined :spin="refreshing" />
+          </a-button>
+          <a-select v-model:value="refreshInterval" :options="refreshOptions"
+            size="small" style="width: 90px" data-testid="data-refresh-interval" />
+        </div>
+      </div>
       <div class="stats">
-        <a-card size="small" class="metric-card" data-testid="stat-observed-points"><div class="metric-inner"><span class="metric-icon icon-points"><BarChartOutlined /></span><a-statistic title="Observed points" :value="observedPointCount" /></div></a-card>
-        <a-card size="small" class="metric-card" data-testid="stat-source-points"><div class="metric-inner" :title="metadataError || configuredCount.error || undefined"><span class="metric-icon icon-points"><DatabaseOutlined /></span><a-statistic title="Discovered points" :value="configuredTotalLabel" /></div></a-card>
-        <a-card size="small" class="metric-card" data-testid="stat-subscriptions"><div class="metric-inner"><span class="metric-icon icon-subscriptions"><WifiOutlined /></span><a-statistic title="Active subscriptions" :value="subscriptions.length" /></div></a-card>
-        <a-card size="small" class="metric-card"><div class="metric-inner"><span class="metric-icon icon-quality"><WarningOutlined /></span><a-statistic title="Bad quality" :value="qualityCounts.bad" /></div></a-card>
-        <a-card size="small" class="metric-card"><div class="metric-inner"><span class="metric-icon icon-stale"><ClockCircleOutlined /></span><a-statistic title="Stale points" :value="qualityCounts.stale" /></div></a-card>
+        <a-card size="small" class="metric-card" data-testid="stat-observed-points"><div class="metric-inner"><span class="metric-icon icon-points"><BarChartOutlined /></span><a-statistic :value="livePointCount"><template #title><span class="metric-title">Observed points<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Points with a reading currently available in Data Explorer. This is not a lifetime count or a complete history." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Observed points"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></div></a-card>
+        <a-card size="small" class="metric-card" data-testid="stat-source-points"><div class="metric-inner" :title="configuredCount.error || undefined"><span class="metric-icon icon-points"><DatabaseOutlined /></span><a-statistic :value="configuredTotalLabel"><template #title><span class="metric-title">Discovered points<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Measurement points found on connected equipment, whether or not their data is being collected." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Discovered points"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></div></a-card>
+        <a-card size="small" class="metric-card" data-testid="stat-subscriptions"><div class="metric-inner"><span class="metric-icon icon-subscriptions"><WifiOutlined /></span><a-statistic :value="pointStats?.subscriptions ?? 0"><template #title><span class="metric-title">Observed subscriptions<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Data collection subscriptions represented in the current activity snapshot. This is not the number of native OPC UA subscriptions." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Observed subscriptions"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></div></a-card>
+        <a-card size="small" class="metric-card"><div class="metric-inner"><span class="metric-icon icon-quality"><WarningOutlined /></span><a-statistic :value="qualityCounts.bad"><template #title><span class="metric-title">Bad quality points<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Points whose latest reading is marked bad. A sensor fault or communication problem may cause this." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Bad quality points"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></div></a-card>
+        <a-card size="small" class="metric-card"><div class="metric-inner"><span class="metric-icon icon-stale"><ClockCircleOutlined /></span><a-statistic :value="qualityCounts.stale"><template #title><span class="metric-title">Idle points<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Points with no new reading in the last five minutes. Equipment that is off, a valve that hasn't moved, or a setpoint that hasn't changed will appear here. This is normal and does not indicate data loss." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Idle points"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></div></a-card>
+      </div>
+      <div class="stats">
+        <a-card size="small" class="metric-card"><a-statistic :value="qualityCounts.recent"><template #title><span class="metric-title">Updated in 5 min<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Distinct points with a reading timestamp within the last five minutes. A point counts once whether it reports once or hundreds of times, even if its value stays the same." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Updated in 5 min"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></a-card>
+        <a-card size="small" class="metric-card"><a-statistic :value="processingRate ?? 'N/A'"><template #title><span class="metric-title">Processed points/s<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Point updates entering processing each second. A persistent gap from incoming may indicate queued data or losses." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Processed points/s"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></a-card>
+        <a-card size="small" class="metric-card"><a-statistic :value="healthUnavailable ? 'N/A' : (health?.shedReadings ?? 'N/A')"><template #title><span class="metric-title">Dropped points<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Point updates discarded when the processing queue was too full. An increasing count indicates ongoing data loss." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Dropped points"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></a-card>
+        <a-card size="small" class="metric-card"><a-statistic :value="healthUnavailable ? 'N/A' : (health?.monitored ?? 'N/A')"><template #title><span class="metric-title">Monitored points<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Points reported as registered for monitoring. A point can remain monitored even when its value stays unchanged for hours." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Monitored points"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></a-card>
+        <a-card size="small" class="metric-card"><a-statistic :value="incomingRate ?? 'N/A'"><template #title><span class="metric-title">Incoming points/s<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Point updates reported by acquisition each second. Busy equipment may generate more updates than idle equipment." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Incoming points/s"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></a-card>
+        <a-card size="small" class="metric-card"><a-statistic :value="publishedMsgRate ?? 'N/A'"><template #title><span class="metric-title">Published messages/s<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Messages successfully delivered to configured destinations each second. One message can contain many readings." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Published messages/s"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></a-card>
+        <a-card size="small" class="metric-card"><a-statistic :value="deliveryRate != null ? deliveryRate + '%' : 'N/A'"><template #title><span class="metric-title">Delivery rate<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Percentage of incoming point updates delivered to destinations, averaged over the last 30 seconds. The gap between 100% and this value reflects batcher compaction (duplicate readings for the same point collapsed to latest value) plus any delivery failures. A stable value is normal; a declining trend may indicate destination problems." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Delivery rate"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></a-card>
+        <a-card size="small" class="metric-card"><a-statistic :value="healthUnavailable ? 'N/A' : (health?.destinationQueue?.count ?? 'N/A')"><template #title><span class="metric-title">Buffered messages<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Outgoing messages waiting for delivery in the destination queue. This may increase when a destination is offline or slow." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Buffered messages"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></a-card>
+        <a-card size="small" class="metric-card"><a-statistic :value="healthUnavailable || !health?.acquisitionSeen ? 'N/A' : health.ipcRejectedReadings"><template #title><span class="metric-title">Rejected points<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Point updates rejected by the internal acquisition transport. An increasing count warns of possible data loss before processing." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Rejected points"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></a-card>
+        <a-card size="small" class="metric-card"><a-statistic :value="publishedReadingRate ?? 'N/A'"><template #title><span class="metric-title">Published points/s<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Point updates delivered to configured destinations each second. N/A means a rate is not yet available, not zero delivery." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Published points/s"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></a-card>
       </div>
       <a-card size="small" class="browser-card">
         <div class="filters">
@@ -612,12 +721,6 @@ onUnmounted(() => { if (timer) clearInterval(timer); clearTimeout(persistFavTime
           </a-select>
           <a-button data-testid="data-clear-filters" @click="resetFilters">Clear</a-button>
           <div class="filters-actions">
-            <a-button v-if="activeTab !== 'configured'" data-testid="data-pause" @click="paused = !paused">
-              <PauseOutlined v-if="!paused" />
-              <PlayCircleOutlined v-else />
-              {{ paused ? 'Resume' : 'Pause' }}
-            </a-button>
-            <a-button data-testid="data-refresh" @click="activeTab === 'configured' ? configuredRevision++ : poll()"><ReloadOutlined :spin="activeTab !== 'configured' && refreshing" /> Refresh</a-button>
             <a-button v-if="activeTab !== 'configured'" class="save-view-button" @click="openCreateView(false)"><SaveOutlined /> Add View</a-button>
             <a-button v-if="activeTab !== 'configured'" type="primary" :disabled="!filteredPoints.length" @click="openCreateDataset()"><DatabaseOutlined /> Add Dataset</a-button>
           </div>
@@ -626,7 +729,7 @@ onUnmounted(() => { if (timer) clearInterval(timer); clearTimeout(persistFavTime
           <div class="views-list">
             <button type="button" data-testid="data-tab-live" :class="['view-tab', { active: activeTab === 'all' }]" @click="activateTab('all')">Observed Points ({{ livePointCount }})</button>
             <button type="button" data-testid="data-tab-configured" :class="['view-tab', { active: activeTab === 'configured' }]"
-              :title="metadataError || configuredCount.error || undefined" @click="activateTab('configured')">Discovered  Points ({{ configuredCountLabel }})</button>
+              :title="configuredCount.error || undefined" @click="activateTab('configured')">Discovered  Points ({{ configuredTotalLabel }})</button>
             <button type="button" data-testid="data-tab-favorites" :class="['view-tab', { active: activeTab === 'favorites' }]" @click="activateTab('favorites')"> Favorites ({{ favoriteCount }})</button>
             <div v-for="view in savedViews.filter(v => openViewIds.includes(v.id))" :key="view.id" :class="['saved-view-tab', { active: activeTab === view.id }]">
               <button type="button" @click="activateTab(view.id)">{{ view.name }} ({{ new Set(view.pointKeys.map(normalizeDataExplorerPointKey)).size }})</button>
@@ -635,12 +738,12 @@ onUnmounted(() => { if (timer) clearInterval(timer); clearTimeout(persistFavTime
             <button type="button" data-testid="data-tab-views" :class="['view-tab', { active: activeTab === 'views' }]" @click="activateTab('views')">Views ({{ savedViews.length }})</button>
             <button type="button" data-testid="data-tab-datasets" :class="['view-tab', { active: activeTab === 'datasets' }]" @click="activateTab('datasets')">Datasets ({{ datasets.length }})</button>
           </div>
-          <span v-if="activeTab !== 'configured'" class="toolbar-info" data-testid="data-toolbar-info">Showing {{ activeTab === 'datasets' ? datasets.length + ' datasets' : activeTab === 'views' ? savedViews.length + ' views' : isTruncated ? filteredPoints.length + ' of ' + allFilteredPoints.length + ' points' : filteredPoints.length + ' points' }}<template v-if="isTruncated && activeTab !== 'datasets' && activeTab !== 'views'"> · Search to narrow results</template><template v-if="lastSync"> · Last sync {{ lastSync }}</template></span>
+          <span v-if="activeTab !== 'configured'" class="toolbar-info" data-testid="data-toolbar-info">Showing {{ activeTab === 'datasets' ? datasets.length + ' datasets' : activeTab === 'views' ? savedViews.length + ' views' : isTruncated ? filteredPoints.length + ' of ' + totalMatchingCount + ' points' : filteredPoints.length + ' points' }}<template v-if="isTruncated && activeTab !== 'datasets' && activeTab !== 'views'"> · Search to narrow results</template></span>
         </div>
         <a-alert v-if="viewError" type="warning" show-icon :message="viewError" style="margin-bottom: 10px" />
         <a-alert v-if="activeSavedView && missingViewCount" type="info" show-icon :message="`${missingViewCount} saved point(s) are not in the recent sample. They remain saved in this view.`" style="margin-bottom: 10px" />
 
-        <SourcePointsPanel :visible="activeTab === 'configured'" :sources="sources" :revision="configuredRevision"
+        <SourcePointsPanel :visible="activeTab === 'configured'" :revision="configuredRevision"
           :filters="{ search, protocol: protocolFilter, source: sourceFilter, identity: identityFilter }" show-source @count-change="configuredCount = $event" />
         <!-- Views tab content -->
         <template v-if="activeTab === 'views'">
@@ -695,7 +798,7 @@ onUnmounted(() => { if (timer) clearInterval(timer); clearTimeout(persistFavTime
             <template v-if="column.key === 'protocol'"><a-tag :color="protocolColor(record.protocol)">{{ protocolLabel(record.protocol) }}</a-tag></template>
             <template v-else-if="column.key === 'source'">{{ sourceName(record) }}</template>
             <template v-else-if="column.key === 'device'">{{ deviceName(record) }}</template>
-            <template v-else-if="column.key === 'point'"><div class="point-primary" data-testid="point-name" :title="pointName(record)">{{ pointName(record) }}</div><div v-if="record.normalizedName && originalName(record) !== pointName(record)" class="point-secondary" :title="originalName(record)">Original: {{ originalName(record) }}</div></template>
+            <template v-else-if="column.key === 'point'"><div class="point-primary" data-testid="point-name" :title="pointName(record)">{{ pointName(record) }}</div></template>
             <template v-else-if="column.key === 'value'"><a-tag v-if="record.quality === 'BAD' && record.value == null" color="red">No Value</a-tag><span v-else>{{ valueText(record.value) }}</span></template>
             <template v-else-if="column.key === 'unit'">{{ record.unit || '—' }}</template>
             <template v-else-if="column.key === 'quality'"><a-tag v-if="record.quality === 'BAD'" color="red">BAD</a-tag><a-tag v-else-if="isStale(record.timestamp)" color="orange">STALE</a-tag><a-tag v-else color="green">{{ record.quality || 'CURRENT' }}</a-tag></template>
@@ -704,8 +807,9 @@ onUnmounted(() => { if (timer) clearInterval(timer); clearTimeout(persistFavTime
           </template>
           <template #emptyText>No matching recent readings. Check your source, subscription, and destination configuration.</template>
         </a-table>
+        <div class="mobile-table-notice">Data table is available on larger screens.</div>
       </a-card>
-      <p class="note">This view uses the latest reading per point plus subscription snapshots. It is not a historical archive. “Stale” means no observed update for 60 seconds, not necessarily a device failure.</p>
+      <p class="note">This view uses the latest reading per point plus subscription snapshots. It is not a historical archive. Observed points are retained latest readings plus subscription snapshots, not lifetime coverage. No update for 60 seconds does not necessarily indicate a device failure.</p>
     </div>
     <CreateViewDrawer
       v-model:open="viewDrawerOpen"
@@ -732,6 +836,14 @@ onUnmounted(() => { if (timer) clearInterval(timer); clearTimeout(persistFavTime
 </template>
 
 <style scoped>
+.metric-title { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; }
+.metric-help { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; border: 0; background: transparent; color: var(--text-tertiary); padding: 2px; cursor: help; font-size: 13px; }
+.metric-help:hover, .metric-help:focus-visible { color: #1677ff; }
+.metric-help:focus-visible { outline: 2px solid #1677ff; border-radius: 3px; }
+
+.refresh-bar { display: flex; justify-content: flex-end; align-items: center; gap: 10px; margin-bottom: 12px; }
+.refresh-controls { display: flex; align-items: center; gap: 6px; }
+.refresh-sync { color: var(--text-tertiary); font-size: 12px; }
 .explorer { padding: 2px 0 24px; }
 .metric-inner { display: flex; align-items: center; gap: 15px; min-height: 66px; }
 .metric-icon { width: 50px; height: 50px; flex-shrink: 0; border-radius: 14px; display: inline-flex; align-items: center; justify-content: center; font-size: 23px; }
@@ -777,10 +889,29 @@ onUnmounted(() => { if (timer) clearInterval(timer); clearTimeout(persistFavTime
 .filter { width: 160px; flex-shrink: 0; }
 .filter--source { width: 240px; }
 .filter :deep(.ant-select) { width: 100% !important; }
-.filters-actions { display: flex; gap: 8px; margin-left: auto; flex-shrink: 0; }
+.filters-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; flex-shrink: 0; }
 .toolbar-info { color: var(--text-tertiary); font-size: 12px; flex-shrink: 0; white-space: nowrap; }
 .note { color: var(--text-tertiary); font-size: 12px; margin-top: 12px; }
 .point-primary { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .point-secondary { color: var(--text-tertiary); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mobile-table-notice { display: none; }
 
+@media (max-width: 1024px) {
+  .search { width: 180px; }
+  .filter { width: 140px; }
+  .filter--source { width: 180px; }
+  .filters-actions { flex-wrap: wrap; }
+}
+@media (max-width: 640px) {
+  .search, .filter, .filter--source { width: 100%; flex-shrink: 1; }
+  .filters { flex-direction: column; align-items: stretch; }
+  .filters-actions { margin-left: 0; justify-content: flex-start; }
+  .views-bar { flex-direction: column; align-items: stretch; gap: 8px; }
+  .views-list { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .toolbar-info { white-space: normal; text-align: left; }
+  .browser-card :deep(.ant-table-wrapper) { display: none; }
+  .mobile-table-notice { display: block; color: var(--text-tertiary); font-size: 13px; text-align: center; padding: 32px 16px; }
+  .metric-card :deep(.ant-statistic-content) { font-size: 19px; }
+  .metric-inner { min-height: 50px; }
+}
 </style>

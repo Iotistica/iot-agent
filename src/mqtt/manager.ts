@@ -175,16 +175,9 @@ export class CloudMqttClient extends EventEmitter {
 		const syncLogger = logger || this.logger;
 
 		this.bufferSync = new MessageBufferSync(this, syncLogger, {
-			flushBatchSize: 100,
-			flushIntervalMs: 30000,
-			maxRetries: 3,
-			cleanupIntervalMs: 3600000,
 			maxBufferRecords: 10000,
-			dropPolicy: "oldest",
 			flushTriggerThreshold: 1000,
 			maxFlushPerCycle: 1000,
-			bufferEvenWhenOnline: false,
-			// Prevent internal flush from touching per-destination external buffer records
 			scopeExcludePrefix: 'ext-dest-',
 			enabled: options?.enabled ?? true,
 			...options,

@@ -14,6 +14,8 @@ export const SocketOutputSchema = z.object({
 
 export type SocketOutput = z.infer<typeof SocketOutputSchema>;
 
+export type Protocol = 'modbus' | 'opcua' | 'bacnet' | 'mqtt' | 'system';
+
 /**
  * device Data Point interface
  * Quality model follows OPC UA standard (GOOD, BAD, UNCERTAIN)

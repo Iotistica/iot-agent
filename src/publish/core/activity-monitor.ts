@@ -102,6 +102,17 @@ const EVICTION_HEADROOM = 500;
 const POINT_SNAPSHOT_TTL_MS = 500;
 const OVERVIEW_SNAPSHOT_TTL_MS = 1000;
 const POINT_STALE_MS = 60 * 60 * 1000;
+const STATS_SNAPSHOT_TTL_MS = 2000;
+const RECENT_THRESHOLD_MS = 5 * 60 * 1000;
+
+export interface PointStats {
+	total: number;
+	bad: number;
+	stale: number;
+	recentIn5m: number;
+	subscriptions: number;
+	revision: number;
+}
 
 class EventRing {
 	private buf: (ActivityEvent | undefined)[];
@@ -211,11 +222,21 @@ interface RecordParams {
 
 
 class ActivityMonitor {
+	private processingSamples = 0;
+	private shedFrames = 0;
+	private shedReadings = 0;
+	public recordShedFrames(count: number): void { this.shedFrames += count; }
+	public recordShedReadings(count: number): void { this.shedReadings += count; }
+	public getExplorerHealth() {
+		return { timestamp: Date.now(), processingSamples: this.processingSamples, shedFrames: this.shedFrames, shedReadings: this.shedReadings, uptimeSeconds: process.uptime() };
+	}
 	private bySubscription = new Map<string, SubscriptionActivity>();
 	// Separate from the bounded event history so each point remains visible while
 	// it is active, even when other points generate more recent events.
 	private latestByPoint = new Map<string, { event: ActivityEvent; ts: number }>();
-	private pointsSnapshot?: { expiresAt: number; points: ActivityEvent[] };
+	private pointsRevision = 0;
+	private pointsSnapshot?: { expiresAt: number; points: ActivityEvent[]; revision: number };
+	private statsSnapshot?: { expiresAt: number; stats: PointStats };
 	private overviewSnapshot?: { expiresAt: number; stats: OverviewStats };
 	// Keyed by lowercased protocol — each protocol gets its own ring buffer so a
 	// high-volume one (e.g. many BACnet points polling every few seconds) can
@@ -395,6 +416,7 @@ class ActivityMonitor {
 
 		const protocolKey = params.protocol.toLowerCase();
 		this.latestByPoint.set(`${protocolKey}\0${params.endpointName}\0${params.metric}`, { event, ts: nowMs });
+		this.pointsRevision++;
 		this._recordHistory(event, nowMs);
 		let ring = this.eventsByProtocol.get(protocolKey);
 		if (!ring) {
@@ -488,8 +510,119 @@ class ActivityMonitor {
 		entries.sort((a, b) => b.ts - a.ts);
 		const points = entries.map(({ event }) => ({ ...event, endpointName: displayEndpointName(event.endpointName) }));
 		// Snapshot is read-only by convention (REST serialization does not mutate it).
-		this.pointsSnapshot = { expiresAt: now + POINT_SNAPSHOT_TTL_MS, points };
+		this.pointsSnapshot = { expiresAt: now + POINT_SNAPSHOT_TTL_MS, points, revision: this.pointsRevision };
 		return points;
+	}
+
+	getPointsRevision(): number {
+		return this.pointsRevision;
+	}
+
+	getPointStats(): PointStats {
+		const now = Date.now();
+		if (this.statsSnapshot && now < this.statsSnapshot.expiresAt) {
+			return this.statsSnapshot.stats;
+		}
+		const staleBefore = now - POINT_STALE_MS;
+		const recentBefore = now - RECENT_THRESHOLD_MS;
+		let total = 0;
+		let bad = 0;
+		let stale = 0;
+		let recentIn5m = 0;
+		for (const [key, entry] of this.latestByPoint) {
+			if (entry.ts < staleBefore) {
+				this.latestByPoint.delete(key);
+				continue;
+			}
+			total++;
+			if (entry.event.quality === 'BAD') bad++;
+			if (entry.ts < recentBefore) stale++;
+			else recentIn5m++;
+		}
+		const stats: PointStats = { total, bad, stale, recentIn5m, subscriptions: this.bySubscription.size, revision: this.pointsRevision };
+		this.statsSnapshot = { expiresAt: now + STATS_SNAPSHOT_TTL_MS, stats };
+		return stats;
+	}
+
+	getLatestPointsPaginated(opts: {
+		limit?: number;
+		offset?: number;
+		search?: string;
+		protocol?: string;
+		sourceUuid?: string;
+		quality?: string;
+		sort?: string;
+		order?: 'asc' | 'desc';
+	} = {}): { points: ActivityEvent[]; total: number; revision: number } {
+		const all = this.getLatestPoints();
+		const revision = this.pointsSnapshot?.revision ?? this.pointsRevision;
+		let filtered = all;
+		const now = Date.now();
+
+		if (opts.protocol) {
+			const proto = opts.protocol.toLowerCase();
+			filtered = filtered.filter(p => p.protocol.toLowerCase() === proto);
+		}
+		if (opts.sourceUuid) {
+			const uuid = opts.sourceUuid;
+			filtered = filtered.filter(p => p.sourceEndpointUuid === uuid || p.deviceUuid === uuid);
+		}
+		if (opts.quality) {
+			const q = opts.quality.toUpperCase();
+			if (q === 'BAD') {
+				filtered = filtered.filter(p => p.quality === 'BAD');
+			} else if (q === 'STALE') {
+				const threshold = now - RECENT_THRESHOLD_MS;
+				filtered = filtered.filter(p => {
+					const ts = new Date(p.timestamp).getTime();
+					return Number.isFinite(ts) && ts < threshold;
+				});
+			} else if (q === 'GOOD') {
+				const threshold = now - RECENT_THRESHOLD_MS;
+				filtered = filtered.filter(p => {
+					if (p.quality === 'BAD') return false;
+					const ts = new Date(p.timestamp).getTime();
+					return !Number.isFinite(ts) || ts >= threshold;
+				});
+			}
+		}
+		if (opts.search) {
+			const q = opts.search.toLowerCase();
+			filtered = filtered.filter(p =>
+				p.endpointName.toLowerCase().includes(q) ||
+				p.metric.toLowerCase().includes(q) ||
+				(p.normalizedName?.toLowerCase().includes(q) ?? false) ||
+				(p.rawPointName?.toLowerCase().includes(q) ?? false) ||
+				(p.rawObjectName?.toLowerCase().includes(q) ?? false) ||
+				(p.deviceDisplayName?.toLowerCase().includes(q) ?? false) ||
+				(p.destinationName?.toLowerCase().includes(q) ?? false) ||
+				(p.pointUuid?.toLowerCase().includes(q) ?? false)
+			);
+		}
+
+		if (opts.sort) {
+			const desc = opts.order === 'desc' ? -1 : 1;
+			const sortKey = opts.sort;
+			filtered = [...filtered].sort((a, b) => {
+				if (sortKey === 'point') return desc * a.metric.localeCompare(b.metric);
+				if (sortKey === 'source') return desc * a.endpointName.localeCompare(b.endpointName);
+				if (sortKey === 'value') {
+					const na = typeof a.value === 'number' ? a.value : parseFloat(String(a.value ?? ''));
+					const nb = typeof b.value === 'number' ? b.value : parseFloat(String(b.value ?? ''));
+					if (isNaN(na) && isNaN(nb)) return 0;
+					if (isNaN(na)) return 1;
+					if (isNaN(nb)) return -1;
+					return desc * (na - nb);
+				}
+				return desc * (new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+			});
+		}
+
+		const total = filtered.length;
+		const offset = opts.offset ?? 0;
+		const limit = opts.limit ?? total;
+		const page = filtered.slice(offset, offset + limit);
+		return { points: page, total, revision };
 	}
 
 	/** Cumulative points recorded per protocol since agent start — never resets or evicts. */
@@ -534,6 +667,7 @@ class ActivityMonitor {
 	 * per-destination fan-out or per-metric dedup.
 	 */
 	recordQualitySample(quality: string | undefined): void {
+		this.processingSamples++;
 		const now = Date.now();
 		const bucketStart = Math.floor(now / ActivityMonitor.QUALITY_BUCKET_MS) * ActivityMonitor.QUALITY_BUCKET_MS;
 		const idx = Math.floor(now / ActivityMonitor.QUALITY_BUCKET_MS) % ActivityMonitor.QUALITY_BUCKET_COUNT;

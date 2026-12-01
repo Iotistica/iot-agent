@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue'
-import { SearchOutlined, RightOutlined } from '@ant-design/icons-vue'
-import { pointCatalogApi, type PointCatalogEntry } from '@/api/point-catalog'
+import { SearchOutlined, ArrowLeftOutlined } from '@ant-design/icons-vue'
+import { pointCatalogApi, type PointCatalogEntry, type PointCatalogSource } from '@/api/point-catalog'
 import { client } from '@/api/client'
 import { sourcesApi, type ConfiguredPoint } from '@/api/sources'
 import type { Endpoint } from '@/types'
@@ -25,8 +25,6 @@ const emit = defineEmits<{
   select: [point: PointCatalogEntry, deviceName: string]
 }>()
 
-const loading = ref(false)
-const loadError = ref('')
 interface PickerDevice {
   uuid: string
   endpoint_id: number
@@ -34,197 +32,176 @@ interface PickerDevice {
   metadata?: Record<string, unknown>
 }
 
-interface PickerPoint {
-  point: PointCatalogEntry
+interface SourceItem {
   source: Endpoint
+  catalogSource: PointCatalogSource
   deviceName?: string
-  rowKey: number
-  unsafeReason?: string
 }
 
+const loading = ref(false)
+const loadError = ref('')
 const sources = ref<Endpoint[]>([])
+const catalogSources = ref<PointCatalogSource[]>([])
 const devices = ref<PickerDevice[]>([])
-const catalogPoints = ref<PointCatalogEntry[]>([])
-const configuredPoints = ref(new Map<string, ConfiguredPoint[]>())
 const checkedKeys = ref(new Set<string>())
 const normalizedCheckedKeys = computed(() => new Set([...checkedKeys.value].map(normalizeDataExplorerPointKey)))
+
+// Source selection step
+const selectedSource = ref<SourceItem | null>(null)
+const sourceSearch = ref('')
+
+// Point search step
 const searchText = ref('')
-const protocolFilter = ref<string | undefined>(undefined)
-const expandedProtocols = ref(new Set<string>())
-const expandedSources = ref(new Set<string>())
+const searchResults = ref<PointCatalogEntry[]>([])
+const searchTotal = ref(0)
+const searchOffset = ref(0)
+const searchLoading = ref(false)
+const configuredPoints = ref(new Map<string, ConfiguredPoint[]>())
+const SEARCH_LIMIT = 50
+
+let searchDebounce: ReturnType<typeof setTimeout> | null = null
 
 watch(() => props.open, async (isOpen, _wasOpen, onCleanup) => {
   if (!isOpen) return
   let active = true
   onCleanup(() => { active = false })
   checkedKeys.value = new Set(props.selectedKeys)
+  selectedSource.value = null
+  sourceSearch.value = ''
   searchText.value = ''
-  protocolFilter.value = undefined
-  expandedProtocols.value = new Set<string>()
-  expandedSources.value = new Set<string>()
+  searchResults.value = []
+  searchTotal.value = 0
+  searchOffset.value = 0
   loading.value = true
   loadError.value = ''
-  sources.value = []
-  devices.value = []
-  catalogPoints.value = []
-  configuredPoints.value = new Map()
   try {
-    const [points, sourceList, { data }] = await Promise.all([
-      pointCatalogApi.getAll(),
+    const [sourceList, catalogSourceList, { data }] = await Promise.all([
       sourcesApi.getAll(),
+      pointCatalogApi.getSources(),
       client.get<{ devices: PickerDevice[] }>('/v1/devices'),
     ])
     if (!active) return
-    const pointDeviceKeys = new Set(points.map(point => point.deviceKey))
-    const usedEndpointIds = new Set(data.devices.filter(device => pointDeviceKeys.has(device.uuid)).map(device => device.endpoint_id))
-    const usedSources = sourceList.filter(source => pointDeviceKeys.has(source.uuid) || (source.id !== undefined && usedEndpointIds.has(source.id)))
-    const configured = await Promise.all(usedSources.map(async source =>
-      [source.uuid, await sourcesApi.getPoints(source.uuid)] as const))
-    if (!active) return
-    catalogPoints.value = points
     sources.value = sourceList
+    catalogSources.value = catalogSourceList
     devices.value = data.devices
-    configuredPoints.value = new Map(configured)
   } catch {
-    if (active) loadError.value = 'Unable to load sources and points. Close and reopen the picker to retry.'
+    if (active) loadError.value = 'Unable to load sources. Close and reopen the picker to retry.'
   } finally {
     if (active) loading.value = false
   }
 })
 
-const pickerPoints = computed(() => {
-  const byUuid = new Map(sources.value.map(source => [source.uuid, source]))
-  const byId = new Map(sources.value.filter(source => source.id !== undefined).map(source => [source.id, source]))
-  const byDevice = new Map(devices.value.map(device => [device.uuid, device]))
-  const configuredByName = new Map<string, Map<string, ConfiguredPoint[]>>()
-  for (const [uuid, configured] of configuredPoints.value) {
-    const names = new Map<string, ConfiguredPoint[]>()
-    for (const point of configured) {
-      const matches = names.get(point.name) ?? []
-      matches.push(point)
-      names.set(point.name, matches)
+const sourceItems = computed<SourceItem[]>(() => {
+  const byUuid = new Map(sources.value.map(s => [s.uuid, s]))
+  const byName = new Map(sources.value.map(s => [s.name, s]))
+  const deviceByUuid = new Map(devices.value.map(d => [d.uuid, d]))
+  const q = sourceSearch.value.toLowerCase()
+  return catalogSources.value
+    .map(cs => {
+      const source = byUuid.get(cs.device_key) ?? byName.get(cs.endpoint_name)
+      if (!source) return null
+      const device = deviceByUuid.get(cs.device_key)
+      const objectName = device?.metadata?.objectName
+      const deviceName = device ? (typeof objectName === 'string' && objectName ? objectName : device.name) : undefined
+      return { source, catalogSource: cs, deviceName } as SourceItem
+    })
+    .filter((item): item is SourceItem => {
+      if (!item) return false
+      if (q && !item.source.name.toLowerCase().includes(q)
+            && !(item.catalogSource.endpoint_name ?? '').toLowerCase().includes(q)
+            && !(item.catalogSource.source_system ?? '').toLowerCase().includes(q)) return false
+      return true
+    })
+    .sort((a, b) => a.source.name.localeCompare(b.source.name))
+})
+
+function selectSource(item: SourceItem) {
+  selectedSource.value = item
+  searchText.value = ''
+  searchResults.value = []
+  searchTotal.value = 0
+  searchOffset.value = 0
+  loadPointsForSource(item.catalogSource.device_key, '', 0)
+}
+
+function goBackToSources() {
+  selectedSource.value = null
+  searchText.value = ''
+  searchResults.value = []
+}
+
+async function loadPointsForSource(deviceKey: string, query: string, offset: number) {
+  searchLoading.value = true
+  try {
+    const result = await pointCatalogApi.search(deviceKey, query, SEARCH_LIMIT, offset)
+    if (!selectedSource.value || selectedSource.value.catalogSource.device_key !== deviceKey) return
+
+    if (!configuredPoints.value.has(deviceKey)) {
+      const configured = await sourcesApi.getPoints(deviceKey)
+      configuredPoints.value = new Map(configuredPoints.value).set(deviceKey, configured)
     }
-    configuredByName.set(uuid, names)
+
+    searchResults.value = offset === 0 ? result.points : [...searchResults.value, ...result.points]
+    searchTotal.value = result.total
+    searchOffset.value = offset + result.points.length
+  } catch {
+    // keep existing results on error
+  } finally {
+    searchLoading.value = false
   }
+}
+
+function onSearchInput() {
+  if (searchDebounce) clearTimeout(searchDebounce)
+  searchDebounce = setTimeout(() => {
+    if (!selectedSource.value) return
+    searchOffset.value = 0
+    loadPointsForSource(selectedSource.value.catalogSource.device_key, searchText.value, 0)
+  }, 300)
+}
+
+function loadMore() {
+  if (!selectedSource.value || searchLoading.value) return
+  loadPointsForSource(selectedSource.value.catalogSource.device_key, searchText.value, searchOffset.value)
+}
+
+const pointItems = computed(() => {
+  if (!selectedSource.value) return []
+  const deviceKey = selectedSource.value.catalogSource.device_key
+  const configured = configuredPoints.value.get(deviceKey) ?? []
+  const configuredByName = new Map<string, ConfiguredPoint[]>()
+  for (const point of configured) {
+    const matches = configuredByName.get(point.name) ?? []
+    matches.push(point)
+    configuredByName.set(point.name, matches)
+  }
+
+  const device = devices.value.find(d => d.uuid === deviceKey)
   const keyCounts = new Map<string, number>()
-  for (const point of catalogPoints.value) {
-    keyCounts.set(point.pointKey, (keyCounts.get(point.pointKey) ?? 0) + 1)
+  for (const p of searchResults.value) {
+    keyCounts.set(p.pointKey, (keyCounts.get(p.pointKey) ?? 0) + 1)
   }
-  const points: PickerPoint[] = []
-  let unmapped = 0
-  for (const [rowKey, point] of catalogPoints.value.entries()) {
-    const device = point.deviceKey ? byDevice.get(point.deviceKey) : undefined
-    const source = point.deviceKey ? byUuid.get(point.deviceKey) ?? (device && byId.get(device.endpoint_id)) : undefined
-    if (!source || (point.sourceSystem && point.sourceSystem !== source.protocol)) {
-      unmapped++
-      continue
-    }
-    const objectName = device?.metadata?.objectName
-    const deviceName = device ? (typeof objectName === 'string' && objectName ? objectName : device.name) : undefined
-    const matches = configuredByName.get(source.uuid)?.get(point.rawName) ?? []
+
+  return searchResults.value.map(point => {
+    const matches = configuredByName.get(point.rawName) ?? []
     const unsafeReason = (keyCounts.get(point.pointKey) ?? 0) > 1 || matches.length > 1
       ? 'Ambiguous point identity; individual selection is unavailable.'
       : !point.sourceSystem ? 'Point key has no protocol; selection is unavailable.'
       : matches.length !== 1 || matches[0].protocolAddress === null || (matches[0].deviceUuid && matches[0].deviceUuid !== device?.uuid)
         ? 'Cannot verify this point against the configured source; selection is unavailable.' : undefined
-    points.push({ point, source, deviceName, rowKey, unsafeReason })
-  }
-  return { points, unmapped }
-})
-
-const unsafeKeys = computed(() => {
-  const safe = new Set(pickerPoints.value.points.filter(p => !p.unsafeReason).map(p => p.point.pointKey))
-  const unsafe = new Set(catalogPoints.value.map(point => point.pointKey).filter(key => !safe.has(key)))
-  for (const key of normalizedCheckedKeys.value) if (!safe.has(key)) unsafe.add(key)
-  return unsafe
-})
-
-interface SourceGroup {
-  key: string
-  source: Endpoint
-  points: PickerPoint[]
-  selectablePoints: PickerPoint[]
-  allChecked: boolean
-  someChecked: boolean
-}
-
-interface ProtocolGroup {
-  key: string
-  protocol: string
-  sources: SourceGroup[]
-  points: PickerPoint[]
-  selectablePoints: PickerPoint[]
-  allChecked: boolean
-  someChecked: boolean
-}
-
-const protocolOptions = computed(() => {
-  const set = new Set<string>()
-  for (const { source } of pickerPoints.value.points) {
-    set.add(source.protocol)
-  }
-  return [...set].sort().map(v => ({ label: protocolLabel(v), value: v }))
-})
-
-const filteredPoints = computed(() => {
-  const q = searchText.value.toLowerCase()
-  return pickerPoints.value.points.filter(({ point: p, source }) => {
-    if (protocolFilter.value && source.protocol !== protocolFilter.value) return false
-    if (q && !source.name.toLowerCase().includes(q)
-          && !p.normalizedName.toLowerCase().includes(q)
-          && !p.rawName.toLowerCase().includes(q)) return false
-    return true
+    return { point, unsafeReason, deviceName: selectedSource.value?.deviceName }
   })
 })
 
-function selectionState(points: PickerPoint[]) {
-  const checkedCount = points.filter(p => isChecked(p.point.pointKey)).length
-  return {
-    allChecked: points.length > 0 && checkedCount === points.length,
-    someChecked: checkedCount > 0,
-  }
+function isChecked(key: string) {
+  return normalizedCheckedKeys.value.has(normalizeDataExplorerPointKey(key))
 }
 
-const groupedByProtocol = computed<ProtocolGroup[]>(() => {
-  const map = new Map<string, Map<string, PickerPoint[]>>()
-  for (const item of filteredPoints.value) {
-    const protocol = item.source.protocol
-    let sources = map.get(protocol)
-    if (!sources) {
-      sources = new Map()
-      map.set(protocol, sources)
-    }
-    const points = sources.get(item.source.uuid)
-    if (points) points.push(item)
-    else sources.set(item.source.uuid, [item])
+function removeMatchingKeys(keys: Set<string>, key: string) {
+  const normalized = normalizeDataExplorerPointKey(key)
+  for (const selected of keys) {
+    if (normalizeDataExplorerPointKey(selected) === normalized) keys.delete(selected)
   }
-  return [...map.entries()]
-    .sort((a, b) => a[0].localeCompare(b[0]))
-    .map(([protocol, sourceMap]) => {
-      const sources = [...sourceMap.entries()]
-        .sort((a, b) => a[1][0].source.name.localeCompare(b[1][0].source.name) || a[0].localeCompare(b[0]))
-        .map(([uuid, points]): SourceGroup => {
-          const selectablePoints = points.filter(p => !p.unsafeReason)
-          return { key: uuid, source: points[0].source, points, selectablePoints, ...selectionState(selectablePoints) }
-        })
-      const points = sources.flatMap(source => source.points)
-      const selectablePoints = sources.flatMap(source => source.selectablePoints)
-      return {
-        key: protocol,
-        protocol,
-        sources,
-        points,
-        selectablePoints,
-        ...selectionState(selectablePoints),
-      }
-    })
-})
-
-function toggleExpand(keys: Set<string>, key: string) {
-  const next = new Set(keys)
-  if (next.has(key)) next.delete(key)
-  else next.add(key)
-  return next
 }
 
 function togglePoint(key: string) {
@@ -234,53 +211,46 @@ function togglePoint(key: string) {
   checkedKeys.value = next
 }
 
-function isChecked(key: string) {
-  return normalizedCheckedKeys.value.has(key)
-}
-
-function removeMatchingKeys(keys: Set<string>, key: string) {
-  for (const selected of keys) {
-    if (normalizeDataExplorerPointKey(selected) === key) keys.delete(selected)
-  }
-}
-
-function toggleGroup(points: PickerPoint[], allChecked: boolean) {
-  const s = new Set(checkedKeys.value)
-  if (allChecked) {
-    for (const p of points) removeMatchingKeys(s, p.point.pointKey)
-  } else {
-    for (const p of points) if (!isChecked(p.point.pointKey)) s.add(p.point.pointKey)
-  }
-  checkedKeys.value = new Set(s)
-}
-
-function toggleSource(points: PickerPoint[], allChecked: boolean) {
+function selectAllVisible() {
   const next = new Set(checkedKeys.value)
-  if (allChecked) {
-    for (const p of points) removeMatchingKeys(next, p.point.pointKey)
-  } else {
-    if (props.replaceSelectionOnSourceSelect) {
-      const sourceKeys = new Set(points.map(p => p.point.pointKey))
-      for (const key of next) {
-        const normalized = normalizeDataExplorerPointKey(key)
-        if (!unsafeKeys.value.has(normalized) && !sourceKeys.has(normalized)) next.delete(key)
-      }
+  if (props.replaceSelectionOnSourceSelect) {
+    const visibleKeys = new Set(pointItems.value.filter(p => !p.unsafeReason).map(p => p.point.pointKey))
+    for (const key of next) {
+      const normalized = normalizeDataExplorerPointKey(key)
+      if (!visibleKeys.has(normalized)) next.delete(key)
     }
-    for (const p of points) {
-      if (![...next].some(key => normalizeDataExplorerPointKey(key) === p.point.pointKey)) next.add(p.point.pointKey)
-    }
+  }
+  for (const item of pointItems.value) {
+    if (!item.unsafeReason && !isChecked(item.point.pointKey)) next.add(item.point.pointKey)
   }
   checkedKeys.value = next
 }
 
-function onConfirm() {
-  emit('confirm', [...checkedKeys.value])
+function deselectAllVisible() {
+  const next = new Set(checkedKeys.value)
+  for (const item of pointItems.value) {
+    if (!item.unsafeReason) removeMatchingKeys(next, item.point.pointKey)
+  }
+  checkedKeys.value = next
+}
+
+const allVisibleChecked = computed(() => {
+  const selectable = pointItems.value.filter(p => !p.unsafeReason)
+  return selectable.length > 0 && selectable.every(p => isChecked(p.point.pointKey))
+})
+
+const someVisibleChecked = computed(() => {
+  return pointItems.value.some(p => !p.unsafeReason && isChecked(p.point.pointKey))
+})
+
+function selectSinglePoint(item: { point: PointCatalogEntry; unsafeReason?: string; deviceName?: string }) {
+  if (item.unsafeReason || !item.deviceName) return
+  emit('select', item.point, item.deviceName)
   emit('update:open', false)
 }
 
-function selectSinglePoint(item: PickerPoint) {
-  if (item.unsafeReason || !item.deviceName) return
-  emit('select', item.point, item.deviceName)
+function onConfirm() {
+  emit('confirm', [...checkedKeys.value])
   emit('update:open', false)
 }
 </script>
@@ -293,93 +263,106 @@ function selectSinglePoint(item: PickerPoint) {
     :footer="null"
     @cancel="emit('update:open', false)"
   >
-    <div class="picker-toolbar">
-      <a-input
-        v-model:value="searchText"
-        placeholder="Search source or point name…"
-        allow-clear
-        style="flex: 1"
-      >
-        <template #prefix><SearchOutlined style="color: var(--text-placeholder)" /></template>
-      </a-input>
-      <a-select
-        v-model:value="protocolFilter"
-        placeholder="All protocols"
-        allow-clear
-        :options="protocolOptions"
-        style="width: 140px"
-      />
-      <span v-if="mode === 'multi'" class="selection-count">{{ checkedKeys.size }} selected</span>
-    </div>
+    <!-- Source selection step -->
+    <template v-if="!selectedSource">
+      <div class="picker-toolbar">
+        <a-input
+          v-model:value="sourceSearch"
+          placeholder="Filter sources…"
+          allow-clear
+          style="flex: 1"
+        >
+          <template #prefix><SearchOutlined style="color: var(--text-placeholder)" /></template>
+        </a-input>
+        <span v-if="mode === 'multi'" class="selection-count">{{ checkedKeys.size }} selected</span>
+      </div>
 
-    <a-spin :spinning="loading">
-      <a-alert v-if="loadError" :message="loadError" type="error" show-icon />
-      <a-alert v-if="!loading && !loadError && pickerPoints.points.length" message="Catalog keys are name-based; points may already be merged before they reach this picker." type="info" show-icon />
-      <a-alert v-if="!loading && !loadError && pickerPoints.unmapped" :message="`${pickerPoints.unmapped} catalog points could not be matched to a source UUID and are not shown.`" type="warning" show-icon />
-      <a-alert v-if="!loading && !loadError && unsafeKeys.size" message="Some points have ambiguous or unverifiable selection keys and cannot be newly selected. Existing selections are preserved." type="warning" show-icon />
-      <div class="picker-list">
-        <template v-if="groupedByProtocol.length">
-          <div v-for="group in groupedByProtocol" :key="group.key" class="protocol-group">
-            <div class="protocol-header" @click="expandedProtocols = toggleExpand(expandedProtocols, group.key)">
+      <a-spin :spinning="loading">
+        <a-alert v-if="loadError" :message="loadError" type="error" show-icon />
+        <div class="picker-list">
+          <template v-if="sourceItems.length">
+            <div
+              v-for="item in sourceItems"
+              :key="item.catalogSource.device_key"
+              class="source-row"
+              @click="selectSource(item)"
+            >
+              <a-tag :color="protocolColor(item.source.protocol)" class="proto-tag">{{ protocolLabel(item.source.protocol) }}</a-tag>
+              <span class="source-name">{{ item.source.name }}</span>
+              <span class="point-count">{{ item.catalogSource.count.toLocaleString() }} points</span>
+            </div>
+          </template>
+          <a-empty v-else-if="!loading && !loadError" description="No sources found" />
+        </div>
+      </a-spin>
+    </template>
+
+    <!-- Point search step -->
+    <template v-else>
+      <div class="picker-toolbar">
+        <a-button type="text" size="small" @click="goBackToSources">
+          <template #icon><ArrowLeftOutlined /></template>
+        </a-button>
+        <a-tag :color="protocolColor(selectedSource.source.protocol)" class="proto-tag">{{ protocolLabel(selectedSource.source.protocol) }}</a-tag>
+        <span class="source-label">{{ selectedSource.source.name }}</span>
+        <span v-if="mode === 'multi'" class="selection-count">{{ checkedKeys.size }} selected</span>
+      </div>
+      <div class="picker-toolbar">
+        <a-input
+          v-model:value="searchText"
+          placeholder="Search points by name…"
+          allow-clear
+          style="flex: 1"
+          @input="onSearchInput"
+        >
+          <template #prefix><SearchOutlined style="color: var(--text-placeholder)" /></template>
+        </a-input>
+        <span class="point-count">{{ searchTotal.toLocaleString() }} results</span>
+      </div>
+
+      <a-spin :spinning="searchLoading && searchResults.length === 0">
+        <div v-if="mode === 'multi' && pointItems.length > 0" class="bulk-actions">
+          <a-checkbox
+            :checked="allVisibleChecked"
+            :indeterminate="someVisibleChecked && !allVisibleChecked"
+            @change="allVisibleChecked ? deselectAllVisible() : selectAllVisible()"
+          >
+            Select all visible
+          </a-checkbox>
+        </div>
+        <div class="picker-list">
+          <template v-if="pointItems.length">
+            <div
+              v-for="(item, idx) in pointItems"
+              :key="idx"
+              class="point-item"
+              :class="{ 'point-item--clickable': mode === 'single' && !item.unsafeReason && item.deviceName }"
+              @click="mode === 'single' && selectSinglePoint(item)"
+            >
               <a-checkbox
                 v-if="mode === 'multi'"
-                :checked="group.allChecked"
-                :indeterminate="group.someChecked && !group.allChecked"
-                :disabled="!group.selectablePoints.length"
-                @click.stop
-                @change="toggleGroup(group.selectablePoints, group.allChecked)"
+                :checked="isChecked(item.point.pointKey)"
+                :disabled="!!item.unsafeReason"
+                @change="togglePoint(item.point.pointKey)"
               />
-              <RightOutlined :class="['expand-icon', { expanded: expandedProtocols.has(group.key) }]" />
-              <a-tag :color="protocolColor(group.protocol)" class="proto-tag">{{ group.protocol ? protocolLabel(group.protocol) : 'Unknown protocol' }}</a-tag>
-              <span class="point-count">({{ group.points.length }})</span>
-            </div>
-
-            <div v-if="expandedProtocols.has(group.key)" class="source-items">
-              <div v-for="source in group.sources" :key="source.key" class="source-group">
-                <div class="source-header" @click="expandedSources = toggleExpand(expandedSources, source.key)">
-                  <a-checkbox
-                    v-if="mode === 'multi'"
-                    :checked="source.allChecked"
-                    :indeterminate="source.someChecked && !source.allChecked"
-                    :disabled="!source.selectablePoints.length"
-                    @click.stop
-                    @change="toggleSource(source.selectablePoints, source.allChecked)"
-                  />
-                  <RightOutlined :class="['expand-icon', { expanded: expandedSources.has(source.key) }]" />
-                  <span class="source-name">{{ source.source.name }}</span>
-                  <span v-if="group.sources.filter(s => s.source.name === source.source.name).length > 1" class="pt-raw">{{ source.source.uuid }}</span>
-                  <span class="point-count">({{ source.points.length }})</span>
-                </div>
-
-                <div v-if="expandedSources.has(source.key)" class="point-items">
-                  <div
-                    v-for="pt in source.points"
-                    :key="pt.rowKey"
-                    class="point-item"
-                    :class="{ 'point-item--clickable': mode === 'single' && !pt.unsafeReason && pt.deviceName }"
-                    @click="mode === 'single' && selectSinglePoint(pt)"
-                  >
-                    <a-checkbox
-                      v-if="mode === 'multi'"
-                      :checked="isChecked(pt.point.pointKey)"
-                      :disabled="!!pt.unsafeReason"
-                      @change="togglePoint(pt.point.pointKey)"
-                    />
-                    <span v-if="mode === 'single' && !pt.unsafeReason && pt.deviceName" class="radio-dot" />
-                    <span class="pt-name">{{ pt.point.normalizedName }}</span>
-                    <span v-if="pt.point.rawName !== pt.point.normalizedName" class="pt-raw">{{ pt.point.rawName }}</span>
-                    <span v-if="pt.deviceName" class="pt-raw">{{ pt.deviceName }}</span>
-                    <span v-if="pt.unsafeReason" class="pt-raw">{{ pt.unsafeReason }}</span>
-                    <span v-else-if="mode === 'single' && !pt.deviceName" class="pt-raw">Device metadata is required for this selection.</span>
-                  </div>
-                </div>
+              <span v-if="mode === 'single' && !item.unsafeReason && item.deviceName" class="radio-dot" />
+              <div class="point-info">
+                <span class="pt-name">{{ item.point.normalizedName }}</span>
+                <span v-if="item.point.rawName !== item.point.normalizedName" class="pt-raw">{{ item.point.rawName }}</span>
               </div>
+              <span v-if="item.unsafeReason" class="pt-warn">{{ item.unsafeReason }}</span>
+              <span v-else-if="mode === 'single' && !item.deviceName" class="pt-warn">Device metadata is required for this selection.</span>
             </div>
-          </div>
-        </template>
-        <a-empty v-else-if="!loading && !loadError" description="No points match the current filters" />
-      </div>
-    </a-spin>
+          </template>
+          <a-empty v-else-if="!searchLoading" description="No points match the search" />
+        </div>
+        <div v-if="searchOffset < searchTotal" class="load-more">
+          <a-button type="link" :loading="searchLoading" @click="loadMore">
+            Load more ({{ (searchTotal - searchOffset).toLocaleString() }} remaining)
+          </a-button>
+        </div>
+      </a-spin>
+    </template>
 
     <div v-if="mode === 'multi'" class="picker-footer">
       <a-button @click="emit('update:open', false)">Cancel</a-button>
@@ -392,33 +375,33 @@ function selectSinglePoint(item: PickerPoint) {
 
 <style scoped>
 .picker-toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; }
-.selection-count { font-size: 12px; color: var(--text-tertiary); white-space: nowrap; }
+.selection-count { font-size: 12px; color: var(--text-tertiary); white-space: nowrap; margin-left: auto; }
+.source-label { font-size: 13px; font-weight: 500; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .picker-list { max-height: 55vh; overflow-y: auto; border: 1px solid var(--border-color); border-radius: 6px; }
-.protocol-group { border-bottom: 1px solid var(--border-color); }
-.protocol-group:last-child { border-bottom: none; }
 
-.protocol-header, .source-header { display: flex; align-items: center; gap: 8px; cursor: pointer; }
-.protocol-header { padding: 8px 12px; background: var(--bg-subtle); }
-.protocol-header:hover, .source-header:hover { background: var(--bg-selected-light); }
-.source-items { padding-left: 24px; }
-.source-group { border-top: 1px solid var(--border-color); }
-.source-header { padding: 7px 12px; }
-.source-name { font-size: 13px; font-weight: 500; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.source-row { display: flex; align-items: center; gap: 8px; padding: 10px 12px; cursor: pointer; border-bottom: 1px solid var(--border-color); }
+.source-row:last-child { border-bottom: none; }
+.source-row:hover { background: var(--bg-selected-light); }
+.source-name { font-size: 13px; font-weight: 500; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 .point-count { font-size: 11px; color: var(--text-tertiary); flex-shrink: 0; }
 .proto-tag { margin: 0; font-size: 10px; min-width: 50px; text-align: center; flex-shrink: 0; }
 
-.expand-icon { font-size: 10px; color: var(--text-tertiary); transition: transform 0.2s; flex-shrink: 0; }
-.expand-icon.expanded { transform: rotate(90deg); }
+.bulk-actions { padding: 6px 12px; border: 1px solid var(--border-color); border-bottom: none; border-radius: 6px 6px 0 0; background: var(--bg-subtle); }
+.bulk-actions + .picker-list { border-top-left-radius: 0; border-top-right-radius: 0; }
 
-.point-items { padding: 0 12px 4px 40px; }
-.point-item { display: flex; align-items: center; gap: 8px; padding: 4px 0; }
-.point-item--clickable { cursor: pointer; padding: 6px 4px; border-radius: 4px; }
+.point-item { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--border-color); }
+.point-item:last-child { border-bottom: none; }
+.point-item--clickable { cursor: pointer; }
 .point-item--clickable:hover { background: var(--bg-selected-light); }
 .point-item--clickable:hover .radio-dot { border-color: #1677ff; }
 .radio-dot { width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--border-color-strong); flex-shrink: 0; box-sizing: border-box; }
-.pt-name { font-size: 13px; color: var(--text-primary); }
-.pt-raw { font-size: 11px; color: var(--text-tertiary); }
+.point-info { display: flex; flex-direction: column; gap: 2px; overflow: hidden; flex: 1; }
+.pt-name { font-size: 13px; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pt-raw { font-size: 11px; color: var(--text-tertiary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pt-warn { font-size: 11px; color: var(--text-tertiary); flex-shrink: 0; max-width: 200px; }
+
+.load-more { text-align: center; padding: 8px; }
 
 .picker-footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 </style>

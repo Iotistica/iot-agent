@@ -127,6 +127,7 @@ export function normalizeTarget(target?: string): PublishTarget {
 }
 
 export interface PublishBatchItem {
+  explorerReadingCount?: number;
   topic: string;
   payload: string | Buffer;
   options?: { qos?: 0 | 1 | 2; destinationTopic?: string; maxPointsPerMessage?: number };
@@ -154,6 +155,7 @@ export interface IPublishPlugin {
   stop(): Promise<void>;
   isRunning(): boolean;
   isConnected(): boolean;
+  publish?(topic: string, payload: string | Buffer, options?: { qos?: 0 | 1 | 2 }): Promise<void>;
   publishBatch(batch: PublishBatchItem[]): Promise<void>;
   getDestinationInfo?(): PublishDestinationInfo[];
   on(event: string, listener: (...args: any[]) => void): this;

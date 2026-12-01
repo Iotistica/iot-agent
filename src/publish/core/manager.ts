@@ -1,7 +1,7 @@
 import { EventEmitter } from 'events';
 import { getHeapStatistics } from 'v8';
 import { agentTopic } from '../../mqtt/topics.js';
-import type { Protocol } from '../../plugins/protocol.js';
+import type { Protocol } from '../../plugins/types.js';
 import type { DeviceConfig, DriftOptions, MqttConnection, Logger, DeviceStats, IPublishClient, IPublishPlugin } from './types.js';
 import { DeviceState, normalizeTarget } from './types.js';
 import { AnomalyFeed } from '../anomaly/feed.js';
@@ -12,6 +12,7 @@ import { compressionToOpts } from './compress.js';
 import { MessageBatcher } from './batch.js';
 import { SocketConnection } from './socket.js';
 import { PublishStats } from './stats.js';
+import { explorerMetrics } from './explorer-metrics.js';
 import { HeartbeatManager } from './heartbeat.js';
 import { PayloadChunker } from './payload-chunker.js';
 import { QuarantineStore } from './quarantine-store.js';
@@ -19,6 +20,7 @@ import { PublishFormatter } from '../../core/rust-publish-formatter.js';
 import type { BatchConfig } from '../../core/rust-publish-formatter.js';
 import { createHash } from 'crypto';
 import { isProLicensed } from '../../licensing/runtime.js';
+import { isEventLoopHealthy } from '../../system/memory.js';
 import { SchemaDriftDetector } from '../../analytics/schema-drift/index.js';
 import type { DriftAlertEvent } from '../../analytics/schema-drift/index.js';
 import { SchemaDriftModel } from '../../db/models/schema-drift.model.js';
@@ -34,9 +36,42 @@ import { cleanDriftFieldName, prettifyDriftDeviceId, cleanProtocolPipeName, stri
 import { buildCompactIssueCodes } from '../../quality/index.js';
 import type { DataQuality } from '../../quality/index.js';
 import type { PointIdentity } from '../../points/index.js';
+import { MessageBufferSync } from './buffer.js';
+import type { IPublishClient as IBufferPublishClient } from './buffer.js';
+import type { AgentLogger } from '../../logging/agent-logger.js';
+
+class PluginPublishAdapter implements IBufferPublishClient {
+	constructor(private readonly plugin: IPublishPlugin) {}
+	on(event: 'connect', listener: () => void): this { this.plugin.on(event, listener); return this; }
+	off(event: 'connect', listener: () => void): this { (this.plugin as any).off(event, listener); return this; }
+	isConnected(): boolean { return this.plugin.isConnected(); }
+	async publish(topic: string, payload: string | Buffer, options?: { qos?: 0 | 1 | 2 }): Promise<void> {
+		await this.plugin.publish!(topic, payload, options);
+	}
+}
 
 const DESTINATION_HEALTH_INTERVAL_MS = 60_000;
 const RECONNECT_FORCE_AFTER_MS = 10 * 60_000;
+
+// Progressive backpressure: as a destination stays offline longer, reduce buffer
+// write frequency exponentially.  Keeps the event loop free while still capturing
+// periodic snapshots for replay on reconnect.
+const OFFLINE_BUFFER_TIERS: ReadonlyArray<{ thresholdMs: number; intervalMs: number }> = [
+	{ thresholdMs: 0,       intervalMs: 0 },       // Tier 0: every tick
+	{ thresholdMs: 30_000,  intervalMs: 2_000 },   // Tier 1: every 2 s
+	{ thresholdMs: 60_000,  intervalMs: 5_000 },   // Tier 2: every 5 s
+	{ thresholdMs: 120_000, intervalMs: 15_000 },  // Tier 3: every 15 s
+	{ thresholdMs: 300_000, intervalMs: 30_000 },  // Tier 4: every 30 s
+];
+
+function getOfflineBufferTier(offlineDurationMs: number): { tier: number; intervalMs: number } {
+	for (let i = OFFLINE_BUFFER_TIERS.length - 1; i >= 0; i--) {
+		if (offlineDurationMs >= OFFLINE_BUFFER_TIERS[i].thresholdMs) {
+			return { tier: i, intervalMs: OFFLINE_BUFFER_TIERS[i].intervalMs };
+		}
+	}
+	return { tier: 0, intervalMs: 0 };
+}
 
 // Adaptive batch safety limits (calculated once at module load)
 const MAX_BATCH_MESSAGES = 10000;
@@ -52,7 +87,7 @@ const QUEUE_PAUSE_THRESHOLD_BYTES = 50 * 1024 * 1024;  // 50 MB warning threshol
 // Max IPC messages per publish cycle — prevents the snowball effect where
 // unbounded take() drains ALL accumulated messages, causing each cycle to
 // take longer and accumulate even more for the next one.
-const MAX_MESSAGES_PER_CYCLE = 50;
+const MAX_MESSAGES_PER_CYCLE = 200;
 // Hard ceiling on batcher backlog — sheds oldest messages beyond this to
 // prevent heap exhaustion when publish can't keep up with production rate.
 // 500 msgs × ~250KB ≈ 125MB — well within Node.js heap limits.
@@ -215,6 +250,10 @@ export class PublishManager extends EventEmitter {
 	private needStop = false;
 	private publishing = false;
 	private publishingStartedAt = 0;
+	private publishLogCounter = 0;
+	private publishLogAccumBytes = 0;
+	private bufferLogCounter = 0;
+	private bufferLogAccumItems = 0;
 	private connectionHandlersAttached = false;
 	private liveDataInterceptor?: (messages: ProtocolMessage[], endpointName: string) => Promise<ProtocolMessage[]> | ProtocolMessage[];
 	private bindings: HostBinding[] = [];
@@ -224,6 +263,7 @@ export class PublishManager extends EventEmitter {
 	// is unchanged, reuse its plugin" apart from "this destination's config actually
 	// changed, rebuild it" — see loadBindings() for why this distinction matters.
 	private pluginByDestinationId: Map<number, { plugin: IPublishPlugin; snapshot: string; name: string; type: string }> = new Map();
+	private bufferByDestinationId: Map<number, MessageBufferSync> = new Map();
 	// Serializes concurrent reloadBindings() calls so only one runs at a time.
 	// Without this, two rapid admin-UI actions can create zombie plugins that escape
 	// the stop-before-start guard and produce a duplicate-clientId kick cycle.
@@ -248,6 +288,7 @@ export class PublishManager extends EventEmitter {
 	private sharedDatasetAccumulators: Map<number, DatasetAccumulatorEntry> | null = null;
 	private destinationHealthTimer: NodeJS.Timeout | null = null;
 	private disconnectedSince = new Map<IPublishPlugin, number>();
+	private offlineBufferState = new Map<IPublishPlugin, { lastBufferedAt: number; currentTier: number }>();
 
 	// Phase 6-R1: Metrics baseline for queue health and backpressure analysis
 	private metricsReportingInterval: NodeJS.Timeout | null = null;
@@ -325,7 +366,7 @@ export class PublishManager extends EventEmitter {
 	) {
 		super();
 
-		this.batcher = new MessageBatcher(config, MAX_BATCH_MESSAGES, MAX_BATCH_BYTES, logger, MAX_BACKLOG_MESSAGES);
+		this.batcher = new MessageBatcher(config, MAX_BATCH_MESSAGES, MAX_BATCH_BYTES, logger, MAX_BACKLOG_MESSAGES, true);
 		this.connection = new SocketConnection(config, logger);
 		this.compressor = new PayloadCompressor(
 			{ useMsgpack: useMsgpackPoc, useKeyCompaction: useKeyCompactionPoc, useDeflate: useDeflatePoc },
@@ -572,9 +613,13 @@ export class PublishManager extends EventEmitter {
 		for (const plugin of this.getUniquePlugins()) {
 			await plugin.stop();
 		}
+		for (const buffer of this.bufferByDestinationId.values()) {
+			buffer.stop();
+		}
 
 		this.bindings = [];
 		this.pluginByDestinationId.clear();
+		this.bufferByDestinationId.clear();
 		if (this.sharedDatasetAccumulators) {
 			for (const entry of this.sharedDatasetAccumulators.values()) {
 				entry.perProtocolKeys.delete(this.protocol);
@@ -753,7 +798,7 @@ export class PublishManager extends EventEmitter {
 				elapsedMs: this.publishingStartedAt > 0 ? Date.now() - this.publishingStartedAt : 0,
 			});
 			if (this.publishingStartedAt > 0 && Date.now() - this.publishingStartedAt > 60_000) {
-				this.logger?.warn(`Publish cycle exceeded 60s (${Math.round((Date.now() - this.publishingStartedAt) / 1000)}s elapsed), waiting for completion`);
+				this.logger?.debug(`Publish cycle exceeded 60s (${Math.round((Date.now() - this.publishingStartedAt) / 1000)}s elapsed), waiting for completion`);
 			}
 			return;
 		}
@@ -794,17 +839,6 @@ export class PublishManager extends EventEmitter {
 				topic = `local/${this.deviceUuid}/${this.config.mqttTopic || 'data'}`;
 			}
 			const remainingAfterTake = this.batcher.messageCount;
-			this.logger?.debug('[Metrics] Socket paused for batcher drain', {
-				component: LogComponents.devicePublish,
-				endpoint: name,
-				pauseMs: socketPauseMs,
-				messageCount: batch.messageCount,
-				remainingInBatcher: remainingAfterTake,
-				cappedAt: MAX_MESSAGES_PER_CYCLE,
-				totalShed: this.batcher.totalShed,
-				queueBytes: batch.totalBytes,
-				queueMB: (batch.totalBytes / (1024 * 1024)).toFixed(2),
-			});
 			const messageCount = batch.messageCount;
 			const batchBytes = batch.totalBytes;
 			let messages = batch.messages as ProtocolMessage[];
@@ -828,7 +862,9 @@ export class PublishManager extends EventEmitter {
 			// dedup happen further down in collectRouteEntries(). See ActivityMonitor.
 			// recordQualitySample()'s doc comment for why this can't reuse record().
 			const qualityStart = performance.now();
-			for (const reading of this.collectTagRecords(messages)) {
+			const tagRecords = this.collectTagRecords(messages);
+			const readingCount = tagRecords.length;
+			for (const reading of tagRecords) {
 				activityMonitor.recordQualitySample(typeof reading?.quality === 'string' ? reading.quality : undefined);
 			}
 			phaseMs.qualitySampleMs = performance.now() - qualityStart;
@@ -872,34 +908,21 @@ export class PublishManager extends EventEmitter {
 			}
 
 			const onlineStart = performance.now();
-			await this.publishOnline(topic, data, msgId, baselineSize, messageCount, batchBytes, enriched, name, jsonString, jsonBytes);
+			const onlinePhases = await this.publishOnline(topic, data, msgId, baselineSize, messageCount, batchBytes, enriched, name, jsonString, jsonBytes, readingCount);
 			phaseMs.publishOnlineMs = performance.now() - onlineStart;
 
-			this.logger?.debug('[Metrics] Publish cycle phase breakdown', {
+			this.logger?.debug('[Publish] cycle', {
 				component: LogComponents.devicePublish,
 				endpoint: name,
-				messageCount,
-				stringifyDeferred: jsonString === '',
-				globalPayloadFormat: this.payloadFormat,
-				...Object.fromEntries(Object.entries(phaseMs).map(([k, v]) => [k, +v.toFixed(1)])),
+				messages: messageCount,
+				batchMB: +(batchBytes / (1024 * 1024)).toFixed(2),
+				remaining: remainingAfterTake,
+				socketPauseMs,
+				destinations: this.bindings.length,
+				...(onlinePhases ? { persistMs: onlinePhases.persistMs, compressMs: onlinePhases.compressMs, routeMs: onlinePhases.routeMs } : {}),
 				totalMs: +(performance.now() - phaseStart).toFixed(1),
 			});
 		} finally {
-			const durationMs = Date.now() - this.publishingStartedAt;
-
-			if (durationMs > 5_000) {
-				this.logger?.warn(`Publish cycle took ${durationMs}ms`, { source: this.config.name || 'unknown' });
-			}
-
-			this.logger?.debug('[Metrics] Publish cycle completed', {
-				component: LogComponents.devicePublish,
-				endpoint: this.config.name || 'unknown',
-				publishCycleDurationMs: durationMs,
-				messageCountProcessed: this.messageCountAtPause,
-				queueBytesProcessed: this.queueBytesAtPause,
-				queueMB: (this.queueBytesAtPause / (1024 * 1024)).toFixed(2),
-				totalPauses: this.socketPauseCount,
-			});
 
 			this.publishing = false;
 			this.publishingStartedAt = 0;
@@ -1471,7 +1494,7 @@ export class PublishManager extends EventEmitter {
 	private getMaxPayloadSizeBytes(publisher: PublisherRecord): number {
 		// Check if maxPayloadSizeBytes is in config_json
 		if (publisher.config_json && typeof publisher.config_json === 'object') {
-			const configValue = (publisher.config_json).maxPayloadSizeBytes;
+			const configValue = (publisher.config_json).maxPayloadSize ?? (publisher.config_json).maxPayloadSizeBytes;
 			if (typeof configValue === 'number' && configValue > 0) {
 				return configValue;
 			}
@@ -1499,7 +1522,7 @@ export class PublishManager extends EventEmitter {
 		maxPointsPerMessage?: number,
 		destinationId?: number,
 		destinationType?: string,
-	): Promise<Array<{ payload: string | Buffer; info?: CompressionInfo }>> {
+	): Promise<Array<{ payload: string | Buffer; info?: CompressionInfo; explorerReadingCount?: number }>> {
 		// Check cache for unmodified case (backward compatibility)
 		const cachedPayload = compressedPayloadCache.get(cacheKey);
 		if (cachedPayload !== undefined) {
@@ -1560,31 +1583,6 @@ export class PublishManager extends EventEmitter {
 			const rustWallMs = performance.now() - rustBatchStart;
 
 			if (batchResult) {
-				this.logger?.info('[Publish:Rust] batch completed', {
-					component: LogComponents.agent,
-					endpointName,
-					path: 'rust-json',
-					chunkCount: batchResult.chunks.length,
-					totalReadings: batchResult.totalReadingsInput,
-					chunked: batchResult.successfullyChunked,
-					quarantined: batchResult.quarantinedCount,
-					metaMs: metaMs.toFixed(2),
-					stringifyMs: stringifyMs.toFixed(2),
-					jsonParseMs: batchResult.timing.jsonParseMs.toFixed(2),
-					jsonBytes: jsonBuf.length,
-					wallMs: rustWallMs.toFixed(2),
-					flattenMs: batchResult.timing.flattenMs.toFixed(2),
-					chunkMs: batchResult.timing.chunkMs.toFixed(2),
-					enrichMs: batchResult.timing.enrichMs.toFixed(2),
-					serializeMs: batchResult.timing.serializeMs.toFixed(2),
-					compressMs: batchResult.timing.compressMs.toFixed(2),
-					totalOffThreadMs: batchResult.timing.totalMs.toFixed(2),
-					mainThreadMs: (rustWallMs - batchResult.timing.totalMs).toFixed(2),
-					compressed: useCompression,
-					payloadFormat,
-					totalPayloadBytes: batchResult.chunks.reduce((s, c) => s + (c.compressedBytes || c.jsonBytes), 0),
-				});
-
 				if (batchResult.quarantinedCount > 0) {
 					this.logger?.warn('[Publish:Rust] readings quarantined', {
 						component: LogComponents.devicePublish,
@@ -1594,7 +1592,7 @@ export class PublishManager extends EventEmitter {
 					});
 				}
 
-				const payloads: Array<{ payload: string | Buffer; info?: CompressionInfo }> = [];
+				const payloads: Array<{ payload: string | Buffer; info?: CompressionInfo; explorerReadingCount?: number }> = [];
 				for (const chunk of batchResult.chunks) {
 					const payload = chunk.compressed ?? chunk.jsonString!;
 					const info: CompressionInfo = {
@@ -1607,7 +1605,7 @@ export class PublishManager extends EventEmitter {
 						compressionMs: 0,
 						isBaseline: false,
 					};
-					payloads.push({ payload, info });
+					payloads.push({ payload, info, explorerReadingCount: payloadFormat === 'custom' ? chunk.readingsInChunk : undefined });
 				}
 
 				if (payloads.length === 1) {
@@ -1691,7 +1689,7 @@ export class PublishManager extends EventEmitter {
 
 		// Serialize and compress each chunk independently
 		const serializeStart = performance.now();
-		const payloads: Array<{ payload: string | Buffer; info?: CompressionInfo }> = [];
+		const payloads: Array<{ payload: string | Buffer; info?: CompressionInfo; explorerReadingCount?: number }> = [];
 
 		for (const readingChunk of chunkResult.chunks) {
 			// Build enriched payload per chunk — enrichment runs here, not in a discarded whole-batch pass
@@ -1761,7 +1759,7 @@ export class PublishManager extends EventEmitter {
 					compressionMs: 0,
 					isBaseline: false,
 				};
-				payloads.push({ payload: chunkJsonString, info });
+				payloads.push({ payload: chunkJsonString, info, explorerReadingCount: Array.isArray(chunkPayload.tags) ? chunkPayload.tags.length : Array.isArray(chunkPayload.messages) ? chunkPayload.messages.length : undefined });
 			} else {
 				// Apply compression to this chunk
 				const { payload, info } = await this.compressor.compress(
@@ -1771,24 +1769,12 @@ export class PublishManager extends EventEmitter {
 					overrideOpts,
 					{ jsonString: chunkJsonString, jsonBytes: chunkJsonBytes },
 				);
-				payloads.push({ payload, info });
+				payloads.push({ payload, info, explorerReadingCount: Array.isArray(chunkPayload.tags) ? chunkPayload.tags.length : Array.isArray(chunkPayload.messages) ? chunkPayload.messages.length : undefined });
 			}
 		}
 
 		const serializeDurationMs = performance.now() - serializeStart;
 		const jsTotalMs = performance.now() - jsFallbackStart;
-
-		this.logger?.info('[Publish:JS] batch completed', {
-			component: LogComponents.agent,
-			endpointName,
-			path: 'js-fallback',
-			chunkCount: chunkResult.chunks.length,
-			totalReadings: readings.length,
-			serializeMs: serializeDurationMs.toFixed(2),
-			totalMs: jsTotalMs.toFixed(2),
-			payloadFormat,
-			totalPayloadBytes: payloads.reduce((sum, p) => sum + (typeof p.payload === 'string' ? Buffer.byteLength(p.payload) : p.payload.length), 0),
-		});
 
 		// The legacy cache holds one payload; never cache a partial multi-chunk batch.
 		if (payloads.length === 1) {
@@ -1971,7 +1957,7 @@ export class PublishManager extends EventEmitter {
 		const MessageBufferModel = await this.getMessageBufferModel();
 		const lockId = `inline-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
-		const id = MessageBufferModel.enqueueClaimed(
+		const id = await MessageBufferModel.enqueueClaimed(
 			{
 				endpoint_name: this.config.name || 'unknown',
 				topic,
@@ -1997,8 +1983,9 @@ export class PublishManager extends EventEmitter {
 		endpointName: string,
 		jsonString: string,
 		jsonBytes: number,
-	): Promise<void> {
-		if (this.needStop) return;
+		readingCount?: number,
+	): Promise<{ persistMs: number; compressMs: number; routeMs: number } | undefined> {
+		if (this.needStop) return undefined;
 		let bufferedRecordId: number | undefined;
 		let publishConfirmed = false;
 		const destinationContext = this.getPublishDestinationLogContext(topic);
@@ -2018,7 +2005,7 @@ export class PublishManager extends EventEmitter {
 				bufferedRecordId = claimed.id;
 				if (this.needStop) {
 					const MessageBufferModel = await this.getMessageBufferModel();
-					MessageBufferModel.markRetryFailed(claimed.id, 'Publish interrupted during shutdown');
+					await MessageBufferModel.markRetryFailed(claimed.id, 'Publish interrupted during shutdown');
 					return;
 				}
 			} else if (this.needStop) {
@@ -2058,7 +2045,7 @@ export class PublishManager extends EventEmitter {
 					if (this.needStop) {
 						if (bufferedRecordId !== undefined) {
 							const MessageBufferModel = await this.getMessageBufferModel();
-							MessageBufferModel.markRetryFailed(bufferedRecordId, 'Publish interrupted during shutdown');
+							await MessageBufferModel.markRetryFailed(bufferedRecordId, 'Publish interrupted during shutdown');
 						}
 						return;
 					}
@@ -2071,46 +2058,48 @@ export class PublishManager extends EventEmitter {
 			const routeStart = performance.now();
 			const routed = await this.routePublishBatch(topic, compressedPayloadCache, compressionInfoCache, endpointName, enriched);
 			const routeMs = performance.now() - routeStart;
-			this.logger?.debug('[Metrics] publishOnline phase breakdown', {
-				component: LogComponents.devicePublish,
-				endpoint: endpointName,
-				routed,
-				messageCount,
-				stringifyDeferred,
-				persistMs: +persistMs.toFixed(1),
-				compressCacheMs: +compressCacheMs.toFixed(1),
-				routeMs: +routeMs.toFixed(1),
-				totalOnlineMs: +(performance.now() - onlinePhaseStart).toFixed(1),
-				cacheKeys: [...compressedPayloadCache.keys()],
-			});
+			const onlinePhases = { persistMs: +persistMs.toFixed(1), compressMs: +compressCacheMs.toFixed(1), routeMs: +routeMs.toFixed(1) };
 			publishConfirmed = true;
 
 			if (bufferedRecordId !== undefined) {
 				const MessageBufferModel = await this.getMessageBufferModel();
-				MessageBufferModel.deleteByIds([bufferedRecordId]);
+				await MessageBufferModel.deleteByIds([bufferedRecordId]);
 			}
 			if (routed) {
-				// This point is only reached after routePublishBatch() has already delivered
-				// the batch to the destination plugin without throwing — always "Published",
-				// never "Buffered". mqttConnection here is the agent's own shared default
-				// connection (unrelated to the destination plugin's own client), so its
-				// publish mode describes a different link entirely and must not be used to
-				// relabel this destination's delivery outcome. Surface it as separate
-				// diagnostic context instead, only when actually degraded.
+				// routePublishBatch() resolved without throwing, but that does not
+				// guarantee live delivery — a plugin may have buffered the batch
+				// internally (e.g. MQTT offline queue) and returned success.  Only
+				// count toward the "Published" counters when at least one destination
+				// plugin was actually connected at the time of the call.
+				const anyOnline = this.getUniquePlugins().some((p) => p.isConnected());
 				const cloudLinkMode = this.mqttConnection.getPublishMode?.();
-				this.stats.recordPublish(messageCount, batchBytes);
-				const compressionInfo = compressionInfoCache.get(`${this.payloadFormat}::global::fq=false`);
-				if (compressionInfo) {
-					this.stats.logPublishSuccess(messageCount, batchBytes, compressionInfo, endpointName, this.logger, {
-						protocol: this.protocol,
-						...destinationContext,
-						...(cloudLinkMode && cloudLinkMode !== 'direct' ? { cloudLinkMode } : {}),
-					});
+				if (anyOnline) {
+					this.stats.recordPublish(messageCount, batchBytes);
+					explorerMetrics.destinationPublishedMessages++;
+					explorerMetrics.destinationPublishedReadings += readingCount ?? messageCount;
+					this.publishLogCounter++;
+					this.publishLogAccumBytes += batchBytes;
+					if (this.publishLogCounter >= 10) {
+						this.logger?.info('Published batches', {
+							source: endpointName,
+							batches: this.publishLogCounter,
+							totalBytes: this.publishLogAccumBytes,
+							protocol: this.protocol,
+							...destinationContext,
+							...(cloudLinkMode && cloudLinkMode !== 'direct' ? { cloudLinkMode } : {}),
+						});
+						this.publishLogCounter = 0;
+						this.publishLogAccumBytes = 0;
+					}
 				}
+				explorerMetrics.destinationSeen = true;
 			}
+			return onlinePhases;
 		} catch (err) {
+			explorerMetrics.destinationFailedMessages++;
 			this.logger?.error('Publish batch failed', err, { source: endpointName, protocol: this.protocol, ...destinationContext });
 			await this.handlePublishFailure(endpointName, err, bufferedRecordId, publishConfirmed, topic, data, msgId, messageCount, jsonString, jsonBytes);
+			return undefined;
 		}
 	}
 
@@ -2137,7 +2126,7 @@ export class PublishManager extends EventEmitter {
 
 			if (bufferedRecordId !== undefined) {
 				const MessageBufferModel = await this.getMessageBufferModel();
-				MessageBufferModel.markRetryFailed(
+				await MessageBufferModel.markRetryFailed(
 					bufferedRecordId,
 					err instanceof Error ? err.message : String(err),
 				);
@@ -2269,6 +2258,7 @@ export class PublishManager extends EventEmitter {
 			this.destinationHealthTimer = null;
 		}
 		this.disconnectedSince.clear();
+		this.offlineBufferState.clear();
 	}
 
 	// Phase 6-R1: Metrics collection for queue health and backpressure analysis
@@ -2305,7 +2295,7 @@ export class PublishManager extends EventEmitter {
 		// Calculate throughput (messages per second)
 		const ipcThroughputMsgSec = pendingCount > 0 ? Math.round(pendingCount * 1000 / (Date.now() - this.publishingStartedAt || 1)) : 0;
 
-		this.logger?.info('[Metrics] Queue health report', {
+		this.logger?.debug('[Metrics] Queue health report', {
 			component: LogComponents.devicePublish,
 			endpoint: this.config.name || 'unknown',
 			queueMessages,
@@ -2346,6 +2336,7 @@ export class PublishManager extends EventEmitter {
 						downtimeSeconds: Math.round(downtimeMs / 1000),
 					});
 					this.disconnectedSince.delete(plugin);
+					this.offlineBufferState.delete(plugin);
 					try { PublishDestinationsModel.update(destId, { last_error: null, last_error_at: null }); } catch { /* best-effort */ }
 				}
 				continue;
@@ -2521,7 +2512,7 @@ export class PublishManager extends EventEmitter {
 		const routeStats = { resolvedDestinations: 0 };
 		const entries = await this.collectRouteEntries(sourceTopic, compressedPayloadCache, compressionInfoCache, endpointName, messages, routeStats);
 		if (entries.length === 0) {
-			this.logger?.warn('[Publish] routePublishBatch: no route entries', {
+			this.logger?.debug('[Publish] routePublishBatch: no route entries', {
 				component: LogComponents.devicePublish,
 				endpointName,
 				bindings: this.bindings.length,
@@ -2536,17 +2527,82 @@ export class PublishManager extends EventEmitter {
 			throw new Error('No valid publish destinations configured (missing route_json.topic)');
 		}
 
-		const results = await Promise.allSettled(entries.map(([plugin, batch]) => plugin.publishBatch(batch)));
+		// Build plugin→destinationId lookup for buffer routing
+		const pluginToDestId = new Map<IPublishPlugin, number>();
+		for (const [destId, entry] of this.pluginByDestinationId) {
+			pluginToDestId.set(entry.plugin, destId);
+		}
+
+		// Pre-check: buffer immediately for destinations that are offline
+		const toPublish: [IPublishPlugin, PublishBatchItem[]][] = [];
+		let preBufferedItems = 0;
+		for (const [plugin, batch] of entries) {
+			if (!plugin.isConnected()) {
+				const destId = pluginToDestId.get(plugin);
+				const buffer = destId !== undefined ? this.bufferByDestinationId.get(destId) : undefined;
+				if (buffer) {
+					for (const item of batch) {
+						const payload = Buffer.isBuffer(item.payload) ? item.payload : Buffer.from(String(item.payload));
+						buffer.handlePublish(item.topic, payload, { qos: item.options?.qos ?? 1 }).catch(() => {});
+						preBufferedItems++;
+					}
+					continue;
+				}
+			}
+			toPublish.push([plugin, batch]);
+		}
+		if (preBufferedItems > 0) {
+			this.bufferLogCounter++;
+			this.bufferLogAccumItems += preBufferedItems;
+			if (this.bufferLogCounter >= 10) {
+				this.logger?.info('Destination offline — buffering', {
+					cycles: this.bufferLogCounter,
+					bufferedItems: this.bufferLogAccumItems,
+				});
+				this.bufferLogCounter = 0;
+				this.bufferLogAccumItems = 0;
+			}
+		}
+
+		if (toPublish.length === 0) return true;
+
+		const results = await Promise.allSettled(toPublish.map(([plugin, batch]) => plugin.publishBatch(batch)));
 		const failures = results.filter((result) => result.status === 'rejected');
 		if (failures.length === 0) {
 			return true;
 		}
 
-		if (failures.length === results.length) {
-			const first = failures[0]?.reason;
-			throw first instanceof Error ? first : new Error(String(first));
+		// Buffer failed items to their destination buffers for replay on reconnect.
+		// No fallback to the internal iotistica buffer — destination buffer is the
+		// single path. Missing buffer = bug, logged as ERROR.
+		let bufferedItems = 0;
+		for (let i = 0; i < results.length; i++) {
+			if (results[i].status !== 'rejected') continue;
+			const [plugin, batch] = toPublish[i];
+			const destId = pluginToDestId.get(plugin);
+			const buffer = destId !== undefined ? this.bufferByDestinationId.get(destId) : undefined;
+			if (!buffer) {
+				this.logger?.error('No destination buffer for failed publish — data lost', {
+					destId,
+					itemCount: batch.length,
+				});
+				continue;
+			}
+			for (const item of batch) {
+				const payload = Buffer.isBuffer(item.payload) ? item.payload : Buffer.from(String(item.payload));
+				buffer.handlePublish(item.topic, payload, { qos: item.options?.qos ?? 1 }).catch(() => {});
+				bufferedItems++;
+			}
 		}
-		return true;
+
+		if (bufferedItems > 0) {
+			this.logger?.warn('Publish failed — buffered for retry', {
+				failedDestinations: failures.length,
+				bufferedItems,
+			});
+		}
+
+		return false;
 	}
 
 	private async collectRouteEntries(
@@ -2569,33 +2625,21 @@ export class PublishManager extends EventEmitter {
 			}
 			if (routeStats) routeStats.resolvedDestinations++;
 
+			if (binding.plugin.isConnected() && this.offlineBufferState.has(binding.plugin)) {
+				this.offlineBufferState.delete(binding.plugin);
+			}
+
 			const payloadFormat = this.resolvePayloadFormatForBinding(binding);
 			const route = binding.subscription.route_json as PublishSubscriptionRoute | null;
 			const routedMessages = this.filterMessagesForSourceRoute(messages, route, endpointName);
 
-			this.logger?.debug('[Publish] Binding routing', {
-				component: LogComponents.devicePublish,
-				destination: binding.publisher.name,
-				destinationType: binding.publisher.type,
-				payloadFormat,
-				subscriptionId: binding.subscription.id ?? null,
-				hasDatasetPointKeys: !!binding.datasetPointKeys,
-				datasetPointKeysSize: binding.datasetPointKeys?.size ?? 0,
-				mlDatasetId: binding.subscription.ml_dataset_id ?? null,
-				routedMessages: routedMessages.length,
-				inputMessages: messages.length,
-				sourceFilterMode: route?.sourceFilterMode ?? 'none',
-			});
-
+			// Skip when a source/device filter is active and no messages matched — normal for
+			// subscriptions scoped to specific sources receiving batches from other sources.
 			if (routedMessages.length === 0 && (
 				route?.sourceFilterMode === 'specific' ||
 				(route?.includeDevices?.length ?? 0) > 0 ||
 				(route?.excludeDevices?.length ?? 0) > 0
 			)) {
-				this.logger?.debug('[Publish] Binding skipped: source filter dropped all messages', {
-					component: LogComponents.devicePublish,
-					destination: binding.publisher.name,
-				});
 				continue;
 			}
 			const qualities = Array.isArray(route?.qualities) ? route.qualities : [];
@@ -2621,17 +2665,19 @@ export class PublishManager extends EventEmitter {
 				const allRecords = this.collectTagRecords(routedMessages);
 				for (const record of allRecords) {
 					const pi = record.pointIdentity as PointIdentity | undefined;
-					const sourceName = this.readExternalNodeCandidate(record) ?? endpointName;
 					const metric = pi?.normalizedName ?? this.resolveRecordMetric(record);
+					const sourceName = this.readExternalNodeCandidate(record) ?? endpointName;
 					const pointKey = JSON.stringify([sourceName, metric]);
-					if (!allowedKeys.has(pointKey)) continue;
+					const endpointKey = JSON.stringify([endpointName, metric]);
+					const matchedKey = allowedKeys.has(pointKey) ? pointKey : allowedKeys.has(endpointKey) ? endpointKey : null;
+					if (!matchedKey) continue;
 					if (filterBadQuality) {
 						const quality = typeof record.quality === 'string' ? record.quality.toUpperCase() : undefined;
 						if (quality === 'BAD') continue;
 					}
 					const feature = this.mapMlFeaturePayload(record, 0);
 					const ts = typeof record.timestamp === 'string' ? new Date(record.timestamp).getTime() : Date.now();
-					entry.features.set(pointKey, {
+					entry.features.set(matchedKey, {
 						feature,
 						sourceName,
 						observedAt: Number.isFinite(ts) ? ts : Date.now(),
@@ -2689,6 +2735,59 @@ export class PublishManager extends EventEmitter {
 				continue;
 			}
 
+			// Progressive backpressure for offline destinations.
+			// Tiers 0–4: exponential decimation — buffer less frequently as offline
+			// duration grows (every tick → 2s → 5s → 15s → 30s).
+			// Tier 5: event loop unhealthy — shed entirely to keep the system alive.
+			// Lightweight buffer path at all tiers: buildPayload + JSON.stringify
+			// only (no Rust batch processing, no compression).
+			if (!binding.plugin.isConnected()) {
+				const destId = binding.publisher.id ?? -1;
+				const hasBuffer = destId !== -1 && this.bufferByDestinationId.has(destId);
+				if (hasBuffer) {
+					if (!isEventLoopHealthy()) {
+						continue;
+					}
+
+					if (!this.disconnectedSince.has(binding.plugin)) {
+						this.disconnectedSince.set(binding.plugin, Date.now());
+					}
+
+					const now = Date.now();
+					const offlineDuration = now - this.disconnectedSince.get(binding.plugin)!;
+					const { tier, intervalMs } = getOfflineBufferTier(offlineDuration);
+
+					let bufState = this.offlineBufferState.get(binding.plugin);
+					if (!bufState) {
+						bufState = { lastBufferedAt: 0, currentTier: 0 };
+						this.offlineBufferState.set(binding.plugin, bufState);
+					}
+
+					if (tier !== bufState.currentTier) {
+						this.logger?.info('Offline buffer tier changed', {
+							destination: binding.publisher.name,
+							previousTier: bufState.currentTier,
+							newTier: tier,
+							intervalMs,
+							offlineDurationSec: Math.round(offlineDuration / 1000),
+						});
+						bufState.currentTier = tier;
+					}
+
+					if (intervalMs > 0 && (now - bufState.lastBufferedAt) < intervalMs) {
+						continue;
+					}
+					bufState.lastBufferedAt = now;
+
+					const { data, jsonString } = this.buildPayload(endpointName, routedMessages, payloadFormat, false, binding.datasetConfig);
+					const payload = jsonString || JSON.stringify(data);
+					const items = batchesByPlugin.get(binding.plugin) || [];
+					items.push({ topic: sourceTopic, payload, options: { qos: 1, destinationTopic } });
+					batchesByPlugin.set(binding.plugin, items);
+					continue;
+				}
+			}
+
 			// Non-dataset binding: standard point filtering and throttle path.
 			const bindingMessages = routedMessages;
 
@@ -2723,7 +2822,7 @@ export class PublishManager extends EventEmitter {
 			// mirroring SocketServer.routeAndSendToSocket()'s "filteredPoints.length === 0 →
 			// return" precedent, instead of publishing an empty/near-empty batch.
 			const allThrottledOut = minIntervalMs > 0 && effectiveMessages.length === 0 && bindingMessages.length > 0;
-			let payloads: Array<{ payload: string | Buffer; info?: CompressionInfo }> = [];
+			let payloads: Array<{ payload: string | Buffer; info?: CompressionInfo; explorerReadingCount?: number }> = [];
 			if (!allThrottledOut && binding.publisher.type !== 'noop') {
 				const maxPayloadBytes = this.getMaxPayloadSizeBytes(binding.publisher);
 				const maxPts = typeof route?.maxPointsPerMessage === 'number' && route.maxPointsPerMessage > 0
@@ -2745,23 +2844,6 @@ export class PublishManager extends EventEmitter {
 					binding.publisher.type,
 				);
 			}
-
-			this.logger?.debug('Routing batch', {
-				source: endpointName,
-				protocol: this.protocol,
-				destination: binding.publisher.name,
-				destinationType: binding.publisher.type,
-				destinations: [binding.publisher.name],
-				subscription: binding.subscription.id ?? null,
-				topic: destinationTopic,
-				messages: bindingMessages.length,
-				payloadFormat,
-				cacheKey,
-				payloadCount: payloads.length,
-				compression: subscriptionCompression ?? 'global',
-				...(minIntervalMs > 0 && { publishIntervalMs: minIntervalMs, throttledOut: allThrottledOut }),
-				...(payloads.length > 1 && { chunks: payloads.length }),
-			});
 
 			if (payloads.length === 0 && !allThrottledOut && binding.publisher.type !== 'noop') {
 				this.logger?.warn('[Publish] Empty payloads from getCompressedPayloadForFormat', {
@@ -2831,12 +2913,13 @@ export class PublishManager extends EventEmitter {
 					? route.maxPointsPerMessage : undefined;
 				
 				// Add one item per chunk
-				for (const { payload, info } of payloads) {
+				for (const { payload, info, explorerReadingCount } of payloads) {
 					if (info) {
 						activityMonitor.recordCompression(destinationTopic, info);
 					}
 					items.push({
 						topic: sourceTopic,
+						explorerReadingCount,
 						payload,
 						options: {
 							qos: 1,
@@ -2860,6 +2943,21 @@ export class PublishManager extends EventEmitter {
 			enabled: destination.enabled,
 			config_json: destination.config_json ?? null,
 		});
+	}
+
+	private ensureDestinationBuffer(destinationId: number, plugin: IPublishPlugin, destinationType: string): void {
+		if (this.bufferByDestinationId.has(destinationId)) return;
+		if (destinationType === 'iotistica' || destinationType === 'noop') return;
+		const adapter = new PluginPublishAdapter(plugin);
+		const buffer = new MessageBufferSync(adapter, this.logger as AgentLogger | undefined, {
+			scopeEndpointName: `ext-dest-${destinationId}`,
+			maxBufferRecords: 50000,
+			maxFlushPerCycle: 1000,
+			flushTriggerThreshold: 1000,
+			skipCodecProcessing: true,
+		});
+		buffer.start().catch(() => {});
+		this.bufferByDestinationId.set(destinationId, buffer);
 	}
 
 	private loadBindings(): HostBinding[] {
@@ -2886,6 +2984,8 @@ export class PublishManager extends EventEmitter {
 		for (const id of this.pluginByDestinationId.keys()) {
 			if (!destinationsById.has(id)) {
 				this.pluginByDestinationId.delete(id);
+				const buf = this.bufferByDestinationId.get(id);
+				if (buf) { buf.stop(); this.bufferByDestinationId.delete(id); }
 			}
 		}
 
@@ -2916,6 +3016,9 @@ export class PublishManager extends EventEmitter {
 			} else {
 				plugin = this.buildPlugin(destination, this.defaultClient, this.logger, this.endpointName);
 				this.pluginByDestinationId.set(subscription.publish_destination_id, { plugin, snapshot, name: destination.name, type: destination.type });
+				const oldBuf = this.bufferByDestinationId.get(subscription.publish_destination_id);
+				if (oldBuf) { oldBuf.stop(); this.bufferByDestinationId.delete(subscription.publish_destination_id); }
+				this.ensureDestinationBuffer(subscription.publish_destination_id, plugin, destination.type);
 			}
 
 			const binding: HostBinding = { subscription, publisher: destination, plugin };
@@ -3017,21 +3120,6 @@ export class PublishManager extends EventEmitter {
 		const hasSourceFilter = includedSources.size > 0 || excludedSources.size > 0;
 		const hasMetricFilter = includedMetrics.size > 0 || excludedMetrics.size > 0;
 		if (!hasSourceFilter && !hasMetricFilter) return messages;
-
-		if (hasSourceFilter && messages.length > 0) {
-			const sample = messages[0];
-			const sampleReading = Array.isArray(sample.readings) ? sample.readings[0] : sample;
-			const sampleSourceName = this.readExternalNodeCandidate(sampleReading ?? sample);
-			this.logger?.debug('[Publish] Source filter comparison', {
-				component: LogComponents.devicePublish,
-				endpointName,
-				includedSources: [...includedSources],
-				sampleDeviceName: sampleSourceName,
-				sampleSourceEndpointName: typeof (sampleReading ?? sample).sourceEndpointName === 'string' ? (sampleReading ?? sample).sourceEndpointName : null,
-				sourceFilterMode: route?.sourceFilterMode ?? 'none',
-				messageCount: messages.length,
-			});
-		}
 
 		const matchesSource = (record: ProtocolMessage, fallback?: string): boolean => {
 			if (!hasSourceFilter) return true;

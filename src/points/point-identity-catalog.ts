@@ -149,11 +149,32 @@ export class PointIdentityCatalog {
 	private sourceCache = new Map<string, SourceRow>();
 	private revisionCache = new Map<string, { revision: number; checkedAt: number }>();
 	private batchMode = false;
+	private addressCache = new Map<string, PointIdentityRecord | null>();
+	private addressCachePrefetched = new Set<string>();
+	private versionConflictCache = new Map<string, boolean>();
 
 	constructor(private readonly db: DatabaseSync, private readonly verifier?: CatalogEvidenceVerifier) {}
 
 	enterBatchMode(): void { this.batchMode = true; }
 	exitBatchMode(): void { this.batchMode = false; }
+
+	prefetchAddresses(endpointUuid: string, protocol: string, version: number): void {
+		const prefetchKey = `${endpointUuid}:${protocol}:${version}`;
+		if (this.addressCachePrefetched.has(prefetchKey)) return;
+		const rows = this.stmt(`
+			SELECT a.address_key, p.point_uuid, p.endpoint_uuid, p.protocol, p.device_uuid
+			FROM point_identity_address a LEFT JOIN point_identity p ON p.point_uuid = a.point_uuid
+			WHERE a.endpoint_uuid = ? AND a.protocol = ? AND a.address_version = ?
+		`).all(endpointUuid, protocol, version) as Array<IdentityRow & { address_key: string }>;
+		for (const row of rows) {
+			this.addressCache.set(`${endpointUuid}:${protocol}:${version}:${row.address_key}`, row.point_uuid ? identity(row) : null);
+		}
+		this.addressCachePrefetched.add(prefetchKey);
+		const otherVersion = this.stmt(`
+			SELECT 1 FROM point_identity_address WHERE endpoint_uuid = ? AND protocol = ? AND address_version != ? LIMIT 1
+		`).get(endpointUuid, protocol, version);
+		this.versionConflictCache.set(prefetchKey, !!otherVersion);
+	}
 
 	private stmt(sql: string): ReturnType<DatabaseSync['prepare']> {
 		const cached = this.stmts.get(sql);
@@ -223,6 +244,13 @@ export class PointIdentityCatalog {
 	}
 
 	private addressOwner(address: PointAddress): PointIdentityRecord | undefined {
+		const cacheKey = `${address.endpointUuid}:${address.protocol}:${address.version}:${address.key}`;
+		const prefetchKey = `${address.endpointUuid}:${address.protocol}:${address.version}`;
+		if (this.addressCachePrefetched.has(prefetchKey)) {
+			const cached = this.addressCache.get(cacheKey);
+			if (cached === null) throw new Error('Point address references a missing identity');
+			return cached ?? undefined;
+		}
 		const row = this.stmt(`
 			SELECT p.point_uuid, p.endpoint_uuid, p.protocol, p.device_uuid
 			FROM point_identity_address a LEFT JOIN point_identity p ON p.point_uuid = a.point_uuid
@@ -318,10 +346,15 @@ export class PointIdentityCatalog {
 					if (count >= MAX_MQTT_FIELD_IDENTITIES) return unresolved('field-capacity-exceeded');
 				}
 			}
-			const otherVersion = this.stmt(`
-				SELECT 1 FROM point_identity_address WHERE endpoint_uuid = ? AND protocol = ? AND address_version != ? LIMIT 1
-			`).get(address.endpointUuid, address.protocol, address.version);
-			if (otherVersion) return unresolved('version-unreconciled');
+			const prefetchKey = `${address.endpointUuid}:${address.protocol}:${address.version}`;
+			const hasVersionConflict = this.versionConflictCache.get(prefetchKey);
+			if (hasVersionConflict === true) return unresolved('version-unreconciled');
+			if (hasVersionConflict === undefined) {
+				const otherVersion = this.stmt(`
+					SELECT 1 FROM point_identity_address WHERE endpoint_uuid = ? AND protocol = ? AND address_version != ? LIMIT 1
+				`).get(address.endpointUuid, address.protocol, address.version);
+				if (otherVersion) return unresolved('version-unreconciled');
+			}
 			const pointUuid = randomUUID();
 			this.stmt('INSERT INTO point_identity (point_uuid, endpoint_uuid, protocol) VALUES (?, ?, ?)')
 				.run(pointUuid, address.endpointUuid, address.protocol);
@@ -329,7 +362,10 @@ export class PointIdentityCatalog {
 				INSERT INTO point_identity_address (endpoint_uuid, protocol, address_version, address_key, point_uuid)
 				VALUES (?, ?, ?, ?, ?)
 			`).run(address.endpointUuid, address.protocol, address.version, address.key, pointUuid);
-			return resolved({ endpointUuid: address.endpointUuid, protocol: address.protocol, pointUuid, deviceUuid: null });
+			const record: PointIdentityRecord = { endpointUuid: address.endpointUuid, protocol: address.protocol, pointUuid, deviceUuid: null };
+			const cacheKey = `${address.endpointUuid}:${address.protocol}:${address.version}:${address.key}`;
+			this.addressCache.set(cacheKey, record);
+			return resolved(record);
 		});
 	}
 

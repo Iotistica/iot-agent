@@ -190,6 +190,9 @@ export async function initDeviceAPI(ctx: AgentInitContext): Promise<void> {
 
 		const { attachCaptureHandler } = await import('../api/capture-ws.js');
 		attachCaptureHandler(httpServer, ctx.agentLogger);
+
+		const { attachStatsHandler } = await import('../api/stats-ws.js');
+		attachStatsHandler(httpServer, ctx.agentLogger);
 	}
 
 	ctx.agentLogger?.infoSync('Device API initialized', {

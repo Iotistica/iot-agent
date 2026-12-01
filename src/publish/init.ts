@@ -1,6 +1,6 @@
 import { type AgentLogger } from '../logging/agent-logger.js';
 import { LogComponents } from '../logging/types.js';
-import type { Protocol } from '../plugins/protocol.js';
+import type { Protocol } from '../plugins/types.js';
 import {
 	type DevicePublishConfig,
 	type DeviceConfig,

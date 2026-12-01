@@ -10,6 +10,8 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - agent-data:/app/data
       - /app/data/sockets:/app/data/sockets
+    cpus: "1.0"
+    mem_limit: 2560m
     command: ["node", "--max-old-space-size=2560", "--expose-gc", "--inspect=0.0.0.0:9229", "dist/app.js"]
     environment:
       STANDALONE: "true"
@@ -19,7 +21,7 @@ services:
       MQTT_PASSWORD: "iotistic42!"
       IPC_ENGINE: "rust"
       OPCUA_ENGINE: "rust"
-      IPC_SQLITE_BUFFER_ENABLED: "true"
+      IPC_SQLITE_BUFFER_ENABLED: "false"
       LOG_LEVEL: "info"
     networks:
       - iotistica-net

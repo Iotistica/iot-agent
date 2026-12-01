@@ -76,6 +76,10 @@ export class MessageBufferSync {
 	private isFlushRequested = false;
 	private isFlushing = false;
 	private started = false;
+	private dropCount = 0;
+	private lastDropLogTime = 0;
+	private wasBuffering = false;
+	private knownBufferCount: number | null = null;
 	private readonly connectListener = () => {
 		this.flushNow();
 	};
@@ -208,26 +212,30 @@ export class MessageBufferSync {
 			return false;
 		}
 
+		// Lazy-init the in-memory counter from the DB on first use
+		if (this.knownBufferCount === null) {
+			const stats = await this.withSqliteBusyRetry(
+				'buffer-init-count',
+				() => MessageBufferModel.getStats()
+			);
+			this.knownBufferCount = stats.current_count;
+		}
+
+		if (this.knownBufferCount >= this.config.maxBufferRecords) {
+			return true;
+		}
+
 		const payloadText = payload.toString('utf-8');
 		const payloadBytes = payload.length;
 		const isCritical = this.isCriticalTopic(topic);
-		const admission = await this.withSqliteBusyRetry(
-			'buffer-check-admission',
-			() => MessageBufferModel.canAcceptMessage(payloadBytes)
-		);
 
-		const exceedsConfigCount = admission.projected_count > this.config.maxBufferRecords;
-		if (!admission.canAccept || exceedsConfigCount) {
-			const accepted = await this.handleAdmissionPressure(
-				topic,
-				payloadBytes,
-				isCritical,
-				admission,
-				exceedsConfigCount,
-			);
-			if (!accepted) {
-				return true;
-			}
+		if (!this.wasBuffering) {
+			this.wasBuffering = true;
+			this.dropCount = 0;
+			this.logger?.infoSync('Buffering started — destination offline, storing to local buffer', {
+				component: LogComponents.agent,
+				scope: this.config.scopeEndpointName,
+			});
 		}
 
 		await this.withSqliteBusyRetry('buffer-enqueue', () => MessageBufferModel.enqueue({
@@ -240,21 +248,10 @@ export class MessageBufferSync {
 			payload_bytes: payloadBytes,
 		}));
 
-		const newStats = await this.withSqliteBusyRetry(
-			'buffer-stats-after-enqueue',
-			() => MessageBufferModel.getStats()
-		);
-		if (!this.isFlushing && newStats.current_count >= this.config.flushTriggerThreshold) {
+		this.knownBufferCount++;
+		if (!this.isFlushing && this.knownBufferCount >= this.config.flushTriggerThreshold) {
 			this.requestFlush();
 		}
-
-		this.logger?.debugSync('Buffered MQTT publish while offline', {
-			component: LogComponents.agent,
-			topic,
-			payloadBytes,
-			qos: options?.qos ?? 0,
-			publishMode,
-		});
 
 		return true;
 	}
@@ -294,7 +291,9 @@ export class MessageBufferSync {
 	}
 
 	private async drainBufferedMessages(): Promise<void> {
+		let cycle = 0;
 		while (this.isFlushRequested && this.mqttManager.isConnected()) {
+			cycle++;
 			await this.periodicFlush();
 			if (!this.isFlushRequested) break;
 			await new Promise<void>((resolve) => setTimeout(resolve, 1000));
@@ -331,17 +330,10 @@ export class MessageBufferSync {
 		}
 
 		if (!this.mqttManager.isConnected()) {
-			this.logger?.debugSync('MQTT not connected, skipping flush', {
-				component: LogComponents.agent
-			});
 			return;
 		}
 
 		if ((this.mqttManager.getPublishMode?.() ?? 'direct') !== 'direct') {
-			this.logger?.debugSync('MQTT publish mode is buffering, skipping flush', {
-				component: LogComponents.agent,
-				publishMode: this.mqttManager.getPublishMode?.() ?? 'direct',
-			});
 			return;
 		}
 
@@ -349,17 +341,22 @@ export class MessageBufferSync {
 		this.isFlushRequested = false;
 
 		try {
+			const pendingStats = await this.withSqliteBusyRetry(
+				'buffer-pending-count',
+				() => MessageBufferModel.getStats()
+			);
+
+			if (pendingStats.current_count === 0) {
+				this.isFlushing = false;
+				return;
+			}
+
 			let totalFlushed = 0;
 			let hasMore = true;
 			let totalHandled = 0;
 			// Process in batches until queue is empty
 			while (hasMore && this.mqttManager.isConnected()) {
 				if (totalHandled >= this.config.maxFlushPerCycle) {
-					this.logger?.debugSync('Max flush per cycle reached, scheduling next cycle', {
-						component: LogComponents.agent,
-						totalHandled,
-						maxFlushPerCycle: this.config.maxFlushPerCycle
-					});
 					this.requestFlush();
 					break;
 				}
@@ -454,6 +451,9 @@ export class MessageBufferSync {
 						() => MessageBufferModel.deleteByIds(successfulIds)
 					);
 					totalFlushed += successfulIds.length;
+					if (this.knownBufferCount !== null) {
+						this.knownBufferCount = Math.max(0, this.knownBufferCount - successfulIds.length);
+					}
 				}
 
 				if (droppedIds.length > 0) {
@@ -461,6 +461,9 @@ export class MessageBufferSync {
 						'buffer-drop-failed',
 						() => MessageBufferModel.dropByIds(droppedIds)
 					);
+					if (this.knownBufferCount !== null) {
+						this.knownBufferCount = Math.max(0, this.knownBufferCount - droppedIds.length);
+					}
 				}
 
 				// Mark failed records for retry
@@ -475,17 +478,8 @@ export class MessageBufferSync {
 					);
 				}
 
-				// Log batch progress
 				if (records.length > 0) {
 					totalHandled += records.length;
-					this.logger?.infoSync('Buffer flush batch completed', {
-						component: LogComponents.agent,
-						processed: records.length,
-						successful: successfulIds.length,
-						dropped: droppedIds.length,
-						failed: failedRecords.length,
-						totalFlushed
-					});
 				}
 
 				// Yield so long flushes do not starve the event loop.
@@ -493,10 +487,31 @@ export class MessageBufferSync {
 			}
 
 			if (totalFlushed > 0) {
-				this.logger?.infoSync('Buffer flush completed', {
-					component: LogComponents.agent,
-					totalFlushed
-				});
+				const remaining = await this.withSqliteBusyRetry(
+					'buffer-stats-after-flush',
+					() => MessageBufferModel.getStats()
+				);
+				if (remaining.current_count === 0) {
+					this.logger?.infoSync('Buffer flush completed', {
+						component: LogComponents.agent,
+						totalFlushed,
+						scope: this.config.scopeEndpointName,
+					});
+					if (this.wasBuffering) {
+						this.wasBuffering = false;
+						this.logger?.infoSync('Buffer drained — all buffered messages delivered', {
+							component: LogComponents.agent,
+							scope: this.config.scopeEndpointName,
+						});
+					}
+				} else {
+					this.logger?.infoSync('Buffer flushing', {
+						component: LogComponents.agent,
+						flushed: totalFlushed,
+						remaining: remaining.current_count,
+						scope: this.config.scopeEndpointName,
+					});
+				}
 			}
 
 		} catch (error: any) {
@@ -574,7 +589,7 @@ export class MessageBufferSync {
 		);
 
 		if (postPressureAdmission.projected_count > this.config.maxBufferRecords || !postPressureAdmission.canAccept) {
-			MessageBufferModel.incrementDropped(1);
+			await MessageBufferModel.incrementDropped(1);
 			this.logger?.warnSync('Critical message still rejected after buffer pressure handling', {
 				component: LogComponents.agent,
 				topic,
@@ -591,39 +606,35 @@ export class MessageBufferSync {
 		return true;
 	}
 
-	private rejectUnderPressure(
-		topic: string,
-		payloadBytes: number,
+	private async rejectUnderPressure(
+		_topic: string,
+		_payloadBytes: number,
 		admission: BufferAdmissionDecision,
 		exceedsConfigCount: boolean,
-	): boolean {
-		const pressureContext = {
-			component: LogComponents.agent,
-			topic,
-			payloadBytes,
-			currentCount: admission.current_count,
-			currentBytes: admission.current_bytes,
-			projectedCount: admission.projected_count,
-			projectedBytes: admission.projected_bytes,
-			maxBufferRecords: this.config.maxBufferRecords,
-			maxRecords: admission.max_records,
-			maxBytes: admission.max_bytes,
-			exceedsConfigCount,
-			exceedsRecordQuota: admission.exceeds_count,
-			exceedsByteQuota: admission.exceeds_bytes,
-		};
-
+	): Promise<boolean> {
 		switch (this.config.dropPolicy) {
 			case 'error':
-				MessageBufferModel.incrementDropped(1);
+				await MessageBufferModel.incrementDropped(1);
 				throw new Error(
 					`Message buffer rejected non-critical message under pressure (${admission.projected_count}/${Math.min(this.config.maxBufferRecords, admission.max_records)} records, ${admission.projected_bytes}/${admission.max_bytes} bytes)`
 				);
 			case 'newest':
 			case 'oldest':
 			default:
-				MessageBufferModel.incrementDropped(1);
-				this.logger?.warnSync('Rejected non-critical message before enqueue due to buffer pressure', pressureContext);
+				await MessageBufferModel.incrementDropped(1);
+				this.dropCount++;
+				const now = Date.now();
+				if (now - this.lastDropLogTime >= 30_000) {
+					this.logger?.infoSync(`Buffer full — dropped ${this.dropCount} message(s) since last report`, {
+						component: LogComponents.agent,
+						buffered: admission.current_count,
+						maxBufferRecords: this.config.maxBufferRecords,
+						scope: this.config.scopeEndpointName,
+						droppedSinceLastLog: this.dropCount,
+					});
+					this.dropCount = 0;
+					this.lastDropLogTime = now;
+				}
 				return false;
 		}
 	}
@@ -632,7 +643,7 @@ export class MessageBufferSync {
 		switch (this.config.dropPolicy) {
 			case 'oldest': {
 				const needed = (currentCount - this.config.maxBufferRecords) + 1;
-				const deleted = MessageBufferModel.deleteOldest(Math.max(needed, 100), true);
+				const deleted = await MessageBufferModel.deleteOldest(Math.max(needed, 100), true);
 
 				if (deleted > 0) {
 					this.logger?.warnSync('Buffer full, dropped oldest buffered records', {
@@ -643,7 +654,7 @@ export class MessageBufferSync {
 					return true;
 				}
 
-				MessageBufferModel.incrementDropped(1);
+				await MessageBufferModel.incrementDropped(1);
 				this.logger?.warnSync('Buffer full and only critical topics buffered, dropping newest message', {
 					component: LogComponents.agent,
 					topic,
@@ -652,7 +663,7 @@ export class MessageBufferSync {
 				return false;
 			}
 			case 'newest':
-				MessageBufferModel.incrementDropped(1);
+				await MessageBufferModel.incrementDropped(1);
 				this.logger?.warnSync('Buffer full, dropping newest message by policy', {
 					component: LogComponents.agent,
 					topic,
@@ -660,7 +671,7 @@ export class MessageBufferSync {
 				});
 				return false;
 			case 'error': {
-				MessageBufferModel.incrementDropped(1);
+				await MessageBufferModel.incrementDropped(1);
 				throw new Error(`Message buffer is full (${currentCount}/${this.config.maxBufferRecords})`);
 			}
 			default:

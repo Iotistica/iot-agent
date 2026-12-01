@@ -95,13 +95,13 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
     node -e "require('./ipc.node')"
 
 # -- Build opcua addon --
-WORKDIR /app/modules/opcua
+WORKDIR /app/modules/adapters/opcua
 
-COPY modules/opcua/Cargo.toml modules/opcua/Cargo.lock modules/opcua/build.rs ./
-COPY modules/opcua/src ./src
-COPY modules/opcua/package*.json ./
+COPY modules/adapters/opcua/Cargo.toml modules/adapters/opcua/Cargo.lock modules/adapters/opcua/build.rs ./
+COPY modules/adapters/opcua/src ./src
+COPY modules/adapters/opcua/package*.json ./
 RUN --mount=type=cache,target=/root/.cargo/registry \
-    --mount=type=cache,target=/app/modules/opcua/target \
+    --mount=type=cache,target=/app/modules/adapters/opcua/target \
     OPENSSL_STATIC=1 npm ci && \
     OPENSSL_STATIC=1 npm run build && \
     test -s opcua.node && strip --strip-unneeded opcua.node && \
@@ -197,7 +197,7 @@ COPY --from=admin-builder --chown=agentuser:agentgroup /app/dist ./admin/dist
 COPY --from=rust-builder --chown=agentuser:agentgroup /app/modules/ipc/ipc.node ./modules/ipc/ipc.node
 
 # Copy OPC UA subscriber addon (Rust) — optional, activated by OPCUA_ENGINE=rust
-COPY --from=rust-builder --chown=agentuser:agentgroup /app/modules/opcua/opcua.node ./modules/opcua/opcua.node
+COPY --from=rust-builder --chown=agentuser:agentgroup /app/modules/adapters/opcua/opcua.node ./modules/adapters/opcua/opcua.node
 
 # Copy publish formatter addon (Rust), with Node.js fallback for local development
 COPY --from=rust-builder --chown=agentuser:agentgroup /app/modules/publish/publish.node ./modules/publish/publish.node

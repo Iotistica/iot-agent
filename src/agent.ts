@@ -480,6 +480,11 @@ export default class Agent {
 			// ConfigManager handles its own cleanup (event listeners)
 			// No manual removal needed since ConfigManager is garbage collected
 
+			await this.safeStopSubsystem('Buffer database', true, async () => {
+				const { shutdownRustBufferStore } = await import('./core/rust-buffer-store.js');
+				await shutdownRustBufferStore();
+			}, cleanupFailures);
+
 			await this.safeStopSubsystem('Database connection', true, async () => {
 				const { gracefulShutdown: shutdownDatabase } = await import('./db/connection.js');
 				await shutdownDatabase();

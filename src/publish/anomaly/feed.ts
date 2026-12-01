@@ -1,4 +1,4 @@
-import type { Protocol } from "../../plugins/protocol.js";
+import type { Protocol } from "../../plugins/types.js";
 import { extractRawDeviceState } from "./device-state.js";
 import type { Logger } from "../core/types.js";
 import type { PointIdentity } from "../../points/types.js";

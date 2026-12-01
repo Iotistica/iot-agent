@@ -228,12 +228,13 @@ export async function createIdentities(
 	let created = 0;
 	let failed = 0;
 
-	const BATCH_SIZE = 20;
+	const BATCH_SIZE = 2000;
 
 	for (const ep of resolverResult.endpoints) {
 		if (!ep.endpointUuid) continue;
 		const protocol = ep.protocol as AddressProtocol;
 		const ambiguousKeys = findAmbiguousKeys(ep);
+		catalog.prefetchAddresses(ep.endpointUuid, protocol, CANONICAL_ADDRESS_VERSION);
 		let batchCount = 0;
 
 		for (const p of ep.points) {

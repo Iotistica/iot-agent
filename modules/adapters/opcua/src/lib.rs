@@ -619,6 +619,19 @@ fn do_subscribe_arc(inner_arc: &Arc<SubscriberInner>) -> std::result::Result<(),
                             })
                             .collect();
 
+                        let dropped = items.len() - changes.len();
+                        if dropped > 0 {
+                            let missing: Vec<u32> = items
+                                .iter()
+                                .filter(|item| !id_map.contains_key(&item.client_handle()))
+                                .map(|item| item.client_handle())
+                                .collect();
+                            eprintln!(
+                                "[opcua-rust] callback: items={} mapped={} dropped={} missing_handles={:?} id_map_size={}",
+                                items.len(), changes.len(), dropped, missing, id_map.len()
+                            );
+                        }
+
                         if changes.is_empty() {
                             return;
                         }
@@ -730,7 +743,7 @@ fn do_subscribe_arc(inner_arc: &Arc<SubscriberInner>) -> std::result::Result<(),
                         },
                         monitoring_mode: MonitoringMode::Reporting,
                         requested_parameters: MonitoringParameters {
-                            client_handle: orig_idx as u32,
+                            client_handle: (orig_idx + 1) as u32,
                             sampling_interval: sampling_interval_ms,
                             filter,
                             queue_size: 1,
@@ -812,7 +825,7 @@ fn do_subscribe_arc(inner_arc: &Arc<SubscriberInner>) -> std::result::Result<(),
                 for (i, result) in results.iter().enumerate() {
                     let orig_idx = chunk[i];
                     if result.status_code.is_good() {
-                        id_map.insert(orig_idx as u32, orig_idx);
+                        id_map.insert((orig_idx + 1) as u32, orig_idx);
                         total_created += 1;
                     }
                 }
@@ -1121,5 +1134,61 @@ impl OpcuaSubscriber {
     #[napi]
     pub fn get_data_change_count(&self) -> f64 {
         self.inner.stats.data_changes.load(Ordering::Relaxed) as f64
+    }
+
+
+    #[napi]
+    pub async fn get_namespace_array(&self) -> Result<Vec<String>> {
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+            let session_arc = {
+                let guard = inner.session.lock();
+                guard.as_ref().ok_or_else(|| Error::from_reason("Not connected"))?.clone()
+            };
+            let read_id = ReadValueId {
+                node_id: NodeId::from_str("ns=0;i=2255").unwrap(),
+                attribute_id: AttributeId::Value as u32,
+                index_range: UAString::null(),
+                data_encoding: QualifiedName::null(),
+            };
+            let results = {
+                let s = session_arc.read();
+                s.read(&[read_id], TimestampsToReturn::Neither, 0.0)
+                    .map_err(|e| Error::from_reason(format!("NamespaceArray read failed: {e}")))?
+            };
+            if results.is_empty() {
+                return Err(Error::from_reason("Empty response for NamespaceArray"));
+            }
+            let dv = &results[0];
+            match &dv.value {
+                Some(Variant::Array(arr)) => {
+                    let mut uris = Vec::new();
+                    for v in arr.values.iter() {
+                        match v {
+                            Variant::String(s) => uris.push(s.as_ref().to_string()),
+                            _ => return Err(Error::from_reason("NamespaceArray contains non-string value")),
+                        }
+                    }
+                    Ok(uris)
+                }
+                _ => Err(Error::from_reason("NamespaceArray has unexpected type")),
+            }
+        })
+        .await
+        .map_err(|e| Error::from_reason(format!("Task panicked: {e}")))?
+    }
+
+    #[napi]
+    pub fn get_subscribed_node_ids(&self) -> Vec<String> {
+        let id_map = self.inner.node_id_to_index.lock();
+        let configs = self.inner.node_configs.lock();
+        id_map.values()
+            .filter_map(|&idx| configs.get(idx).map(|n| n.node_id.clone()))
+            .collect()
+    }
+
+    #[napi]
+    pub fn get_reconnect_count(&self) -> u32 {
+        self.inner.stats.reconnect_count.load(Ordering::Relaxed) as u32
     }
 }

@@ -107,6 +107,10 @@ export abstract class BaseMqttClient extends EventEmitter implements MqttConnect
 		}
 	}
 
+	private reconnectAttemptStart = 0;
+	private reconnectAttemptCount = 0;
+	private lastDisconnectAt = 0;
+
 	private attachLifecycle(client: MqttClient): void {
 		const current = () => this.client === client;
 		client.on('connect', () => {
@@ -115,42 +119,107 @@ export abstract class BaseMqttClient extends EventEmitter implements MqttConnect
 			this.connected = true;
 			this.connectedAt = Date.now();
 			if (!wasConnected) {
+				const reconnectMs = this.reconnectAttemptStart > 0
+					? Date.now() - this.reconnectAttemptStart : 0;
+				const downtime = this.lastDisconnectAt > 0
+					? Date.now() - this.lastDisconnectAt : 0;
 				this.logger?.infoSync('Destination connected', {
 					component: LogComponents.agent, destination: this.providerName,
+					...(this.reconnectAttemptCount > 0 ? {
+						reconnectAttempts: this.reconnectAttemptCount,
+						lastAttemptMs: reconnectMs,
+						totalDowntimeMs: downtime,
+					} : {}),
 					...this.runtimeLogContext(client),
 				});
+				this.reconnectAttemptCount = 0;
+				this.reconnectAttemptStart = 0;
 				this.emit('connect');
 				this.onConnected();
 			}
 		});
-		const onCloseLike = () => {
+		const onCloseLike = (event: string) => {
 			if (!current() || !this.connected) return;
 			this.connected = false;
+			this.lastDisconnectAt = Date.now();
 			this.logger?.infoSync('Destination disconnected', {
 				component: LogComponents.agent, destination: this.providerName,
+				trigger: event,
 				...this.runtimeLogContext(client),
 			});
 			this.trackRapidDrop(client);
 		};
 		client.on('disconnect', () => {
 			if (!current()) return;
-			onCloseLike();
+			onCloseLike('disconnect');
 			this.emit('disconnect');
 		});
-		for (const event of ['offline', 'close', 'end'] as const) client.on(event, onCloseLike);
+		for (const event of ['offline', 'close', 'end'] as const) {
+			client.on(event, () => onCloseLike(event));
+		}
 		client.on('reconnect', () => {
 			if (!current()) return;
+			this.reconnectAttemptCount++;
+			this.reconnectAttemptStart = Date.now();
+			const sinceDisconnect = this.lastDisconnectAt > 0
+				? Date.now() - this.lastDisconnectAt : 0;
 			this.logger?.infoSync('Destination reconnecting', {
 				component: LogComponents.agent, destination: this.providerName,
+				attempt: this.reconnectAttemptCount,
+				sinceDisconnectMs: sinceDisconnect,
+				mqttConnected: client.connected,
+				mqttReconnecting: client.reconnecting,
 				...this.runtimeLogContext(client),
+			});
+			// mqtt.js fires 'reconnect' BEFORE creating the new stream in connect(),
+			// so defer to nextTick to grab the freshly-created socket.
+			process.nextTick(() => {
+				const stream = (client as unknown as { stream?: import('net').Socket }).stream;
+				if (!stream || typeof stream.once !== 'function') return;
+				const attemptNum = this.reconnectAttemptCount;
+				const tcpStart = Date.now();
+				const onSocketConnect = () => {
+					this.logger?.infoSync('Destination TCP socket connected', {
+						component: LogComponents.agent, destination: this.providerName,
+						attempt: attemptNum,
+						tcpConnectMs: Date.now() - tcpStart,
+						...this.runtimeLogContext(client),
+					});
+				};
+				stream.once('connect', onSocketConnect);
+				stream.once('error', (err: Error) => {
+					stream.removeListener('connect', onSocketConnect);
+					this.logger?.infoSync('Destination TCP socket error', {
+						component: LogComponents.agent, destination: this.providerName,
+						attempt: attemptNum,
+						error: err.message,
+						code: (err as NodeJS.ErrnoException).code,
+						tcpElapsedMs: Date.now() - tcpStart,
+						...this.runtimeLogContext(client),
+					});
+				});
 			});
 		});
 		client.on('error', (err) => {
 			if (!current()) return;
-			this.logger?.debugSync('Destination connection error', {
-				component: LogComponents.agent, destination: this.providerName,
-				error: err.message, ...this.runtimeLogContext(client),
-			});
+			const isConnackTimeout = err.message.includes('connack timeout');
+			const attemptMs = this.reconnectAttemptStart > 0
+				? Date.now() - this.reconnectAttemptStart : 0;
+			this.logger?.warnSync(
+				isConnackTimeout
+					? 'Destination connack timeout — broker did not respond within connectTimeout'
+					: 'Destination connection error',
+				{
+					component: LogComponents.agent, destination: this.providerName,
+					error: err.message,
+					...(isConnackTimeout ? {
+						attempt: this.reconnectAttemptCount,
+						attemptDurationMs: attemptMs,
+						connectTimeoutMs: client.options.connectTimeout,
+					} : {}),
+					...this.runtimeLogContext(client),
+				},
+			);
 			if (this.listenerCount('error') > 0) this.emit('error', err);
 		});
 		client.on('message', (topic, payload, packet) => {
@@ -277,31 +346,15 @@ export abstract class BaseMqttClient extends EventEmitter implements MqttConnect
 				lastError = asError;
 
 				const isTimeout = asError.message.includes('timed out');
-				if (isTimeout && this.connected) {
-					this.connected = false;
-					this.logger?.warnSync('Publish timeout — marking destination offline', {
-						component: LogComponents.agent,
-						provider: this.providerName,
-						targetTopic,
-						attempt: attempt + 1,
-					});
+				if (isTimeout) {
+					if (this.connected) {
+						this.connected = false;
+					}
 					throw asError;
 				}
 
 				const isLast = attempt === this.maxPublishRetries - 1;
 				const isTransient = this.isTransientPublishError(asError);
-
-				this.logger?.warnSync('MQTT publish attempt failed', {
-					component: LogComponents.agent,
-					provider: this.providerName,
-					targetTopic,
-					attempt: attempt + 1,
-					maxRetries: this.maxPublishRetries,
-					error: asError.message,
-					isTransient,
-					willRetry: !isLast && isTransient,
-					payloadBytes,
-				});
 
 				if (!isTransient || isLast) {
 					throw asError;

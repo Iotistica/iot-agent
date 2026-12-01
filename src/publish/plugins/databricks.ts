@@ -79,6 +79,7 @@ export class DatabricksPublishPlugin extends EventEmitter implements IPublishPlu
 	private running = false;
 	private token: OAuthToken | null = null;
 	private lastSuccessAt = 0;
+	private wasConnected = true;
 	private readonly config: DatabricksConfig;
 	private readonly logger?: Logger;
 	private readonly deviceUuid: string;
@@ -124,7 +125,13 @@ export class DatabricksPublishPlugin extends EventEmitter implements IPublishPlu
 
 	isConnected(): boolean {
 		const staleAfterMs = 60000;
-		return this.running && (this.lastSuccessAt === 0 || Date.now() - this.lastSuccessAt < staleAfterMs);
+		const connected = this.running && (this.lastSuccessAt === 0 || Date.now() - this.lastSuccessAt < staleAfterMs);
+		if (!connected) this.wasConnected = false;
+		return connected;
+	}
+
+	async publish(topic: string, payload: string | Buffer): Promise<void> {
+		await this.publishBatch([{ topic, payload }]);
 	}
 
 	async publishBatch(batch: PublishBatchItem[]): Promise<void> {
@@ -140,6 +147,10 @@ export class DatabricksPublishPlugin extends EventEmitter implements IPublishPlu
 		}
 
 		this.lastSuccessAt = Date.now();
+		if (!this.wasConnected) {
+			this.wasConnected = true;
+			this.emit('connect');
+		}
 	}
 
 	private buildRecords(batch: PublishBatchItem[]): Record<string, unknown>[] {

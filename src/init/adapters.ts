@@ -31,12 +31,6 @@ export class AdapterInitializer {
 	// Serializes all adapter reload operations so concurrent reconciliation-complete
 	// events cannot create multiple DevicePublish instances simultaneously.
 	private reloadQueue: Promise<void> = Promise.resolve();
-	// Set to true when pre-discovery stops DevicePublish, so the discovery-complete
-	// else branch knows it needs to restart it. Without this flag, scheduled rule
-	// runs (which do NOT emit pre-discovery) would also stop+restart DevicePublish
-	// on every tick, causing spurious external MQTT reconnects.
-	private pendingDevicePublishRestart = false;
-
 	private scheduleReload(label: string, fn: () => Promise<void>): void {
 		this.reloadQueue = this.reloadQueue.then(() => fn()).catch((err) => {
 			this.context.logger?.errorSync(`Adapter reload failed (${label})`, err as Error, {
@@ -144,106 +138,21 @@ export class AdapterInitializer {
 			return;
 		}
 
-		this.context.discoveryService.on('pre-discovery', async (data: any) => {
+		this.context.discoveryService.on('pre-discovery', (data: any) => {
 			suppressLeakDetection(`discovery (trigger: ${data.trigger})`);
-			logger.infoSync('Preparing for discovery - stopping Device Publish to free connection slots', {
-				component: LogComponents.agent,
-				protocols: data.protocols,
-				trigger: data.trigger
-			});
-			try {
-				this.pendingDevicePublishRestart = true;
-				await this.onAdaptersStopping();
-			} catch (error) {
-				logger.errorSync('Failed to stop Device Publish before discovery', error as Error, {
-					component: LogComponents.agent
-				});
-			}
 		});
 
-		this.context.discoveryService.on('endpoint-enabled', async (data: any) => {
-			if (data.isBatchDiscovery) {
-				logger.debugSync('Skipping individual reload during batch discovery', {
-					component: LogComponents.agent,
-					protocol: data.protocol,
-					endpoint: data.name,
-					note: 'Will reload after discovery completes'
-				});
-				return;
-			}
-
-			logger.infoSync('New enabled endpoint discovered, reloading Device Publish', {
-				component: LogComponents.agent,
-				protocol: data.protocol,
-				endpoint: data.name,
-				source: data.source
-			});
-
-			try {
-				await this.onAdaptersStopping();
-				await this.onAdaptersReady();
-				logger.infoSync('Device Publish reloaded successfully', {
-					component: LogComponents.agent,
-					newEndpoint: data.name
-				});
-			} catch (error) {
-				logger.errorSync('Failed to reload Device Publish', error as Error, {
-					component: LogComponents.agent,
-					endpoint: data.name
-				});
-			}
-		});
-
-		this.context.discoveryService.on('discovery-complete', async (data: any) => {
+		this.context.discoveryService.on('discovery-complete', (data: any) => {
 			resumeLeakDetection();
-			const shouldReload = data.savedCount > 0;
 
-			if (shouldReload) {
-				try {
-					logger.infoSync('Reloading protocol adapters and Device Publish after endpoint changes', {
-						component: LogComponents.agent,
-						trigger: data.trigger,
-						savedCount: data.savedCount,
-						skippedCount: data.skippedCount,
-						reason: data.trigger === 'config-change' ? 'DB already synced by reconcile' : 'new devices discovered'
-					});
-
-					await this._fullReload();
-
-				} catch (error) {
-					logger.errorSync('Failed to reload protocol adapters after discovery', error as Error, {
-						component: LogComponents.agent
-					});
-				}
-			} else {
-				logger.debugSync('Skipping reload - no new devices discovered', {
+			if (data.savedCount > 0) {
+				logger.infoSync('Reloading protocol adapters and Device Publish after endpoint changes', {
 					component: LogComponents.agent,
 					trigger: data.trigger,
 					savedCount: data.savedCount,
-					skippedCount: data.skippedCount
+					skippedCount: data.skippedCount,
 				});
-
-				// Only restart DevicePublish if pre-discovery actually stopped it.
-				// Scheduled rule runs do NOT emit pre-discovery, so DevicePublish keeps
-				// running and must not be torn down here (doing so causes a spurious
-				// external MQTT reconnect on every scheduler tick).
-				if (this.pendingDevicePublishRestart) {
-					this.pendingDevicePublishRestart = false;
-					try {
-						await this.onAdaptersReady();
-						this._updateCloudSync();
-						logger.infoSync('Restarted Device Publish after discovery (no new devices)', {
-							component: LogComponents.agent,
-							trigger: data.trigger
-						});
-					} catch (error) {
-						logger.errorSync('Failed to restart Device Publish after discovery', error as Error, {
-							component: LogComponents.agent
-						});
-					}
-				} else {
-					this._updateCloudSync();
-				}
+				this.scheduleReload('discovery-complete', () => this._fullReload());
 			}
 		});
 
@@ -420,10 +329,6 @@ export class AdapterInitializer {
 
 	/** Stop adapters, reinit, restart DevicePublish, update CloudSync. */
 	private async _fullReload(): Promise<void> {
-		// _fullReload handles its own stop+restart cycle; clear the flag so
-		// discovery-complete's else branch doesn't attempt a second restart.
-		this.pendingDevicePublishRestart = false;
-
 		// Release the BACnet discovery plugin's socket so the adapter can bind
 		// to the same port without conflict (both use port 47809 by default).
 		this.context.discoveryService?.releasePluginClient('bacnet');

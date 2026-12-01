@@ -219,7 +219,7 @@ export async function getBufferStatusPayload(): Promise<{
 	const info = agentManager.getAgentInfo();
 	const mqttConnected = CloudMqttClient.getInstance().isConnected();
 	const cloudOnline = cloudSync?.isOnline() === true;
-	const mqttStats = MessageBufferModel.getStats();
+	const mqttStats = await MessageBufferModel.getStats();
 	const defaultCloudStats: {
 		cloudReportQueueCount: number;
 		cloudReportOldestAge?: number;
@@ -1696,7 +1696,7 @@ export const addEndpoint = async (body: {
 		source: 'audit',
 		category: 'lifecycle',
 		severity: 'info',
-		message: `Endpoint created: ${body.name}`,
+		message: `Source created: ${body.name}`,
 		actor: 'api',
 		resource_type: 'endpoint',
 		resource_id: uuid,
@@ -2036,11 +2036,15 @@ export const createPublisher = async (body: {
 		throw new Error('Failed to create publisher');
 	}
 
-	devicePublish?.reloadAllBindings().catch((err) => {
-		logger?.warnSync('Failed to reload publish bindings after creating destination', {
-			error: err instanceof Error ? err.message : String(err),
+	if (devicePublish) {
+		devicePublish.reloadAllBindings().catch((err) => {
+			logger?.warnSync('Failed to reload publish bindings after creating destination', {
+				error: err instanceof Error ? err.message : String(err),
+			});
 		});
-	});
+	} else {
+		logger?.warnSync('[publish-destination] devicePublish is not initialized — bindings will not reload until agent restart');
+	}
 
 	return created;
 };
@@ -2179,11 +2183,15 @@ export const createPublishSubscription = async (body: {
 		throw new Error('Failed to create publish subscription');
 	}
 
-	devicePublish?.reloadAllBindings().catch((err) => {
-		logger?.warnSync('Failed to reload publish bindings after creating subscription', {
-			error: err instanceof Error ? err.message : String(err),
+	if (devicePublish) {
+		devicePublish.reloadAllBindings().catch((err) => {
+			logger?.warnSync('Failed to reload publish bindings after creating subscription', {
+				error: err instanceof Error ? err.message : String(err),
+			});
 		});
-	});
+	} else {
+		logger?.warnSync('[publish-subscription] devicePublish is not initialized — bindings will not reload until agent restart');
+	}
 
 	return created;
 };

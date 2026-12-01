@@ -55,15 +55,10 @@ test.describe('Data Explorer', () => {
     await expect(page.getByTestId('data-toolbar-info')).toContainText('points')
   })
 
-  test('pause button toggles to resume', async ({ page }) => {
-    const pauseBtn = page.getByTestId('data-pause')
-    await expect(pauseBtn).toContainText('Pause')
-
-    await pauseBtn.click()
-    await expect(pauseBtn).toContainText('Resume')
-
-    await pauseBtn.click()
-    await expect(pauseBtn).toContainText('Pause')
+  test('refresh interval dropdown defaults to Auto', async ({ page }) => {
+    const dropdown = page.getByTestId('data-refresh-interval')
+    await expect(dropdown).toBeVisible()
+    await expect(dropdown).toContainText('Auto')
   })
 
   test('refresh button is clickable', async ({ page }) => {

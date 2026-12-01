@@ -551,9 +551,9 @@ function reportGCMetrics(): void {
 	_eventLoopHealthy = p99 < EVENT_LOOP_UNHEALTHY_THRESHOLD_MS;
 	_lastEventLoopP99Ms = p99;
 	if (wasHealthy && !_eventLoopHealthy) {
-		logger?.warn(`[EventLoopHealth] Circuit breaker OPEN — P99=${p99.toFixed(0)}ms exceeds ${EVENT_LOOP_UNHEALTHY_THRESHOLD_MS}ms threshold`);
+		logger?.warn(`System under heavy load — temporarily dropping incoming data to recover (latency=${p99.toFixed(0)}ms)`);
 	} else if (!wasHealthy && _eventLoopHealthy) {
-		logger?.info(`[EventLoopHealth] Circuit breaker CLOSED — P99=${p99.toFixed(0)}ms recovered below ${EVENT_LOOP_UNHEALTHY_THRESHOLD_MS}ms`);
+		logger?.info(`System load recovered — resuming normal data processing (latency=${p99.toFixed(0)}ms)`);
 	}
 
 	// Reset metrics for next window

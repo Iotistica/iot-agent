@@ -1,4 +1,4 @@
-import type { Protocol } from '../../plugins/protocol.js';
+import type { Protocol } from '../../plugins/types.js';
 
 export type CanonicalDeviceState = 'running' | 'idle' | 'fault' | 'unknown';
 

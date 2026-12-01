@@ -7,18 +7,27 @@
  */
 
 import { EventEmitter } from 'events';
+import { activityMonitor } from './activity-monitor.js';
 import type { DeviceConfig, Logger } from './types.js';
 
 export class MessageBatcher extends EventEmitter {
 	// Raw socket buffer — accumulates partial frames until a delimiter is seen
 	private readBuffer: Buffer = Buffer.alloc(0);
 
-	// Parsed-object batch
+	// Parsed-object batch (FIFO mode)
 	private _messages: any[] = [];
 	private _totalBytes = 0;
 	private _firstMessageTime = Date.now();
 	private _totalReceived = 0;  // lifetime counter (never reset)
 	private _totalShed = 0;      // lifetime counter of messages dropped by backlog cap
+
+	// Compaction mode: Map<metric, reading> — bounded by unique point count, no shedding.
+	// When enabled, incoming frames are flattened into individual readings and upserted
+	// by their metric key. Only the latest value per point is kept.
+	private readonly compaction: boolean;
+	private _compacted: Map<string, any> = new Map();
+	private _compactedBytes: Map<string, number> = new Map();
+	private _totalCompacted = 0; // lifetime counter of readings replaced by newer values
 
 	private readonly delimiterRegex: RegExp;
 	private readonly delimiterLiteral?: string;
@@ -31,9 +40,11 @@ export class MessageBatcher extends EventEmitter {
     private readonly maxBytes: number,
     private readonly logger?: Logger,
     maxBacklog = 500,
+    compaction = false,
 	) {
 		super();
 		this.maxBacklog = maxBacklog;
+		this.compaction = compaction;
 		if (!this.isAsciiSafe(config.eomDelimiter)) {
 			throw new Error(`Invalid eom_delimiter: ${config.eomDelimiter}. Delimiter must be ASCII-safe.`);
 		}
@@ -51,12 +62,18 @@ export class MessageBatcher extends EventEmitter {
 		}
 	}
 
-	get messages(): any[] { return this._messages; }
+	get messages(): any[] {
+		if (!this.compaction) return this._messages;
+		const all = Array.from(this._compacted.values());
+		if (this._messages.length > 0) all.push(...this._messages);
+		return all;
+	}
 	get totalBytes(): number { return this._totalBytes; }
 	get firstMessageTime(): number { return this._firstMessageTime; }
-	get messageCount(): number { return this._messages.length; }
+	get messageCount(): number { return this.compaction ? this._compacted.size + this._messages.length : this._messages.length; }
 	get totalReceived(): number { return this._totalReceived; }
 	get totalShed(): number { return this._totalShed; }
+	get totalCompacted(): number { return this._totalCompacted; }
 
 
 	/** Called by EndpointConnection whenever data arrives on the socket. */
@@ -93,6 +110,17 @@ export class MessageBatcher extends EventEmitter {
 	}
 
 	take(): { messages: any[]; totalBytes: number; messageCount: number } {
+		if (this.compaction) {
+			const messages = Array.from(this._compacted.values());
+			if (this._messages.length > 0) messages.push(...this._messages);
+			const snapshot = { messages, totalBytes: this._totalBytes, messageCount: messages.length };
+			this._compacted.clear();
+			this._compactedBytes.clear();
+			this._messages = [];
+			this._totalBytes = 0;
+			this._firstMessageTime = Date.now();
+			return snapshot;
+		}
 		const snapshot = { messages: this._messages, totalBytes: this._totalBytes, messageCount: this._messages.length };
 		this._messages = [];
 		this._totalBytes = 0;
@@ -101,6 +129,25 @@ export class MessageBatcher extends EventEmitter {
 	}
 
 	takeUpTo(limit: number): { messages: any[]; totalBytes: number; messageCount: number } {
+		if (this.compaction) {
+			const totalCount = this._compacted.size + this._messages.length;
+			if (totalCount <= limit) return this.take();
+			const taken: any[] = [];
+			let takenBytes = 0;
+			for (const [key, reading] of this._compacted) {
+				if (taken.length >= limit) break;
+				taken.push(reading);
+				takenBytes += this._compactedBytes.get(key) ?? 0;
+				this._compacted.delete(key);
+				this._compactedBytes.delete(key);
+			}
+			while (taken.length < limit && this._messages.length > 0) {
+				taken.push(this._messages.shift());
+				takenBytes += 250;
+			}
+			this._totalBytes = Math.max(0, this._totalBytes - takenBytes);
+			return { messages: taken, totalBytes: takenBytes, messageCount: taken.length };
+		}
 		if (this._messages.length <= limit) return this.take();
 		const taken = this._messages.splice(0, limit);
 		const ratio = taken.length / (taken.length + this._messages.length);
@@ -111,6 +158,10 @@ export class MessageBatcher extends EventEmitter {
 
 	reset(): void {
 		this._messages.length = 0;
+		if (this.compaction) {
+			this._compacted.clear();
+			this._compactedBytes.clear();
+		}
 		this._totalBytes = 0;
 		this._firstMessageTime = Date.now();
 	}
@@ -252,6 +303,11 @@ export class MessageBatcher extends EventEmitter {
 			return;
 		}
 
+		if (this.compaction) {
+			this.addCompacted(parsed, byteLen, deviceName);
+			return;
+		}
+
 		if (this._messages.length === 0) this._firstMessageTime = Date.now();
 		this._messages.push(parsed);
 		this._totalBytes += byteLen;
@@ -272,6 +328,10 @@ export class MessageBatcher extends EventEmitter {
 			);
 			this._totalBytes = Math.max(0, this._totalBytes - droppedBytes);
 			this._totalShed += dropCount;
+			activityMonitor.recordShedFrames(dropCount);
+			const droppedReadings = dropped.reduce(
+				(sum, msg: any) => sum + (Array.isArray(msg?.readings) ? msg.readings.length : 1), 0);
+			activityMonitor.recordShedReadings(droppedReadings);
 			this.logger?.warn(
 				`[Backlog] Shed ${dropCount} oldest messages for '${deviceName}' ` +
 				`(backlog was ${this._messages.length + dropCount}, capped to ${this._messages.length}, ` +
@@ -281,7 +341,7 @@ export class MessageBatcher extends EventEmitter {
 
 		// Safety: force flush if batch grows past hard limits
 		if (this._messages.length >= this.maxMessages || this._totalBytes >= this.maxBytes) {
-			this.logger?.warn(
+			this.logger?.debug(
 				`Batch safety limit reached for '${deviceName}' ` +
 				`(${this._messages.length} msgs / ${(this._totalBytes / (1024 * 1024)).toFixed(1)} MB). Force flushing.`,
 			);
@@ -302,5 +362,62 @@ export class MessageBatcher extends EventEmitter {
 		if (bufferSize > 0 && this._messages.length >= bufferSize) {
 			this.emit('flush');
 		}
+	}
+
+	private addCompacted(parsed: any, byteLen: number, deviceName: string): void {
+		const readings: any[] = Array.isArray(parsed.readings) ? parsed.readings : [parsed];
+		const perReadingBytes = Math.max(1, Math.floor(byteLen / readings.length));
+		let added = false;
+
+		for (const reading of readings) {
+			const key = this.compactionKey(reading);
+			if (key === null) {
+				this._messages.push(reading);
+				this._totalBytes += perReadingBytes;
+				this._totalReceived++;
+				added = true;
+				continue;
+			}
+
+			const prevBytes = this._compactedBytes.get(key);
+			if (prevBytes !== undefined) {
+				this._totalBytes -= prevBytes;
+				this._totalCompacted++;
+			}
+
+			if (this._compacted.size === 0 && this._messages.length === 0) {
+				this._firstMessageTime = Date.now();
+			}
+			this._compacted.set(key, reading);
+			this._compactedBytes.set(key, perReadingBytes);
+			this._totalBytes += perReadingBytes;
+			this._totalReceived++;
+			added = true;
+		}
+
+		if (added) this.emit('message-added');
+
+		const count = this._compacted.size + this._messages.length;
+		if (count >= this.maxMessages || this._totalBytes >= this.maxBytes) {
+			this.emit('flush');
+			return;
+		}
+
+		const bufferSize = this.config.bufferSize ?? 0;
+		const bufferTimeMs = this.config.bufferTimeMs ?? 0;
+		if (bufferSize <= 0 && bufferTimeMs <= 0) {
+			this.emit('flush');
+			return;
+		}
+		if (bufferSize > 0 && count >= bufferSize) {
+			this.emit('flush');
+		}
+	}
+
+	private compactionKey(reading: any): string | null {
+		if (typeof reading.metric === 'string') return reading.metric;
+		if (typeof reading.name === 'string') return reading.name;
+		if (typeof reading.id === 'string') return reading.id;
+		return null;
 	}
 }

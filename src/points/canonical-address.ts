@@ -126,6 +126,8 @@ function resolved(protocol: AddressProtocol, parts: readonly unknown[], provenan
 	return { status: 'resolved', protocol, version: CANONICAL_ADDRESS_VERSION, addressKey, provenance };
 }
 
+const validatedNamespaceArrays = new WeakSet<object>();
+
 function opcua(input: RecordValue): CanonicalAddressResult {
 	const protocol = 'opcua';
 	if (typeof input.nodeId !== 'string') return unresolved(protocol, 'invalid-node-id');
@@ -144,18 +146,22 @@ function opcua(input: RecordValue): CanonicalAddressResult {
 	if (uris.length === 0 || uris.length > 65536 || uris[0] !== OPCUA_NAMESPACE_ZERO) {
 		return unresolved(protocol, 'invalid-namespace-array');
 	}
-	let totalBytes = 0;
-	const seen = new Set<string>();
-	for (const uri of uris) {
-		if (!validText(uri) || !/^[a-z][a-z0-9+.-]*:/i.test(uri) || !URL.canParse(uri) ||
-			[...uri].some((character) => character.charCodeAt(0) <= 32 || character.charCodeAt(0) === 127) ||
-			/%(?![0-9a-f]{2})/i.test(uri)) {
-			return unresolved(protocol, 'invalid-namespace-array');
+	const nsObj = input.namespaceArray as object;
+	if (!validatedNamespaceArrays.has(nsObj)) {
+		let totalBytes = 0;
+		const seen = new Set<string>();
+		for (const uri of uris) {
+			if (!validText(uri) || !/^[a-z][a-z0-9+.-]*:/i.test(uri) || !URL.canParse(uri) ||
+				[...uri].some((character) => character.charCodeAt(0) <= 32 || character.charCodeAt(0) === 127) ||
+				/%(?![0-9a-f]{2})/i.test(uri)) {
+				return unresolved(protocol, 'invalid-namespace-array');
+			}
+			totalBytes += Buffer.byteLength(uri, 'utf8');
+			if (totalBytes > 65536) return unresolved(protocol, 'address-too-large');
+			if (seen.has(uri)) return unresolved(protocol, 'ambiguous-namespace');
+			seen.add(uri);
 		}
-		totalBytes += Buffer.byteLength(uri, 'utf8');
-		if (totalBytes > 65536) return unresolved(protocol, 'address-too-large');
-		if (seen.has(uri)) return unresolved(protocol, 'ambiguous-namespace');
-		seen.add(uri);
+		validatedNamespaceArrays.add(nsObj);
 	}
 	const namespaceUri = uris[namespaceIndex];
 	if (typeof namespaceUri !== 'string') return unresolved(protocol, 'namespace-index-unresolved');

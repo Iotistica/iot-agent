@@ -44,13 +44,14 @@ export class SocketConnection extends EventEmitter {
 		this._lineBuffer = '';
 
 		try {
+			this.logger?.info(`[IPC-connect] connecting to ${this.config.addr} (attempt=${this._attempts}, endpoint=${this.config.name || 'unknown'})`);
 			this.socket = net.createConnection(this.config.addr);
 			this.socket.on('connect', () => this.onConnect());
 			this.socket.on('data', (buf: Buffer) => this.onData(buf));
 			this.socket.on('error', (err: Error) => this.onSocketError(err));
 			this.socket.on('close', () => this.onClose());
 		} catch (err) {
-			this.logger?.error('Failed to create socket connection', err);
+			this.logger?.error('[IPC-connect] Failed to create socket connection', err);
 			this.scheduleReconnect();
 		}
 	}
@@ -78,14 +79,16 @@ export class SocketConnection extends EventEmitter {
 		this._state = DeviceState.CONNECTED;
 		this._attempts = 0;
 		this.currentDelay = this.INITIAL_DELAY_MS;
+		this.logger?.info(`[IPC-connect] socket connected to ${this.config.addr} (endpoint=${this.config.name || 'unknown'})`);
 
 		if (this.socket) {
 			const protocol = this.config.protocol || 'unknown';
 			const subscriptionMessage = JSON.stringify({ subscribe: [protocol] });
+			this.logger?.info(`[IPC-connect] sending subscription: ${subscriptionMessage}`);
 			this.socket.write(subscriptionMessage + '\n', (err) => {
 				if (err) {
 					this.logger?.error(
-						`Failed to send subscription message for '${this.config.name || 'unknown'}': ${err.message}`,
+						`[IPC-connect] Failed to send subscription message for '${this.config.name || 'unknown'}': ${err.message}`,
 					);
 					this.onSocketError(err);
 				}
@@ -131,12 +134,13 @@ export class SocketConnection extends EventEmitter {
 
 	private onSocketError(err: Error): void {
 		this._state = DeviceState.ERROR;
+		const code = (err as NodeJS.ErrnoException).code;
 		// ENOENT means the adapter hasn't created the socket yet — normal transient state.
-		const isNotReady = (err as NodeJS.ErrnoException).code === 'ENOENT';
+		const isNotReady = code === 'ENOENT';
 		if (isNotReady) {
-			this.logger?.debug(`Socket not ready for endpoint '${this.config.name || 'unknown'}' (adapter not started yet)`);
+			this.logger?.info(`[IPC-connect] Socket not ready for endpoint '${this.config.name || 'unknown'}' (adapter not started yet, code=${code})`);
 		} else {
-			this.logger?.error(`Socket error for endpoint '${this.config.name || 'unknown'}'`, err);
+			this.logger?.warn(`[IPC-connect] Socket error for endpoint '${this.config.name || 'unknown'}' code=${code}`, err);
 		}
 		this.emit('error', err);
 	}
@@ -162,6 +166,7 @@ export class SocketConnection extends EventEmitter {
 			delay = (this.config.addrPollSec ?? 30) * 1000;
 		}
 
+		this.logger?.debug(`[IPC-connect] scheduling reconnect in ${delay}ms (attempt=${this._attempts + 1}, endpoint=${this.config.name || 'unknown'})`);
 		this.reconnectTimer = setTimeout(() => {
 			this._attempts++;
 			this.emit('reconnecting');

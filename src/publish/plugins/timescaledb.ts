@@ -105,15 +105,17 @@ async function queryWithRetry(
 	text: string,
 	params: unknown[],
 	logger?: Logger,
-	maxAttempts = 8,
+	maxAttempts = 3,
 ): Promise<void> {
 	for (let attempt = 1; attempt <= maxAttempts; attempt++) {
 		try {
 			await pool.query(text, params);
 			return;
 		} catch (error) {
+			const code = (error as Error & { code?: string }).code;
+			if (code === 'ECONNREFUSED' || code === 'ENOTFOUND') throw error;
 			if (isTransientError(error) && attempt < maxAttempts) {
-				const delayMs = Math.min(1000 * Math.pow(2, attempt - 1), 15000);
+				const delayMs = Math.min(1000 * Math.pow(2, attempt - 1), 5000);
 				logger?.warn(`TimescaleDB: transient error, retrying (attempt ${attempt}/${maxAttempts}, ${delayMs}ms)`, {
 					error: (error as Error).message,
 				});
@@ -205,7 +207,9 @@ function resolveTimestamp(value: unknown, fallback: Date): Date {
 export class TimescaleDbPublishPlugin extends EventEmitter implements IPublishPlugin {
 	private running = false;
 	private pool: Pool | null = null;
-	private lastSuccessTime = 0;
+	private connected = true;
+	private probeTimer: ReturnType<typeof setInterval> | null = null;
+	private probing = false;
 	private readonly config: TimescaleDbConfig;
 	private readonly logger?: Logger;
 	private readonly deviceUuid: string;
@@ -248,12 +252,14 @@ export class TimescaleDbPublishPlugin extends EventEmitter implements IPublishPl
 		});
 
 		this.running = true;
+		this.probeTimer = setInterval(() => { void this.probeConnection(); }, 10_000);
 		this.emit('started');
 		this.logger?.info(`TimescaleDB plugin started — ${c.host}:${c.port}/${c.database}`);
 	}
 
 	async stop(): Promise<void> {
 		if (!this.running || !this.pool) return;
+		if (this.probeTimer) { clearInterval(this.probeTimer); this.probeTimer = null; }
 		try {
 			await this.pool.end();
 		} catch (err) {
@@ -270,8 +276,11 @@ export class TimescaleDbPublishPlugin extends EventEmitter implements IPublishPl
 	}
 
 	isConnected(): boolean {
-		const staleAfterMs = 60000;
-		return this.running && (this.lastSuccessTime === 0 || Date.now() - this.lastSuccessTime < staleAfterMs);
+		return this.running && this.connected;
+	}
+
+	async publish(topic: string, payload: string | Buffer): Promise<void> {
+		await this.publishBatch([{ topic, payload }]);
 	}
 
 	async publishBatch(batch: PublishBatchItem[]): Promise<void> {
@@ -292,10 +301,40 @@ export class TimescaleDbPublishPlugin extends EventEmitter implements IPublishPl
 		}
 		if (rows.length === 0) return;
 
-		// Throws on failure by design — PublishManager's SQLite durable-buffer retry only
-		// engages when this promise rejects, so partial success must not be swallowed here.
-		await this.insertRows(rows);
-		this.lastSuccessTime = Date.now();
+		try {
+			await this.insertRows(rows);
+			this.markSuccess();
+		} catch (err) {
+			this.markDisconnected();
+			throw err;
+		}
+	}
+
+	private markSuccess(): void {
+		if (!this.connected) {
+			this.connected = true;
+			this.logger?.info('TimescaleDB connection restored');
+			this.emit('connect');
+		}
+	}
+
+	private markDisconnected(): void {
+		this.connected = false;
+	}
+
+	// Lightweight probe — when the plugin thinks it's disconnected, try SELECT 1
+	// to detect recovery quickly and trigger buffer drain.
+	private async probeConnection(): Promise<void> {
+		if (!this.running || !this.pool || this.isConnected() || this.probing) return;
+		this.probing = true;
+		try {
+			await this.pool.query('SELECT 1');
+			this.markSuccess();
+		} catch {
+			// still down
+		} finally {
+			this.probing = false;
+		}
 	}
 
 	// Standardized (see manager.ts's mapTagPayload()): `metric_name` is now the normalized

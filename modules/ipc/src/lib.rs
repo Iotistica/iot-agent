@@ -19,7 +19,7 @@ type UnixListener = std::net::TcpListener;
 #[cfg(windows)]
 type UnixStream = std::net::TcpStream;
 
-const SEND_CHANNEL_CAP: usize = 128;
+const SEND_CHANNEL_CAP: usize = 2048;
 const MAX_QUEUED_BYTES: u64 = 128 * 1024 * 1024;
 const PER_CLIENT_BUF_CAP: usize = 64 * 1024 * 1024;
 const WRITER_THREADS: usize = 2;
@@ -81,6 +81,7 @@ impl ClientState {
 
 struct ServerInner {
     disk_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    acceptor_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     database_path: Option<String>,
     disk_bytes: AtomicU64,
     disk_failures: AtomicU64,
@@ -138,6 +139,7 @@ impl NativeIpcServer {
         Self {
             inner: Arc::new(ServerInner {
                 disk_worker: Mutex::new(None),
+                acceptor_handle: Mutex::new(None),
                 database_path: database_path.map(|path| {
                     std::path::Path::new(&path).with_file_name("ipc-buffer.sqlite")
                         .to_string_lossy().into_owned()
@@ -187,7 +189,7 @@ impl NativeIpcServer {
 
         // Acceptor thread
         let inner = self.inner.clone();
-        std::thread::Builder::new()
+        let acceptor = std::thread::Builder::new()
             .name(format!("{}-accept", inner.label))
             .spawn(move || {
                 let listener = match create_listener(&inner.socket_path) {
@@ -245,10 +247,9 @@ impl NativeIpcServer {
                 }
 
                 drop(listener);
-                #[cfg(unix)]
-                std::fs::remove_file(&inner.socket_path).ok();
             })
             .map_err(|e| Error::from_reason(format!("spawn acceptor: {e}")))?;
+        *self.inner.acceptor_handle.lock().unwrap() = Some(acceptor);
 
         // Writer threads
         if let Some(conn) = disk {
@@ -415,6 +416,11 @@ impl NativeIpcServer {
         if let Some(worker) = self.inner.disk_worker.lock().unwrap().take() {
             if worker.join().is_err() { eprintln!("[ipc] disk worker panicked during shutdown"); }
         }
+
+        if let Some(acceptor) = self.inner.acceptor_handle.lock().unwrap().take() {
+            if acceptor.join().is_err() { eprintln!("[ipc] acceptor thread panicked during shutdown"); }
+        }
+
         let mut clients = self.inner.clients.lock().unwrap();
         for client in clients.drain(..) {
             client.stream.shutdown(Shutdown::Both).ok();

@@ -70,6 +70,7 @@ export class InfluxDbPublishPlugin extends EventEmitter implements IPublishPlugi
 	private running = false;
 	private writeApi: WriteApi | null = null;
 	private lastSuccessTime = 0;
+	private wasConnected = true;
 	private readonly config: InfluxDbConfig;
 	private readonly logger?: Logger;
 
@@ -107,6 +108,10 @@ export class InfluxDbPublishPlugin extends EventEmitter implements IPublishPlugi
 			},
 			writeSuccess: (lines) => {
 				this.lastSuccessTime = Date.now();
+				if (!this.wasConnected) {
+					this.wasConnected = true;
+					this.emit('connect');
+				}
 				this.logger?.debug(`InfluxDB flushed ${lines.length} line(s) to ${this.config.bucket}`);
 			},
 		});
@@ -137,7 +142,13 @@ export class InfluxDbPublishPlugin extends EventEmitter implements IPublishPlugi
 
 	isConnected(): boolean {
 		const { flushInterval = 10000 } = this.config;
-		return this.running && (this.lastSuccessTime === 0 || Date.now() - this.lastSuccessTime < flushInterval * 2);
+		const connected = this.running && (this.lastSuccessTime === 0 || Date.now() - this.lastSuccessTime < flushInterval * 2);
+		if (!connected) this.wasConnected = false;
+		return connected;
+	}
+
+	async publish(topic: string, payload: string | Buffer): Promise<void> {
+		await this.publishBatch([{ topic, payload }]);
 	}
 
 	async publishBatch(batch: PublishBatchItem[]): Promise<void> {

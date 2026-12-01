@@ -251,7 +251,116 @@ export function getConfiguredPointRows(
 	return rows;
 }
 
+export interface ConfiguredPointWithSource extends ConfiguredPointRow {
+	sourceUuid: string;
+	sourceName: string;
+	sourceProtocol: string;
+}
+
+function identityLabel(point: ConfiguredPointRow): 'Assigned' | 'Pending' | 'Unresolvable' {
+	if (point.identityStatus === 'resolved') return 'Assigned';
+	if (point.identityStatus === 'deferred' || point.identityReason === 'not-found') return 'Pending';
+	return 'Unresolvable';
+}
+
+const CONFIGURED_SNAPSHOT_TTL_MS = 60_000;
+let configuredSnapshot: { points: ConfiguredPointWithSource[]; expiresAt: number } | undefined;
+
+async function getAllConfiguredPointsCached(): Promise<ConfiguredPointWithSource[]> {
+	if (configuredSnapshot && Date.now() < configuredSnapshot.expiresAt) {
+		return configuredSnapshot.points;
+	}
+	const db = getDatabase();
+	const endpoints = await EndpointModel.getAll();
+	const adapterManager = getAdapterManager();
+	const all: ConfiguredPointWithSource[] = [];
+	for (const endpoint of endpoints) {
+		if (!endpoint.uuid) continue;
+		const evidence = endpoint.protocol === 'opcua'
+			? adapterManager?.getOpcuaNamespaceEvidence(endpoint) : undefined;
+		try {
+			const rows = getConfiguredPointRows(endpoint as ConfiguredEndpoint, db, evidence);
+			for (const row of rows) {
+				all.push({
+					...row,
+					sourceUuid: endpoint.uuid,
+					sourceName: endpoint.name,
+					sourceProtocol: endpoint.protocol,
+				});
+			}
+		} catch { /* skip endpoints that fail resolution */ }
+	}
+	all.sort((a, b) => a.sourceName.localeCompare(b.sourceName) || a.name.localeCompare(b.name));
+	configuredSnapshot = { points: all, expiresAt: Date.now() + CONFIGURED_SNAPSHOT_TTL_MS };
+	return all;
+}
+
+export function getConfiguredPointsTotal(): number {
+	const row = getDatabase().prepare('SELECT COUNT(*) AS count FROM endpoint_data_points').get() as { count: number } | undefined;
+	return Number(row?.count ?? 0);
+}
+
+export async function getConfiguredPointsPaginated(opts: {
+	limit?: number;
+	offset?: number;
+	search?: string;
+	protocol?: string;
+	sourceUuid?: string;
+	identity?: string;
+} = {}): Promise<{ points: ConfiguredPointWithSource[]; total: number }> {
+	let filtered = await getAllConfiguredPointsCached();
+	if (opts.protocol) {
+		const proto = opts.protocol.toLowerCase();
+		filtered = filtered.filter(p => p.sourceProtocol.toLowerCase() === proto);
+	}
+	if (opts.sourceUuid) {
+		filtered = filtered.filter(p => p.sourceUuid === opts.sourceUuid);
+	}
+	if (opts.identity) {
+		const id = opts.identity;
+		filtered = filtered.filter(p => identityLabel(p) === id);
+	}
+	if (opts.search) {
+		const q = opts.search.toLowerCase();
+		filtered = filtered.filter(p =>
+			p.name.toLowerCase().includes(q) ||
+			p.sourceName.toLowerCase().includes(q) ||
+			p.sourceProtocol.toLowerCase().includes(q) ||
+			(typeof p.protocolAddress === 'string' && p.protocolAddress.toLowerCase().includes(q)) ||
+			(typeof p.protocolAddress === 'object' && p.protocolAddress !== null && JSON.stringify(p.protocolAddress).toLowerCase().includes(q)) ||
+			(p.pointUuid?.toLowerCase().includes(q) ?? false) ||
+			(p.deviceName?.toLowerCase().includes(q) ?? false) ||
+			(p.deviceUuid?.toLowerCase().includes(q) ?? false)
+		);
+	}
+	const total = filtered.length;
+	const offset = opts.offset ?? 0;
+	const limit = opts.limit ?? total;
+	const page = filtered.slice(offset, offset + limit);
+	return { points: page, total };
+}
+
 export const configuredPointsRouter = express.Router();
+
+configuredPointsRouter.get(
+	'/v1/endpoints/configured-points',
+	requireRole('viewer'),
+	async (_req: Request, res: Response, next: NextFunction) => {
+		try {
+			const result = await getConfiguredPointsPaginated({
+				limit: parseInt(_req.query.limit as string) || undefined,
+				offset: parseInt(_req.query.offset as string) || undefined,
+				search: _req.query.search as string || undefined,
+				protocol: _req.query.protocol as string || undefined,
+				sourceUuid: _req.query.source as string || undefined,
+				identity: _req.query.identity as string || undefined,
+			});
+			return res.json(result);
+		} catch (error) {
+			next(error);
+		}
+	},
+);
 
 configuredPointsRouter.get(
 	'/v1/endpoints/:uuid/points',

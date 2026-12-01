@@ -70,6 +70,45 @@ export class PointNameMappingsModel {
 	 * (plan §8's transaction rollback handling), never a partial write. Batch
 	 * size is capped by the caller (catalog.ts's MAX_ROWS_PER_FLUSH), not here.
 	 */
+	static searchBySource(
+		deviceKey: string,
+		query: string,
+		limit: number = 50,
+		offset: number = 0,
+	): { points: PointNameMappingRecord[]; total: number } {
+		const db = this.getDb();
+		const baseWhere = `WHERE device_key = ?`;
+		const params: (string | number | null)[] = [deviceKey];
+
+		let whereClause = baseWhere;
+		if (query) {
+			whereClause += ` AND (normalized_name LIKE ? OR raw_name LIKE ?)`;
+			const pattern = `%${query}%`;
+			params.push(pattern, pattern);
+		}
+
+		const countRow = db.prepare(
+			`SELECT COUNT(*) as cnt FROM ${this.table} ${whereClause}`,
+		).get(...params) as { cnt: number };
+		const total = countRow.cnt;
+
+		const rows = db.prepare(
+			`SELECT * FROM ${this.table} ${whereClause} ORDER BY normalized_name ASC LIMIT ? OFFSET ?`,
+		).all(...params, limit, offset) as unknown as PointNameMappingRow[];
+
+		return {
+			points: rows.map((row) => mapRow(row)).filter((r): r is PointNameMappingRecord => r !== null),
+			total,
+		};
+	}
+
+	static getSourceSummary(): { device_key: string; source_system: string | null; endpoint_name: string; count: number }[] {
+		const rows = this.getDb().prepare(
+			`SELECT device_key, source_system, endpoint_name, COUNT(*) as count FROM ${this.table} GROUP BY device_key ORDER BY endpoint_name ASC`,
+		).all() as unknown as { device_key: string; source_system: string | null; endpoint_name: string; count: number }[];
+		return rows;
+	}
+
 	static upsertMany(records: PointNameMappingRecord[]): void {
 		const db = this.getDb();
 		transact(db, () => {

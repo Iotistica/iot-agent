@@ -111,7 +111,13 @@ export async function factoryReset(logger?: AgentLogger): Promise<void> {
 
 	transact(db, () => {
 		db.prepare('DELETE FROM agent').run();
-		db.prepare('DELETE FROM message_buffer').run();
+	}, 'IMMEDIATE');
+
+	const { getBufferDatabase } = await import('./buffer-db.js');
+	const bufferDb = getBufferDatabase();
+	transact(bufferDb, () => {
+		bufferDb.prepare('DELETE FROM message_buffer').run();
+		bufferDb.prepare('DELETE FROM message_buffer_metadata').run();
 	}, 'IMMEDIATE');
 
 	logger?.infoSync('Factory reset complete', {

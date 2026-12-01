@@ -15,6 +15,17 @@ export interface ConfiguredPoint {
   deviceName?: string
 }
 
+export interface ConfiguredPointWithSource extends ConfiguredPoint {
+  sourceUuid: string
+  sourceName: string
+  sourceProtocol: string
+}
+
+export interface ConfiguredPointsPage {
+  points: ConfiguredPointWithSource[]
+  total: number
+}
+
 export interface SourceTestRegisterResult {
   name: string
   value: unknown
@@ -76,6 +87,21 @@ export const sourcesApi = {
   getPoints(uuid: string): Promise<ConfiguredPoint[]> {
     return client.get<{ points: ConfiguredPoint[] }>(`${BASE}/${encodeURIComponent(uuid)}/points`)
       .then(r => r.data.points)
+  },
+
+  getConfiguredPointsPaginated(opts: {
+    limit?: number; offset?: number; search?: string; protocol?: string
+    source?: string; identity?: string
+  } = {}): Promise<ConfiguredPointsPage> {
+    const params: Record<string, string | number> = {}
+    if (opts.limit !== undefined) params.limit = opts.limit
+    if (opts.offset !== undefined) params.offset = opts.offset
+    if (opts.search) params.search = opts.search
+    if (opts.protocol) params.protocol = opts.protocol
+    if (opts.source) params.source = opts.source
+    if (opts.identity) params.identity = opts.identity
+    return client.get<ConfiguredPointsPage>(`${BASE}/configured-points`, { params, timeout: 30000 })
+      .then(r => r.data)
   },
 
   test(data: { protocol: string; connection: Record<string, unknown>; registers?: unknown[] }): Promise<SourceTestResult> {

@@ -4,8 +4,6 @@ import { LogComponents } from '../../logging/types.js';
 import { BasePublishPlugin } from '../core/base-plugin.js';
 import type { IPublishClient as ICorePublishClient, PublishBatchItem, Logger } from '../core/types.js';
 import { BaseMqttClient } from '../core/base-client.js';
-import { MessageBufferSync } from '../core/buffer.js';
-import type { IPublishClient as IBufferPublishClient } from '../core/buffer.js';
 import { PayloadChunkCalculator } from '../core/chunk-calculator.js';
 
 interface ExternalMqttConfig {
@@ -123,7 +121,17 @@ function applyTopicTemplate(
 		.replaceAll('{assetPath}', params.assetPath ?? '');
 }
 
+import { explorerMetrics } from "../core/explorer-metrics.js";
+
 export class ExternalMqttClient extends BaseMqttClient {
+	override async publish(topic: string, payload: string | Buffer, options?: { qos?: 0 | 1 | 2; destinationTopic?: string }): Promise<void> {
+		explorerMetrics.mqttSeen = true;
+		try {
+			await super.publish(topic, payload, options);
+			if ((options?.qos ?? 1) === 0) explorerMetrics.mqttCompletedQos0++;
+			else explorerMetrics.mqttAcknowledgedMessages++;
+		} catch (error) { explorerMetrics.mqttFailedMessages++; throw error; }
+	}
 	constructor(
 		private readonly config: ExternalMqttConfig,
 		logger?: AgentLogger,
@@ -157,7 +165,7 @@ export class ExternalMqttClient extends BaseMqttClient {
 			keepalive: 60,
 			clean: true,
 			reconnectPeriod: 5000,
-			connectTimeout: 30000,
+			connectTimeout: 10000,
 		};
 
 		options.path = this.config.path;
@@ -178,49 +186,9 @@ export class ExternalMqttClient extends BaseMqttClient {
 	}
 }
 
-/**
- * Thin proxy wrapping ExternalMqttClient for use as the mqttManager inside MessageBufferSync.
- *
- * On flush, MessageBufferSync calls publish(record.topic, payload, {qos}).  Because
- * record.topic is already the fully-resolved destinationTopic, we pass it back as
- * destinationTopic so BaseMqttClient.publish() uses it directly without re-applying the
- * topic template a second time.
- */
-class ExternalMqttFlushProxy implements IBufferPublishClient {
-	constructor(private readonly target: ExternalMqttClient) {}
-
-	on(event: 'connect', listener: () => void): this {
-		this.target.on(event, listener);
-		return this;
-	}
-
-	off(event: 'connect', listener: () => void): this {
-		this.target.off(event, listener);
-		return this;
-	}
-
-	isConnected(): boolean {
-		return this.target.isConnected();
-	}
-
-	getPublishMode() {
-		return this.target.getPublishMode?.();
-	}
-
-	getMessageIdGenerator() {
-		return undefined;
-	}
-
-	async publish(topic: string, payload: string | Buffer, options?: { qos?: 0 | 1 | 2 }): Promise<void> {
-		return this.target.publish(topic, payload, { ...options, destinationTopic: topic });
-	}
-}
-
 const DEFAULT_MAX_READINGS_PER_MESSAGE = 100;
 
 export class MqttPublishPlugin extends BasePublishPlugin {
-	private destBufferSync?: MessageBufferSync;
-	private isBuffering = false;
 	private readonly maxReadingsPerMessage: number;
 	private readonly chunkCalculator: PayloadChunkCalculator;
 
@@ -235,7 +203,7 @@ export class MqttPublishPlugin extends BasePublishPlugin {
 	) {
 		super(client, logger);
 		this.chunkCalculator = new PayloadChunkCalculator();
-		
+
 		// If maxPayloadSize is provided, calculate optimal chunk size
 		if (maxReadingsPerMessage !== undefined && maxReadingsPerMessage > 0) {
 			this.maxReadingsPerMessage = maxReadingsPerMessage;
@@ -260,25 +228,7 @@ export class MqttPublishPlugin extends BasePublishPlugin {
 		});
 
 		try {
-			if (this.destinationId !== undefined && this.client instanceof ExternalMqttClient) {
-				this.agentLogger?.debugSync('Enabling buffering for external MQTT client', {
-					component: LogComponents.agent,
-					destinationId: this.destinationId,
-					clientType: 'ExternalMqttClient',
-				});
-				await this.enableDestinationBuffering();
-			} else {
-				this.agentLogger?.debugSync('Buffering not enabled - conditions not met', {
-					component: LogComponents.agent,
-					destinationId: this.destinationId,
-					hasDestinationId: this.destinationId !== undefined,
-					isExternalMqtt: this.client instanceof ExternalMqttClient,
-					clientType: this.client?.constructor.name,
-				});
-			}
-
 			await super.start();
-
 		} catch (error) {
 			const errorMsg = error instanceof Error ? error.message : String(error);
 			const elapsedMs = Date.now() - startTime;
@@ -303,27 +253,10 @@ export class MqttPublishPlugin extends BasePublishPlugin {
 		this.agentLogger?.debugSync('MqttPublishPlugin.stop() - entry', {
 			component: LogComponents.agent,
 			destinationId: this.destinationId,
-			hasBuffer: !!this.destBufferSync,
 			timestamp: new Date().toISOString(),
 		});
 
 		try {
-			if (this.destBufferSync) {
-				const bufferStopStart = Date.now();
-				this.agentLogger?.debugSync('Stopping destination buffer', {
-					component: LogComponents.agent,
-					destinationId: this.destinationId,
-				});
-				this.destBufferSync.stop();
-				const bufferStopMs = Date.now() - bufferStopStart;
-				this.agentLogger?.debugSync('Destination buffer stopped', {
-					component: LogComponents.agent,
-					destinationId: this.destinationId,
-					bufferStopMs,
-				});
-			}
-
-			this.destBufferSync = undefined;
 			await super.stop();
 
 			const elapsedMs = Date.now() - startTime;
@@ -353,67 +286,19 @@ export class MqttPublishPlugin extends BasePublishPlugin {
 	}
 
 	override async publishBatch(batch: PublishBatchItem[]): Promise<void> {
-		// Payloads are already pre-chunked by Manager (Phase 2 architecture refactoring).
-		// This method simply publishes them directly.
-
 		const startTime = Date.now();
 		const batchId = Math.random().toString(36).substring(7);
 
-		if (this.destBufferSync && !this.isConnected()) {
-			this.agentLogger?.debugSync('Destination offline at batch entry, buffering entire batch', {
-				component: LogComponents.agent,
-				batchId,
-				destinationId: this.destinationId,
-				batchSize: batch.length,
-				action: 'buffer_offline',
-			});
-			// Non-blocking: don't stall the publish pipeline on slow SQLite writes
-			this.bufferBatch(batch).then(() => {
-				const elapsedMs = Date.now() - startTime;
-				this.agentLogger?.debugSync('MQTT publishBatch() exit - buffered offline', {
-					component: LogComponents.agent,
-					batchId,
-					destinationId: this.destinationId,
-					batchSize: batch.length,
-					itemsBuffered: batch.length,
-					elapsedMs,
-				});
-			}).catch((bufferError) => {
-				const errorMsg = bufferError instanceof Error ? bufferError.message : String(bufferError);
-				this.agentLogger?.errorSync(
-					'Failed to buffer batch during offline condition',
-					bufferError instanceof Error ? bufferError : new Error(String(bufferError)),
-					{
-						component: LogComponents.agent,
-						batchId,
-						destinationId: this.destinationId,
-						batchSize: batch.length,
-						error: errorMsg,
-					},
-				);
-			});
-			return;
-		}
-
-		const failedChunks: PublishBatchItem[] = [];
 		let successCount = 0;
 		let failureCount = 0;
 
-		// Phase 6-R3: Concurrent MQTT publishing (4 at a time, not sequential)
-		// CRITICAL: Limit concurrency to avoid event loop starvation with large batches (100k+)
+		// Phase 6-R3: Concurrent MQTT publishing (8 at a time, not sequential)
 		const MQTT_PUBLISH_CONCURRENCY = 8;
 		const pending = new Set<Promise<void>>();
 		const batchStartMs = Date.now();
 		let eventLoopYieldCount = 0;
 		let maxPendingSize = 0;
 		let raceWaitCount = 0;
-
-		this.agentLogger?.debugSync('[R3] Batch processing started', {
-			component: LogComponents.agent,
-			batchId,
-			batchSize: batch.length,
-			concurrencyLimit: MQTT_PUBLISH_CONCURRENCY,
-		});
 
 		for (const item of batch) {
 			// If we have enough concurrent publishes pending, wait for one to complete
@@ -422,7 +307,7 @@ export class MqttPublishPlugin extends BasePublishPlugin {
 				const raceStart = Date.now();
 				await Promise.race(Array.from(pending));
 				const _raceMs = Date.now() - raceStart;
-			
+
 				// Every ~50 items, yield control back to event loop for health checks
 				eventLoopYieldCount++;
 				if (eventLoopYieldCount % 50 === 0) {
@@ -435,26 +320,7 @@ export class MqttPublishPlugin extends BasePublishPlugin {
 				maxPendingSize = pending.size;
 			}
 
-			// Recheck connection before each item (can drop between publishes)
-			if (!this.isConnected()) {
-				this.agentLogger?.debugSync('Destination offline during batch item processing', {
-					component: LogComponents.agent,
-					batchId,
-					destinationId: this.destinationId,
-					topic: item.topic,
-					action: 'connection_lost_during_loop',
-				});
-				failedChunks.push(item);
-				failureCount++;
-				continue;
-			}
-
 			try {
-				// Log outgoing payload size
-				const _payloadBytes = Buffer.isBuffer(item.payload)
-					? item.payload.length
-					: Buffer.byteLength(item.payload, 'utf8');
-
 				// Don't await here - add to concurrent queue
 				const task = Promise.resolve()
 					.then(() =>
@@ -462,10 +328,12 @@ export class MqttPublishPlugin extends BasePublishPlugin {
 					)
 					.then(() => {
 						successCount++;
+						if ((item.options?.qos ?? 1) !== 0) {
+							if (item.explorerReadingCount !== undefined) { explorerMetrics.mqttKnownLiveReadings += item.explorerReadingCount; explorerMetrics.mqttKnownLiveMessages++; }
+							else explorerMetrics.mqttUnknownLiveMessages++;
+						}
 					})
 					.catch(() => {
-						// Connection lost or publish failed, buffer this item if enabled
-						failedChunks.push(item);
 						failureCount++;
 					})
 					.finally(() => {
@@ -474,8 +342,6 @@ export class MqttPublishPlugin extends BasePublishPlugin {
 
 				pending.add(task);
 			} catch (_error) {
-				// Synchronous errors during publish setup
-				failedChunks.push(item);
 				failureCount++;
 			}
 		}
@@ -486,21 +352,6 @@ export class MqttPublishPlugin extends BasePublishPlugin {
 		const finalWaitMs = Date.now() - finalWaitStart;
 
 		const batchDurationMs = Date.now() - batchStartMs;
-		
-		// Always log R3 metrics for diagnosis
-		this.agentLogger?.debugSync('[R3] Batch processing completed', {
-			component: LogComponents.agent,
-			batchId,
-			batchSize: batch.length,
-			totalDurationMs: batchDurationMs,
-			finalWaitMs,
-			raceWaitCount,
-			maxConcurrency: maxPendingSize,
-			eventLoopYields: eventLoopYieldCount,
-			successCount,
-			failureCount,
-			avgMsPerItem: (batchDurationMs / batch.length).toFixed(2),
-		});
 
 		if (batchDurationMs > 2000 && batch.length > 1000) {
 			this.agentLogger?.warnSync('Large batch processing took excessive time', {
@@ -515,237 +366,9 @@ export class MqttPublishPlugin extends BasePublishPlugin {
 			});
 		}
 
-		// Buffer any failed items if offline mode is enabled
-		if (failedChunks.length > 0) {
-			this.agentLogger?.debugSync('Handling failed items after batch publish', {
-				component: LogComponents.agent,
-				batchId,
-				destinationId: this.destinationId,
-				failedCount: failedChunks.length,
-				successCount,
-				totalItems: batch.length,
-				bufferEnabled: !!this.destBufferSync,
-				concurrency: MQTT_PUBLISH_CONCURRENCY,
-			});
-
-			if (this.destBufferSync) {
-				// Non-blocking: don't stall the publish pipeline on slow SQLite writes
-				this.bufferBatch(failedChunks).then(() => {
-					this.agentLogger?.debugSync('Successfully buffered failed items', {
-						component: LogComponents.agent,
-						batchId,
-						destinationId: this.destinationId,
-						itemsBuffered: failedChunks.length,
-					});
-				}).catch((bufferError) => {
-					const errorMsg = bufferError instanceof Error ? bufferError.message : String(bufferError);
-					this.agentLogger?.errorSync(
-						'Failed to buffer items after publish failure',
-						bufferError instanceof Error ? bufferError : new Error(String(bufferError)),
-						{
-							component: LogComponents.agent,
-							batchId,
-							destinationId: this.destinationId,
-							attemptedBufferCount: failedChunks.length,
-							error: errorMsg,
-						},
-					);
-				});
-			} else {
-				this.agentLogger?.errorSync(
-					'MQTT batch items failed and buffering disabled — data loss risk',
-					new Error('Buffering disabled and publish failed'),
-					{
-						component: LogComponents.agent,
-						batchId,
-						destinationId: this.destinationId,
-						failedItemCount: failedChunks.length,
-						successCount,
-						totalItems: batch.length,
-						recommendation: 'Enable buffering for this destination or verify MQTT broker connectivity',
-					},
-				);
-			}
-		}
-
-	}
-
-	private async bufferBatch(batch: PublishBatchItem[]): Promise<void> {
-		if (this.isBuffering) {
-			this.agentLogger?.debugSync('bufferBatch() skipped — previous buffer write still in progress', {
-				component: LogComponents.agent,
-				destinationId: this.destinationId,
-				batchSize: batch.length,
-			});
-			return;
-		}
-		this.isBuffering = true;
-		const bufferId = Math.random().toString(36).substring(7);
-		const startTime = Date.now();
-
-		this.agentLogger?.debugSync('bufferBatch() entry', {
-			component: LogComponents.agent,
-			bufferId,
-			destinationId: this.destinationId,
-			batchSize: batch.length,
-			timestamp: new Date().toISOString(),
-		});
-
-		let bufferedCount = 0;
-		let bufferErrors = 0;
-
-		for (let i = 0; i < batch.length; i++) {
-			const item = batch[i];
-			try {
-				const destTopic = typeof item.options?.destinationTopic === 'string' && item.options.destinationTopic.trim().length > 0
-					? item.options.destinationTopic.trim()
-					: item.topic;
-				const payload = Buffer.isBuffer(item.payload) ? item.payload : Buffer.from(String(item.payload));
-				const payloadBytes = payload.length;
-
-				this.agentLogger?.debugSync('Buffering item', {
-					component: LogComponents.agent,
-					bufferId,
-					itemIndex: i,
-					totalItems: batch.length,
-					destinationId: this.destinationId,
-					topic: item.topic,
-					destTopic,
-					payloadBytes,
-					qos: item.options?.qos ?? 1,
-				});
-
-				const handleStart = Date.now();
-				await this.destBufferSync!.handlePublish(destTopic, payload, { qos: item.options?.qos ?? 1 });
-				const handleMs = Date.now() - handleStart;
-
-				this.agentLogger?.debugSync('Item buffered successfully', {
-					component: LogComponents.agent,
-					bufferId,
-					itemIndex: i,
-					destinationId: this.destinationId,
-					bufferHandleMs: handleMs,
-					payloadBytes,
-				});
-
-				bufferedCount++;
-			} catch (error) {
-				const errorMsg = error instanceof Error ? error.message : String(error);
-
-				this.agentLogger?.debugSync('Failed to buffer item', {
-					component: LogComponents.agent,
-					bufferId,
-					itemIndex: i,
-					destinationId: this.destinationId,
-					topic: item.topic,
-					error: errorMsg,
-					action: 'buffer_error',
-				});
-
-				bufferErrors++;
-			}
-		}
-
-		const elapsedMs = Date.now() - startTime;
-		this.agentLogger?.debugSync('bufferBatch() exit', {
-			component: LogComponents.agent,
-			bufferId,
-			destinationId: this.destinationId,
-			batchSize: batch.length,
-			bufferedCount,
-			bufferErrors,
-			totalTimeMs: elapsedMs,
-			averageTimePerItemMs: batch.length > 0 ? (elapsedMs / batch.length).toFixed(2) : 0,
-			timestamp: new Date().toISOString(),
-		});
-
-		if (bufferErrors > 0) {
-			throw new Error(`Failed to buffer ${bufferErrors}/${batch.length} items`);
-		}
-	}
-
-	private async enableDestinationBuffering(): Promise<void> {
-		if (this.destBufferSync) {
-			this.agentLogger?.debugSync('Destination buffering already enabled', {
-				component: LogComponents.agent,
-				destinationId: this.destinationId,
-			});
-			return;
-		}
-
-		const initStart = Date.now();
-		this.agentLogger?.debugSync('enableDestinationBuffering() - starting initialization', {
-			component: LogComponents.agent,
-			destinationId: this.destinationId,
-			timestamp: new Date().toISOString(),
-		});
-
-		try {
-			this.agentLogger?.infoSync('Enabling destination message buffering', {
-				component: LogComponents.agent,
-				destinationId: this.destinationId,
-			});
-			const proxy = new ExternalMqttFlushProxy(this.client as ExternalMqttClient);
-
-			this.agentLogger?.debugSync('Created ExternalMqttFlushProxy', {
-				component: LogComponents.agent,
-				destinationId: this.destinationId,
-				proxyType: 'ExternalMqttFlushProxy',
-			});
-
-			this.destBufferSync = new MessageBufferSync(proxy, this.agentLogger, {
-				scopeEndpointName: `ext-dest-${this.destinationId}`,
-				flushBatchSize: 100,
-				flushIntervalMs: 30000,
-				maxRetries: 3,
-				cleanupIntervalMs: 3600000,
-				maxBufferRecords: 5000,
-				dropPolicy: 'oldest',
-				flushTriggerThreshold: 500,
-				maxFlushPerCycle: 500,
-				bufferEvenWhenOnline: false,
-				enabled: true,
-			});
-
-			this.agentLogger?.debugSync('Created MessageBufferSync instance', {
-				component: LogComponents.agent,
-				destinationId: this.destinationId,
-				bufferConfig: {
-					scopeEndpointName: `ext-dest-${this.destinationId}`,
-					maxBufferRecords: 5000,
-					flushBatchSize: 100,
-					flushIntervalMs: 30000,
-				},
-			});
-
-			const startMs = Date.now();
-			await this.destBufferSync.start();
-			const startupMs = Date.now() - startMs;
-
-			const totalMs = Date.now() - initStart;
-			this.agentLogger?.debugSync('enableDestinationBuffering() - initialization complete', {
-				component: LogComponents.agent,
-				destinationId: this.destinationId,
-				bufferStartupMs: startupMs,
-				totalInitMs: totalMs,
-				timestamp: new Date().toISOString(),
-			});
-		} catch (error) {
-			const errorMsg = error instanceof Error ? error.message : String(error);
-			const totalMs = Date.now() - initStart;
-
-			this.agentLogger?.errorSync(
-				'Failed to enable destination buffering',
-				error instanceof Error ? error : new Error(String(error)),
-				{
-					component: LogComponents.agent,
-					destinationId: this.destinationId,
-					error: errorMsg,
-					totalInitMs: totalMs,
-				},
-			);
-
-			throw error;
+		// If every item failed, throw so the manager's buffer catches it
+		if (failureCount > 0 && successCount === 0) {
+			throw new Error(`MQTT batch publish failed: all ${failureCount} items failed`);
 		}
 	}
 
