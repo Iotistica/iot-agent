@@ -81,14 +81,27 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
     sh -s -- -y --default-toolchain stable --profile minimal
 ENV PATH="/root/.cargo/bin:${PATH}"
 
+# -- Cargo workspace context (shared by all Rust addon builds) --
+# Copy workspace root, shared crate, and ALL member Cargo.toml files so cargo
+# can resolve the workspace before any single member is built.
+COPY modules/Cargo.toml /app/modules/Cargo.toml
+COPY modules/ipc/core /app/modules/ipc/core
+COPY modules/publish/core /app/modules/publish/core
+COPY modules/ipc/Cargo.toml /app/modules/ipc/Cargo.toml
+COPY modules/adapters/opcua/Cargo.toml /app/modules/adapters/opcua/Cargo.toml
+COPY modules/publish/Cargo.toml /app/modules/publish/Cargo.toml
+COPY modules/publish/mqtt/Cargo.toml /app/modules/publish/mqtt/Cargo.toml
+RUN mkdir -p /app/modules/ipc/src /app/modules/adapters/opcua/src /app/modules/publish/src /app/modules/publish/mqtt/src && \
+    touch /app/modules/ipc/src/lib.rs /app/modules/adapters/opcua/src/lib.rs /app/modules/publish/src/lib.rs /app/modules/publish/mqtt/src/lib.rs
+
 # -- Build ipc addon --
 WORKDIR /app/modules/ipc
 
-COPY modules/ipc/Cargo.toml modules/ipc/Cargo.lock modules/ipc/build.rs ./
+COPY modules/ipc/Cargo.toml modules/ipc/build.rs ./
 COPY modules/ipc/src ./src
 COPY modules/ipc/package*.json ./
 RUN --mount=type=cache,target=/root/.cargo/registry \
-    --mount=type=cache,target=/app/modules/ipc/target \
+    --mount=type=cache,target=/app/modules/target \
     npm ci && \
     npm run build && \
     test -s ipc.node && strip --strip-unneeded ipc.node && \
@@ -97,11 +110,11 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
 # -- Build opcua addon --
 WORKDIR /app/modules/adapters/opcua
 
-COPY modules/adapters/opcua/Cargo.toml modules/adapters/opcua/Cargo.lock modules/adapters/opcua/build.rs ./
+COPY modules/adapters/opcua/Cargo.toml modules/adapters/opcua/build.rs ./
 COPY modules/adapters/opcua/src ./src
 COPY modules/adapters/opcua/package*.json ./
 RUN --mount=type=cache,target=/root/.cargo/registry \
-    --mount=type=cache,target=/app/modules/adapters/opcua/target \
+    --mount=type=cache,target=/app/modules/target \
     OPENSSL_STATIC=1 npm ci && \
     OPENSSL_STATIC=1 npm run build && \
     test -s opcua.node && strip --strip-unneeded opcua.node && \
@@ -110,15 +123,28 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
 # -- Build publish addon --
 WORKDIR /app/modules/publish
 
-COPY modules/publish/Cargo.toml modules/publish/Cargo.lock modules/publish/build.rs ./
+COPY modules/publish/Cargo.toml modules/publish/build.rs ./
 COPY modules/publish/src ./src
 COPY modules/publish/package*.json ./
 RUN --mount=type=cache,target=/root/.cargo/registry \
-    --mount=type=cache,target=/app/modules/publish/target \
+    --mount=type=cache,target=/app/modules/target \
     npm ci && \
     npm run build && \
     test -s publish.node && strip --strip-unneeded publish.node && \
     node -e "require('./publish.node')"
+
+# -- Build mqtt-publish addon (Rust MQTT engine) --
+WORKDIR /app/modules/publish/mqtt
+
+COPY modules/publish/mqtt/Cargo.toml modules/publish/mqtt/build.rs ./
+COPY modules/publish/mqtt/src ./src
+COPY modules/publish/mqtt/package*.json ./
+RUN --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/app/modules/target \
+    npm ci && \
+    npm run build && \
+    test -s mqtt-publish.node && strip --strip-unneeded mqtt-publish.node && \
+    node -e "require('./mqtt-publish.node')"
 
 # ---- Admin panel build stage ----
 FROM node:24-alpine AS admin-builder
@@ -201,6 +227,9 @@ COPY --from=rust-builder --chown=agentuser:agentgroup /app/modules/adapters/opcu
 
 # Copy publish formatter addon (Rust), with Node.js fallback for local development
 COPY --from=rust-builder --chown=agentuser:agentgroup /app/modules/publish/publish.node ./modules/publish/publish.node
+
+# Copy MQTT publish engine addon (Rust), with mqtt.js fallback
+COPY --from=rust-builder --chown=agentuser:agentgroup /app/modules/publish/mqtt/mqtt-publish.node ./modules/publish/mqtt/mqtt-publish.node
 
 # Copy update scripts and entrypoint
 COPY bin/*.sh /app/bin/

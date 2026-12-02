@@ -29,7 +29,8 @@ import { createIdentities, resolveEndpoints } from "../points/configured-point-r
 import { canonicalizeAddress } from "../points/canonical-address.js";
 import { resolveMqttConfiguredFields } from "../points/mqtt-configured-fields.js";
 import { isEventLoopHealthy, getEventLoopDelayMs } from "../system/memory.js";
-import { RustOpcuaSubscriber, isRustOpcuaAvailable } from "../core/rust-opcua-subscriber.js";
+import { loadOpcuaBinding, isRustOpcuaAvailable, type OpcuaNative } from "../core/opcua-native.js";
+import { explorerMetrics, monitoredReaders, ipcReaders } from "../publish/core/explorer-metrics.js";
 
 // Type-only import.
 import type { OPCUAAdapterConfig, OPCUADeviceConfig, OPCUADataPoint } from "./opcua/types.js";
@@ -258,7 +259,9 @@ export class AdapterManager extends EventEmitter {
 	private readonly mqttIdentityStates = new WeakMap<MqttAdapter, Map<string, MqttIdentityState>>();
 	private readonly mqttIdentityPending = new WeakMap<MqttAdapter, Set<string>>();
 	private readonly LAST_SEEN_THROTTLE_MS = 5000;
-	private rustOpcuaSubscribers: Map<string, RustOpcuaSubscriber> = new Map();
+	private rustOpcuaSubscribers: Map<string, OpcuaNative> = new Map();
+	private opcuaMetricsTimer: ReturnType<typeof setInterval> | null = null;
+	private opcuaLastReconnectCounts: Map<string, number> = new Map();
 	private circuitBreakerOpen = false;
 	private circuitBreakerDropped = 0;
 	private lastCircuitBreakerLogAt = 0;
@@ -1031,8 +1034,11 @@ export class AdapterManager extends EventEmitter {
 	/** Stop all running adapters and socket servers. */
 	async stop(): Promise<void> {
 		if (!this.running) return;
+		this.stopOpcuaMetrics();
 		for (const [name, subscriber] of this.rustOpcuaSubscribers) {
 			try {
+				monitoredReaders.delete(subscriber);
+				ipcReaders.delete(subscriber);
 				await subscriber.disconnect();
 				this.logger.debug(`[opcua-rust] Subscriber ${name} stopped`);
 			} catch (e) {
@@ -1167,10 +1173,14 @@ export class AdapterManager extends EventEmitter {
 			throw new Error("[opcua-rust] Native addon not found — OPCUA_ENGINE=rust but addon is missing");
 		}
 
+		this.stopOpcuaMetrics();
+
 		if (this.rustOpcuaSubscribers.size > 0) {
 			this.logger.info(`[opcua-rust] Cleaning up ${this.rustOpcuaSubscribers.size} existing subscriber(s) before restart`);
 			for (const [name, subscriber] of this.rustOpcuaSubscribers) {
 				try {
+					monitoredReaders.delete(subscriber);
+					ipcReaders.delete(subscriber);
 					await subscriber.disconnect();
 				} catch (e) {
 					this.logger.warn(`[opcua-rust] Error stopping stale subscriber ${name}: ${e}`);
@@ -1186,83 +1196,130 @@ export class AdapterManager extends EventEmitter {
 		}
 
 		const socket = await this.createSocketServer("opcua");
+		const binding = loadOpcuaBinding();
 
-		for (const device of dbDevices) {
-			const connection = this.normalizeOpcuaConnection(device.name, device.connection) as Record<string, any>;
-			const dataPoints = (device.data_points || []) as Array<Record<string, any>>;
+		// Create a batch sender pointer for Rust-to-Rust IPC
+		const nativeIpc = (socket as any).native;
+		const senderPtr: number = nativeIpc.createBatchSenderPtr();
 
-			if (dataPoints.length === 0) {
-				this.logger.info(`[opcua-rust] ${device.name}: no data points, skipping`);
-				continue;
-			}
+		try {
+			for (const device of dbDevices) {
+				const connection = this.normalizeOpcuaConnection(device.name, device.connection) as Record<string, any>;
+				const dataPoints = (device.data_points || []) as Array<Record<string, any>>;
 
-			const subscriber = new RustOpcuaSubscriber(
-				{
+				if (dataPoints.length === 0) {
+					this.logger.info(`[opcua-rust] ${device.name}: no data points, skipping`);
+					continue;
+				}
+
+				const subscriber = new binding.OpcuaSubscriber({
 					endpointUrl: connection.endpointUrl,
 					securityMode: connection.securityMode,
 					securityPolicy: connection.securityPolicy,
 					username: connection.username,
 					password: connection.password,
 					certificateTrustMode: connection.certificateTrustMode,
-				},
-				this.logger,
-			);
-			subscriber.setIpcServer(socket);
+				});
 
-			await subscriber.connect();
+				// Wire IPC sender (Rust-to-Rust — data bypasses JS entirely)
+				subscriber.setIpcSender(senderPtr);
 
-			const nodeConfigs = dataPoints.map((dp) => ({
-				nodeId: dp.nodeId as string,
-				deviceName: device.name,
-				metric: dp.name as string || dp.nodeId as string,
-				deviceId: undefined,
-				endpointUuid: device.uuid,
-				deviceUuid: undefined,
-				protocol: "opcua",
-				resolvedDisplayName: undefined,
-				deviceDisplayName: undefined,
-				sourceEndpointName: device.name,
-				pointUuid: undefined,
-				unit: dp.unit as string | undefined,
-				writable: dp.writable as boolean | undefined,
-				rawObjectName: undefined,
-				rawPointName: dp.name as string | undefined,
-				normalizationName: undefined,
-				normalizationDeviceName: undefined,
-			}));
+				await subscriber.connect();
 
-			const publishInterval = (device.connection as any)?.publishingInterval ?? (device as any).pollInterval ?? 1000;
-			const samplingInterval = (device.connection as any)?.samplingInterval ?? 500;
-			const deadbandTypeStr = (device.connection as any)?.deadbandType as string | undefined;
-			const deadbandType = deadbandTypeStr === 'absolute' ? 1 : deadbandTypeStr === 'percent' ? 2 : 0;
-			const deadbandValue = (device.connection as any)?.deadbandValue as number | undefined;
-			await subscriber.subscribe(nodeConfigs, publishInterval, samplingInterval, deadbandType, deadbandValue ?? 0);
+				const nodeConfigs = dataPoints.map((dp) => ({
+					nodeId: dp.nodeId as string,
+					deviceName: device.name,
+					metric: dp.name as string || dp.nodeId as string,
+					deviceId: undefined,
+					endpointUuid: device.uuid,
+					deviceUuid: undefined,
+					protocol: "opcua",
+					resolvedDisplayName: undefined,
+					deviceDisplayName: undefined,
+					sourceEndpointName: device.name,
+					pointUuid: undefined,
+					unit: dp.unit as string | undefined,
+					writable: dp.writable as boolean | undefined,
+					rawObjectName: undefined,
+					rawPointName: dp.name as string | undefined,
+					normalizationName: undefined,
+					normalizationDeviceName: undefined,
+				}));
 
-			this.rustOpcuaSubscribers.set(device.name, subscriber);
-			this.logger.info(
-				`[opcua-rust] ${device.name}: Rust subscriber active (${dataPoints.length} nodes)`,
-			);
+				const publishInterval = (device.connection as any)?.publishingInterval ?? (device as any).pollInterval ?? 1000;
+				const samplingInterval = (device.connection as any)?.samplingInterval ?? 500;
+				const deadbandTypeStr = (device.connection as any)?.deadbandType as string | undefined;
+				const deadbandType = deadbandTypeStr === 'absolute' ? 1 : deadbandTypeStr === 'percent' ? 2 : 0;
+				const deadbandValue = (device.connection as any)?.deadbandValue as number | undefined;
+				await subscriber.subscribe(nodeConfigs, publishInterval, samplingInterval, deadbandType, deadbandValue ?? 0);
+
+				// Register explorer metrics readers
+				monitoredReaders.set(subscriber, () => subscriber.isConnected() ? subscriber.getSubscribedCount() : 0);
+				ipcReaders.set(subscriber, () => ({ server: socket, stats: nativeIpc?.getStats?.() ?? "" }));
+
+				this.rustOpcuaSubscribers.set(device.name, subscriber);
+				this.logger.info(
+					`[opcua-rust] ${device.name}: Rust subscriber active (${dataPoints.length} nodes, direct IPC)`,
+				);
+			}
+		} finally {
+			// Release the sender pointer — each subscriber cloned it internally
+			nativeIpc.releaseBatchSenderPtr(senderPtr);
 		}
 
 		this.logger.info(
 			`[opcua-rust] Started ${this.rustOpcuaSubscribers.size} Rust OPC UA subscriber(s)`,
 		);
 
+		// Metrics sync + reconnect detection (5s interval)
 		const uuidMap = this.buildUuidMap(dbDevices);
+		const devicesByName = new Map(dbDevices.map(d => [d.name, d]));
+		this.opcuaLastReconnectCounts.clear();
+
+		this.opcuaMetricsTimer = setInterval(() => {
+			let totalIncoming = 0;
+			let totalRejected = 0;
+
+			for (const [name, sub] of this.rustOpcuaSubscribers) {
+				totalIncoming += sub.getIncomingReadings();
+				totalRejected += sub.getIpcRejectedReadings();
+
+				// Reconnect detection
+				const rc = sub.getReconnectCount();
+				const prev = this.opcuaLastReconnectCounts.get(name) ?? 0;
+				if (rc !== prev) {
+					this.opcuaLastReconnectCounts.set(name, rc);
+					const device = devicesByName.get(name);
+					if (device) {
+						this.logger.info(`[opcua-rust] ${name}: reconnect detected, refreshing namespace evidence`);
+						void this.collectRustOpcuaEvidence(device, sub, uuidMap);
+					}
+				}
+			}
+
+			explorerMetrics.incomingReadings = totalIncoming;
+			explorerMetrics.ipcRejectedReadings = totalRejected;
+			if (totalIncoming > 0) explorerMetrics.acquisitionSeen = true;
+		}, 5_000);
+
+		// Initial evidence collection
 		for (const device of dbDevices) {
 			const subscriber = this.rustOpcuaSubscribers.get(device.name);
 			if (!subscriber || !subscriber.isConnected()) continue;
-			subscriber.onReconnect(() => {
-				this.logger.info(`[opcua-rust] ${device.name}: reconnect detected, refreshing namespace evidence`);
-				void this.collectRustOpcuaEvidence(device, subscriber, uuidMap);
-			});
 			void this.collectRustOpcuaEvidence(device, subscriber, uuidMap);
+		}
+	}
+
+	private stopOpcuaMetrics(): void {
+		if (this.opcuaMetricsTimer) {
+			clearInterval(this.opcuaMetricsTimer);
+			this.opcuaMetricsTimer = null;
 		}
 	}
 
 	private async collectRustOpcuaEvidence(
 		dbDevice: Endpoint,
-		subscriber: RustOpcuaSubscriber,
+		subscriber: OpcuaNative,
 		uuidMap: Map<string, string>,
 	): Promise<void> {
 		try {
@@ -1708,6 +1765,8 @@ export class AdapterManager extends EventEmitter {
 			const subscriber = this.rustOpcuaSubscribers.get(endpointName);
 			if (subscriber) {
 				try {
+					monitoredReaders.delete(subscriber);
+					ipcReaders.delete(subscriber);
 					await subscriber.disconnect();
 					this.logger.info(`[removeEndpointLive] Disconnected Rust subscriber for ${endpointName}`);
 				} catch (err) {
@@ -1762,8 +1821,11 @@ export class AdapterManager extends EventEmitter {
 		}
 
 		if (normalizedProtocol === "opcua" && this.rustOpcuaSubscribers.size > 0) {
+			this.stopOpcuaMetrics();
 			for (const [name, subscriber] of this.rustOpcuaSubscribers) {
 				try {
+					monitoredReaders.delete(subscriber);
+					ipcReaders.delete(subscriber);
 					await subscriber.disconnect();
 					this.logger.debug(`[opcua-rust] Subscriber ${name} stopped for reload`);
 				} catch (e) {

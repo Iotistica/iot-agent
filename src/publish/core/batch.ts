@@ -1,5 +1,9 @@
 
 /**
+ * @deprecated Frame reassembly and batching replaced by NativeIpcConsumer
+ * (modules/ipc/src/consumer.rs). Kept as fallback when the native addon is
+ * not available. Remove once NativeIpcConsumer is proven stable in production.
+ *
  * Owns the raw socket read buffer (frame reassembly) and the parsed message
  * batch.  Emits:
  *   'flush'         — batch should be published immediately
@@ -16,6 +20,7 @@ export class MessageBatcher extends EventEmitter {
 
 	// Parsed-object batch (FIFO mode)
 	private _messages: any[] = [];
+	private _rawFrames: string[] = [];
 	private _totalBytes = 0;
 	private _firstMessageTime = Date.now();
 	private _totalReceived = 0;  // lifetime counter (never reset)
@@ -109,7 +114,7 @@ export class MessageBatcher extends EventEmitter {
 		this.parseFrames();
 	}
 
-	take(): { messages: any[]; totalBytes: number; messageCount: number } {
+	take(): { messages: any[]; totalBytes: number; messageCount: number; rawFrames?: string[] } {
 		if (this.compaction) {
 			const messages = Array.from(this._compacted.values());
 			if (this._messages.length > 0) messages.push(...this._messages);
@@ -117,18 +122,20 @@ export class MessageBatcher extends EventEmitter {
 			this._compacted.clear();
 			this._compactedBytes.clear();
 			this._messages = [];
+			this._rawFrames = [];
 			this._totalBytes = 0;
 			this._firstMessageTime = Date.now();
 			return snapshot;
 		}
-		const snapshot = { messages: this._messages, totalBytes: this._totalBytes, messageCount: this._messages.length };
+		const snapshot = { messages: this._messages, totalBytes: this._totalBytes, messageCount: this._messages.length, rawFrames: this._rawFrames };
 		this._messages = [];
+		this._rawFrames = [];
 		this._totalBytes = 0;
 		this._firstMessageTime = Date.now();
 		return snapshot;
 	}
 
-	takeUpTo(limit: number): { messages: any[]; totalBytes: number; messageCount: number } {
+	takeUpTo(limit: number): { messages: any[]; totalBytes: number; messageCount: number; rawFrames?: string[] } {
 		if (this.compaction) {
 			const totalCount = this._compacted.size + this._messages.length;
 			if (totalCount <= limit) return this.take();
@@ -150,14 +157,16 @@ export class MessageBatcher extends EventEmitter {
 		}
 		if (this._messages.length <= limit) return this.take();
 		const taken = this._messages.splice(0, limit);
+		const takenRaw = this._rawFrames.splice(0, limit);
 		const ratio = taken.length / (taken.length + this._messages.length);
 		const takenBytes = Math.round(this._totalBytes * ratio);
 		this._totalBytes -= takenBytes;
-		return { messages: taken, totalBytes: takenBytes, messageCount: taken.length };
+		return { messages: taken, totalBytes: takenBytes, messageCount: taken.length, rawFrames: takenRaw };
 	}
 
 	reset(): void {
 		this._messages.length = 0;
+		this._rawFrames.length = 0;
 		if (this.compaction) {
 			this._compacted.clear();
 			this._compactedBytes.clear();
@@ -310,6 +319,7 @@ export class MessageBatcher extends EventEmitter {
 
 		if (this._messages.length === 0) this._firstMessageTime = Date.now();
 		this._messages.push(parsed);
+		this._rawFrames.push(raw);
 		this._totalBytes += byteLen;
 		this._totalReceived++;
 		this.emit('message-added');
@@ -322,6 +332,7 @@ export class MessageBatcher extends EventEmitter {
 			const target = Math.floor(this.maxBacklog * 0.8);
 			const dropCount = this._messages.length - target;
 			const dropped = this._messages.splice(0, dropCount);
+			this._rawFrames.splice(0, dropCount);
 			const droppedBytes = dropped.reduce(
 				(sum, msg) => sum + (typeof msg === 'string' ? Buffer.byteLength(msg, 'utf8') : 250),
 				0,

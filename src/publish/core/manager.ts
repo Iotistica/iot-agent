@@ -11,6 +11,8 @@ import type { CompressorOptions, CompressionInfo } from './compress.js';
 import { compressionToOpts } from './compress.js';
 import { MessageBatcher } from './batch.js';
 import { SocketConnection } from './socket.js';
+import { createNativeIpcConsumer } from '../../core/rust-ipc-consumer.js';
+import type { NativeIpcConsumerInstance } from '../../core/rust-ipc-consumer.js';
 import { PublishStats } from './stats.js';
 import { explorerMetrics } from './explorer-metrics.js';
 import { HeartbeatManager } from './heartbeat.js';
@@ -39,6 +41,8 @@ import type { PointIdentity } from '../../points/index.js';
 import { MessageBufferSync } from './buffer.js';
 import type { IPublishClient as IBufferPublishClient } from './buffer.js';
 import type { AgentLogger } from '../../logging/agent-logger.js';
+import { RustMqttPublishPlugin } from '../plugins/rust-mqtt.js';
+import type { NativeMqttPublishEngine, SubscriptionConfig } from '../../core/rust-mqtt-engine.js';
 
 class PluginPublishAdapter implements IBufferPublishClient {
 	constructor(private readonly plugin: IPublishPlugin) {}
@@ -233,6 +237,7 @@ export class PublishManager extends EventEmitter {
 	private messageBufferModelPromise?: Promise<typeof import('../../db/models/buffer.model.js').MessageBufferModel>;
 	private readonly batcher: MessageBatcher;
 	private readonly connection: SocketConnection;
+	private consumer: NativeIpcConsumerInstance | null = null;
 	private readonly compressor: PayloadCompressor;
 	private readonly stats: PublishStats;
 	private readonly feed: AnomalyFeed;
@@ -289,6 +294,8 @@ export class PublishManager extends EventEmitter {
 	private destinationHealthTimer: NodeJS.Timeout | null = null;
 	private disconnectedSince = new Map<IPublishPlugin, number>();
 	private offlineBufferState = new Map<IPublishPlugin, { lastBufferedAt: number; currentTier: number }>();
+	private rustMqttEngine: NativeMqttPublishEngine | null = null;
+	private pendingRustSubscriptions: SubscriptionConfig[] = [];
 
 	// Phase 6-R1: Metrics baseline for queue health and backpressure analysis
 	private metricsReportingInterval: NodeJS.Timeout | null = null;
@@ -305,30 +312,32 @@ export class PublishManager extends EventEmitter {
 	private queueHealthCriticalLogged = false;
 	private lastQueueCheckMs = Date.now();
 
+	/** @deprecated Legacy SocketConnection handler — fallback only. */
 	private readonly onConnected = (): void => {
-		this.batcher.resetReadBuffer(); // NEW
-
+		this.batcher.resetReadBuffer();
 		if (this.needStop) return;
 		this.stats.recordConnected();
 		if (this.config.bufferTimeMs > 0) this.startBufferTimer();
 		this.emit('connected');
 	};
 
+	/** @deprecated Legacy SocketConnection handler — fallback only. */
 	private readonly onData = (buf: Buffer): void => {
 		if (this.needStop) return;
 		this.stats.data.bytesReceived += buf.length;
 		this.batcher.appendData(buf);
 	};
 
+	/** @deprecated Legacy SocketConnection handler — fallback only. */
 	private readonly onConnectionError = (err: Error): void => {
 		if (this.needStop) return;
 		this.stats.recordError(err.message);
 		this.emit('error', err);
 	};
 
+	/** @deprecated Legacy SocketConnection handler — fallback only. */
 	private readonly onDisconnected = (): void => {
-		this.batcher.resetReadBuffer(); // NEW
-
+		this.batcher.resetReadBuffer();
 		if (this.needStop) return;
 		if (this.batcher.messageCount > 0) {
 			this.publishBatch().catch((err) => {
@@ -341,10 +350,199 @@ export class PublishManager extends EventEmitter {
 		this.emit('disconnected');
 	};
 
+	/** @deprecated Legacy SocketConnection handler — fallback only. */
 	private readonly onReconnecting = (): void => {
 		if (this.needStop) return;
 		this.stats.data.reconnectAttempts++;
 	};
+
+	// ── Native IPC consumer callbacks ───────────────────────────────────
+
+	private onConsumerStateChange(state: 'connected' | 'disconnected' | 'reconnecting'): void {
+		if (this.needStop) return;
+		switch (state) {
+			case 'connected':
+				this.stats.recordConnected();
+				this.emit('connected');
+				break;
+			case 'disconnected':
+				this.emit('disconnected');
+				break;
+			case 'reconnecting':
+				this.stats.data.reconnectAttempts++;
+				break;
+		}
+	}
+
+	private onConsumerBatch(messagesJson: Buffer, messageCount: number, totalBytes: number): void {
+		if (this.needStop) return;
+		this.stats.data.bytesReceived += totalBytes;
+		this.stats.data.messagesReceived += messageCount;
+		this.publishConsumerBatch(messagesJson, messageCount, totalBytes).catch((err) => {
+			this.logger?.error('Consumer batch publish failed', err instanceof Error ? err : new Error(String(err)));
+		});
+	}
+
+	private onConsumerControl(controlJson: Buffer): void {
+		if (this.needStop) return;
+		try {
+			const parsed = JSON.parse(controlJson.toString('utf8'));
+			if (!parsed || typeof parsed !== 'object' || !parsed.__control) return;
+
+			this.logger?.debug(`[SCHEMA_DECLARE_DIAG] consumer routing control frame: ${parsed.__control}`);
+
+			if (parsed.__control === 'device-schema') {
+				if (typeof parsed?.deviceName !== 'string' || !Array.isArray(parsed?.fields)) {
+					this.logger?.debug(`[SCHEMA_DECLARE_DIAG] consumer dropped malformed device-schema payload for endpoint '${this.endpointName}'`);
+					return;
+				}
+				try {
+					this.schemaDriftDetector?.declareDeviceSchema(parsed.deviceName, parsed.fields);
+				} catch (err) {
+					this.logger?.warn('Schema declaration failed', err, { source: this.endpointName });
+				}
+			}
+		} catch {
+			// Malformed control frame — ignore
+		}
+	}
+
+	private async publishConsumerBatch(
+		messagesJson: Buffer,
+		messageCount: number,
+		totalBytes: number,
+	): Promise<void> {
+		if (this.needStop) return;
+		if (this.publishing) {
+			this.logger?.debug('Consumer batch skipped: previous cycle still running', {
+				pendingCount: messageCount,
+				elapsedMs: this.publishingStartedAt > 0 ? Date.now() - this.publishingStartedAt : 0,
+			});
+			return;
+		}
+		if (this.bindings.length === 0) return;
+
+		this.publishing = true;
+		this.publishingStartedAt = Date.now();
+		this.publishCycleStartMs = Date.now();
+
+		try {
+			const name = this.config.name || 'unknown';
+			let topic: string;
+			try {
+				topic = agentTopic(this.deviceUuid, 'endpoints', this.config.mqttTopic);
+			} catch {
+				topic = `local/${this.deviceUuid}/${this.config.mqttTopic || 'data'}`;
+			}
+
+			let messages: ProtocolMessage[];
+			try {
+				messages = JSON.parse(messagesJson.toString('utf8'));
+			} catch (err) {
+				this.logger?.error('Failed to parse consumer batch JSON', err instanceof Error ? err : undefined, { source: name });
+				return;
+			}
+
+			let messagesModified = false;
+			const phaseStart = performance.now();
+			const phaseMs: Record<string, number> = {};
+
+			if (this.liveDataInterceptor) {
+				try {
+					const intercepted = await this.liveDataInterceptor(messages, name);
+					if (Array.isArray(intercepted)) {
+						if (intercepted !== messages) messagesModified = true;
+						messages = intercepted;
+					}
+				} catch (err) {
+					this.logger?.warn('Live data interceptor failed', err, { source: name });
+				}
+			}
+			phaseMs.interceptorMs = performance.now() - phaseStart;
+
+			const qualityStart = performance.now();
+			const tagRecords = this.collectTagRecords(messages);
+			const readingCount = tagRecords.length;
+			for (const reading of tagRecords) {
+				activityMonitor.recordQualitySample(typeof reading?.quality === 'string' ? reading.quality : undefined);
+			}
+			phaseMs.qualitySampleMs = performance.now() - qualityStart;
+
+			const driftStart = performance.now();
+			if (this.schemaDriftDetector) {
+				const driftMessages = this.projectMessagesForSchemaDrift(messages);
+				for (const msg of driftMessages) this.driftAccumulator.push(msg);
+				if (this.driftAccumulator.length > DRIFT_ACCUMULATOR_MAX_MESSAGES) {
+					this.driftAccumulator = this.driftAccumulator.slice(-DRIFT_ACCUMULATOR_MAX_MESSAGES);
+				}
+				const nowMs = Date.now();
+				if (nowMs - this.driftWindowStartedAt >= DRIFT_OBSERVE_WINDOW_MS) {
+					try {
+						this.schemaDriftDetector.observe(this.driftAccumulator);
+					} catch (err) {
+						this.logger?.warn('Schema drift detector failed', err, { source: name });
+					}
+					this.driftAccumulator = [];
+					this.driftWindowStartedAt = nowMs;
+				}
+			}
+			phaseMs.driftMs = performance.now() - driftStart;
+
+			const anomalyStart = performance.now();
+			const enriched = this.processAnomaly(messages, name);
+			if (enriched !== messages) messagesModified = true;
+			phaseMs.anomalyMs = performance.now() - anomalyStart;
+			if (this.needStop) return;
+
+			const buildStart = performance.now();
+			const { data, baselineSize, msgId, jsonString, jsonBytes } = this.buildPayload(name, enriched, this.payloadFormat);
+			phaseMs.buildPayloadMs = performance.now() - buildStart;
+			if (this.needStop) return;
+
+			const hasExternalBindings = this.bindings.some((b) => b.publisher.type !== 'iotistica');
+			if (!this.isConnected() && !hasExternalBindings) {
+				await this.publishOffline(topic, data, msgId, messageCount, jsonString, jsonBytes);
+				return;
+			}
+
+			// For MQTT: pass the original raw Buffer directly when messages weren't modified
+			const rawFrames = messagesModified ? undefined : [messagesJson.toString('utf8').slice(1, -1)];
+			const onlineStart = performance.now();
+			const onlinePhases = await this.publishOnline(topic, data, msgId, baselineSize, messageCount, totalBytes, enriched, name, jsonString, jsonBytes, readingCount, rawFrames, messagesModified);
+			phaseMs.publishOnlineMs = performance.now() - onlineStart;
+
+			this.logger?.debug('[Publish] consumer cycle', {
+				component: LogComponents.devicePublish,
+				endpoint: name,
+				messages: messageCount,
+				batchMB: +(totalBytes / (1024 * 1024)).toFixed(2),
+				destinations: this.bindings.length,
+				...(onlinePhases ? { persistMs: onlinePhases.persistMs, compressMs: onlinePhases.compressMs, routeMs: onlinePhases.routeMs } : {}),
+				totalMs: +(performance.now() - phaseStart).toFixed(1),
+			});
+		} finally {
+			this.publishing = false;
+			this.publishingStartedAt = 0;
+		}
+	}
+
+	private datasetFlushTimer: NodeJS.Timeout | null = null;
+
+	private startDatasetFlushTimer(): void {
+		if (this.needStop) return;
+		this.clearDatasetFlushTimer();
+		this.datasetFlushTimer = setInterval(() => {
+			if (this.needStop) return;
+			this.flushPendingDatasetAccumulators();
+		}, this.config.bufferTimeMs);
+	}
+
+	private clearDatasetFlushTimer(): void {
+		if (this.datasetFlushTimer) {
+			clearInterval(this.datasetFlushTimer);
+			this.datasetFlushTimer = null;
+		}
+	}
 
 	constructor(
     private readonly config: DeviceConfig,
@@ -523,6 +721,10 @@ export class PublishManager extends EventEmitter {
 		this.sharedDatasetAccumulators = map;
 	}
 
+	public setRustMqttEngine(engine: NativeMqttPublishEngine | null): void {
+		this.rustMqttEngine = engine;
+	}
+
 	async start(): Promise<void> {
 		const name = this.config.name || 'unknown';
 		if (!this.config.enabled) {
@@ -579,20 +781,63 @@ export class PublishManager extends EventEmitter {
 			});
 		}
 
-		this.attachConnectionHandlers();
+		// Try native Rust IPC consumer; fall back to JS SocketConnection
+		let useNativeConsumer = false;
+		try {
+			this.consumer = createNativeIpcConsumer();
+			useNativeConsumer = true;
+		} catch {
+			this.logger?.info('Native IPC consumer not available, using JS SocketConnection', { source: this.endpointName });
+		}
+
+		if (useNativeConsumer && this.consumer) {
+			this.consumer.start(
+				{
+					endpointName: this.config.name || 'unknown',
+					socketAddr: this.config.addr,
+					delimiter: this.config.eomDelimiter,
+					protocol: this.protocol,
+					bufferTimeMs: this.config.bufferTimeMs ?? 0,
+					bufferSize: this.config.bufferSize ?? 0,
+					maxMessagesPerFlush: MAX_MESSAGES_PER_CYCLE,
+					maxBatchBytes: MAX_BATCH_BYTES,
+					maxBacklog: MAX_BACKLOG_MESSAGES,
+					bufferCapacity: this.config.bufferCapacity,
+				},
+				(messagesJson: Buffer, messageCount: number, totalBytes: number) => {
+					this.onConsumerBatch(messagesJson, messageCount, totalBytes);
+				},
+				(controlJson: Buffer) => {
+					this.onConsumerControl(controlJson);
+				},
+				(state: string) => {
+					this.onConsumerStateChange(state as 'connected' | 'disconnected' | 'reconnecting');
+				},
+			);
+		} else {
+			this.attachConnectionHandlers();
+		}
 
 		if (this.config.mqttHeartbeatTopic) {
 			this.heartbeat = new HeartbeatManager(this.config, this.mqttConnection, this.deviceUuid, this.logger);
 			this.heartbeat.start(
-				() => this.connection.state,
+				() => this.consumer ? this.consumer.state as DeviceState : this.connection.state,
 				() => this.getStats(),
 			);
 		}
 
 		this.clearBufferTimer();
-		if (this.config.bufferTimeMs > 0) this.startBufferTimer();
+		// When native consumer is active it owns the data flush timer internally;
+		// the JS buffer timer only needs to run for dataset accumulator flushes.
+		if (this.consumer) {
+			if (this.config.bufferTimeMs > 0) this.startDatasetFlushTimer();
+		} else {
+			if (this.config.bufferTimeMs > 0) this.startBufferTimer();
+		}
 		this.startDestinationHealthMonitor();
-		this.connection.connect();
+		if (!this.consumer) {
+			this.connection.connect();
+		}
 	}
 
 	async stop(): Promise<void> {
@@ -602,11 +847,18 @@ export class PublishManager extends EventEmitter {
 
 		this.heartbeat?.stop();
 		this.clearBufferTimer();
+		this.clearDatasetFlushTimer();
 		this.stopDestinationHealthMonitor();
 		this.stopMetricsReporting();
 		this.stopQueueHealthMonitoring();
-		this.detachConnectionHandlers();
-		this.connection.disconnect();
+
+		if (this.consumer) {
+			this.consumer.stop();
+			this.consumer = null;
+		} else {
+			this.detachConnectionHandlers();
+			this.connection.disconnect();
+		}
 
 		if (this.batcher.messageCount > 0) await this.publishBatch();
 
@@ -789,6 +1041,7 @@ export class PublishManager extends EventEmitter {
 
 	// --------------------------------------------------------------------------
 
+	/** @deprecated Legacy batcher-drain publish path — fallback only when NativeIpcConsumer is not available. */
 	private async publishBatch(): Promise<void> {
 		if (this.needStop) return;
 		if (this.batcher.messageCount === 0) return;
@@ -842,6 +1095,8 @@ export class PublishManager extends EventEmitter {
 			const messageCount = batch.messageCount;
 			const batchBytes = batch.totalBytes;
 			let messages = batch.messages as ProtocolMessage[];
+			const rawFrames = batch.rawFrames;
+			let messagesModified = false;
 			const phaseStart = performance.now();
 			const phaseMs: Record<string, number> = {};
 
@@ -849,6 +1104,7 @@ export class PublishManager extends EventEmitter {
 				try {
 					const intercepted = await this.liveDataInterceptor(messages, name);
 					if (Array.isArray(intercepted)) {
+						if (intercepted !== messages) messagesModified = true;
 						messages = intercepted;
 					}
 				} catch (err) {
@@ -893,6 +1149,7 @@ export class PublishManager extends EventEmitter {
 
 			const anomalyStart = performance.now();
 			const enriched = this.processAnomaly(messages, name);
+			if (enriched !== messages) messagesModified = true;
 			phaseMs.anomalyMs = performance.now() - anomalyStart;
 			if (this.needStop) return;
 
@@ -908,7 +1165,7 @@ export class PublishManager extends EventEmitter {
 			}
 
 			const onlineStart = performance.now();
-			const onlinePhases = await this.publishOnline(topic, data, msgId, baselineSize, messageCount, batchBytes, enriched, name, jsonString, jsonBytes, readingCount);
+			const onlinePhases = await this.publishOnline(topic, data, msgId, baselineSize, messageCount, batchBytes, enriched, name, jsonString, jsonBytes, readingCount, rawFrames, messagesModified);
 			phaseMs.publishOnlineMs = performance.now() - onlineStart;
 
 			this.logger?.debug('[Publish] cycle', {
@@ -1984,6 +2241,8 @@ export class PublishManager extends EventEmitter {
 		jsonString: string,
 		jsonBytes: number,
 		readingCount?: number,
+		rawFrames?: string[],
+		messagesModified?: boolean,
 	): Promise<{ persistMs: number; compressMs: number; routeMs: number } | undefined> {
 		if (this.needStop) return undefined;
 		let bufferedRecordId: number | undefined;
@@ -2056,7 +2315,7 @@ export class PublishManager extends EventEmitter {
 			const compressCacheMs = performance.now() - compressStart;
 
 			const routeStart = performance.now();
-			const routed = await this.routePublishBatch(topic, compressedPayloadCache, compressionInfoCache, endpointName, enriched);
+			const routed = await this.routePublishBatch(topic, compressedPayloadCache, compressionInfoCache, endpointName, enriched, rawFrames, messagesModified);
 			const routeMs = performance.now() - routeStart;
 			const onlinePhases = { persistMs: +persistMs.toFixed(1), compressMs: +compressCacheMs.toFixed(1), routeMs: +routeMs.toFixed(1) };
 			publishConfirmed = true;
@@ -2226,6 +2485,7 @@ export class PublishManager extends EventEmitter {
 		return this.messageBufferModelPromise;
 	}
 
+	/** @deprecated Legacy timer — fallback only. Consumer path uses startDatasetFlushTimer(). */
 	private startBufferTimer(): void {
 		if (this.needStop) return;
 		this.clearBufferTimer();
@@ -2387,6 +2647,7 @@ export class PublishManager extends EventEmitter {
 		}
 	}
 
+	/** @deprecated Legacy SocketConnection wiring — fallback only. */
 	private attachConnectionHandlers(): void {
 		if (this.connectionHandlersAttached) return;
 		this.connection.on('connected', this.onConnected);
@@ -2397,6 +2658,7 @@ export class PublishManager extends EventEmitter {
 		this.connectionHandlersAttached = true;
 	}
 
+	/** @deprecated Legacy SocketConnection wiring — fallback only. */
 	private detachConnectionHandlers(): void {
 		if (!this.connectionHandlersAttached) return;
 		this.connection.off('connected', this.onConnected);
@@ -2504,14 +2766,18 @@ export class PublishManager extends EventEmitter {
 		compressionInfoCache: Map<string, CompressionInfo>,
 		endpointName: string,
 		messages: ProtocolMessage[],
+		rawFrames?: string[],
+		messagesModified?: boolean,
 	): Promise<boolean> {
 		if (this.bindings.length === 0) {
 			throw new Error('No publish destinations configured');
 		}
 
 		const routeStats = { resolvedDestinations: 0 };
+		this.pendingRustSubscriptions = [];
 		const entries = await this.collectRouteEntries(sourceTopic, compressedPayloadCache, compressionInfoCache, endpointName, messages, routeStats);
-		if (entries.length === 0) {
+		const hasRustWork = this.pendingRustSubscriptions.length > 0;
+		if (entries.length === 0 && !hasRustWork) {
 			this.logger?.debug('[Publish] routePublishBatch: no route entries', {
 				component: LogComponents.devicePublish,
 				endpointName,
@@ -2519,13 +2785,41 @@ export class PublishManager extends EventEmitter {
 				resolvedDestinations: routeStats.resolvedDestinations,
 				cacheKeys: [...compressedPayloadCache.keys()],
 			});
-			// Bindings that resolved a destination but had nothing to send (source filters,
-			// dataset windowing, throttling) are not a failure.
 			if (routeStats.resolvedDestinations > 0) {
 				return false;
 			}
 			throw new Error('No valid publish destinations configured (missing route_json.topic)');
 		}
+
+		// ── Rust processAndPublish: single call for all MQTT subscriptions ──
+		if (hasRustWork && this.rustMqttEngine) {
+			try {
+				const jsonBuf = rawFrames && !messagesModified
+					? Buffer.from('[' + rawFrames.join(',') + ']')
+					: Buffer.from(JSON.stringify(messages));
+				const result = await this.rustMqttEngine.processAndPublish(
+					jsonBuf, endpointName, this.pendingRustSubscriptions,
+				);
+				for (const sub of result.subscriptions) {
+					if (sub.readingsPublished > 0) {
+						explorerMetrics.mqttKnownLiveReadings += sub.readingsPublished;
+						explorerMetrics.mqttKnownLiveMessages += sub.publishedChunks;
+					}
+					if (sub.failedChunks > 0) {
+						explorerMetrics.mqttFailedMessages += sub.failedChunks;
+					}
+				}
+			} catch (err) {
+				this.logger?.error('[Publish] Rust processAndPublish failed', err instanceof Error ? err : undefined, {
+					component: LogComponents.devicePublish,
+					endpointName,
+					subscriptionCount: this.pendingRustSubscriptions.length,
+				});
+			}
+			this.pendingRustSubscriptions = [];
+		}
+
+		if (entries.length === 0) return true;
 
 		// Build plugin→destinationId lookup for buffer routing
 		const pluginToDestId = new Map<IPublishPlugin, number>();
@@ -2650,6 +2944,104 @@ export class PublishManager extends EventEmitter {
 				filterBadQuality = true;
 			}
 			const subscriptionCompression = (binding.subscription.compression ?? null);
+
+			// ── Rust processAndPublish fast path ──
+			// Skip expensive JS formatting for Rust MQTT bindings: collect subscription
+			// configs and let one Rust call handle format → chunk → compress → publish.
+			if (
+				this.rustMqttEngine &&
+				binding.plugin instanceof RustMqttPublishPlugin &&
+				!binding.datasetPointKeys &&
+				binding.publisher.type !== 'noop' &&
+				subscriptionCompression !== 'msgpack' &&
+				subscriptionCompression !== 'msgpack+deflate'
+			) {
+				// Activity monitor recording — per-point, cheap, stays in JS
+				if (binding.publisher.id !== undefined) {
+					const records = this.collectTagRecords(routedMessages);
+					const byPoint = new Map<string, { metric: string; sourceName: string; record: ProtocolMessage }>();
+					for (const record of records) {
+						const metric = this.resolveRecordMetric(record);
+						const sourceName = this.readExternalNodeCandidate(record) ?? endpointName;
+						byPoint.set(JSON.stringify([sourceName, metric]), { metric, sourceName, record });
+					}
+					for (const [, { metric, sourceName, record }] of byPoint) {
+						const pointIdentityFields = this.readPointIdentity(record);
+						const rulesVersion = (record?.pointIdentity as PointIdentity | undefined)?.rulesVersion;
+						const rawObjectName = typeof record?.rawObjectName === 'string' ? record.rawObjectName : undefined;
+						const rawPointName = typeof record?.rawPointName === 'string' ? record.rawPointName : undefined;
+
+						const params = {
+							subscriptionId: binding.subscription.id ?? null,
+							destinationId: binding.publisher.id,
+							destinationName: binding.publisher.name,
+							destinationType: binding.publisher.type,
+							protocol: this.protocol,
+							endpointName: sourceName,
+							sourceEndpointUuid: typeof record.endpoint_uuid === 'string' ? record.endpoint_uuid : undefined,
+							deviceUuid: typeof record.device_uuid === 'string' ? record.device_uuid : undefined,
+							deviceDisplayName: typeof record.deviceDisplayName === 'string' ? record.deviceDisplayName : undefined,
+							pointUuid: typeof record.pointUuid === 'string' ? record.pointUuid : undefined,
+							metric,
+							value: record?.value ?? record?.rawValue ?? null,
+							unit: typeof record?.unit === 'string' ? record.unit : undefined,
+							quality: typeof record?.quality === 'string' ? record.quality : undefined,
+							pointCount: records.length,
+							...pointIdentityFields,
+							...(rulesVersion && { rulesVersion }),
+							...(rawObjectName && { rawObjectName }),
+							...(rawPointName && { rawPointName }),
+						};
+
+						const eventKey = `${this.protocol}\0${sourceName}\0${metric}`;
+						if (eventRecordedPoints.has(eventKey)) {
+							activityMonitor.recordSubscriptionOnly(params);
+						} else {
+							activityMonitor.record(params);
+							eventRecordedPoints.add(eventKey);
+						}
+					}
+				}
+
+				const externalGroupName = this.normalizeExternalGroupName(endpointName);
+				const tagRecords = this.collectTagRecords(routedMessages);
+				const externalNodeName = this.resolveExternalNodeName(externalGroupName, routedMessages, tagRecords);
+				const useDeflate = subscriptionCompression === 'json+deflate';
+				const msgId = this.mqttConnection.getMessageIdGenerator?.()?.generate()
+					?? `${this.deviceUuid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+				const context = this.buildContextBlock();
+
+				this.pendingRustSubscriptions.push({
+					subscriptionId: binding.subscription.id ?? 0,
+					destinationId: binding.publisher.id ?? 0,
+					destinationTopic: destinationTopic,
+					payloadFormat,
+					filterBadQuality,
+					compress: useDeflate,
+					compressionLevel: 3,
+					maxReadingsPerChunk: typeof route?.maxPointsPerMessage === 'number' && route.maxPointsPerMessage > 0
+						? route.maxPointsPerMessage : 1000,
+					maxPacketSizeBytes: this.getMaxPayloadSizeBytes(binding.publisher),
+					qos: 1,
+					sourceFilterMode: route?.sourceFilterMode,
+					includeSources: undefined,
+					includeDevices: route?.includeDevices,
+					excludeDevices: route?.excludeDevices,
+					includeMetrics: route?.includeMetrics,
+					excludeMetrics: route?.excludeMetrics,
+					minIntervalMs: typeof route?.minIntervalMs === 'number' && route.minIntervalMs > 0 ? route.minIntervalMs : undefined,
+					externalNodeName,
+					externalGroupName,
+					timestampMs: Date.now(),
+					protocol: payloadFormat === 'custom' ? this.protocol : undefined,
+					msgId: payloadFormat === 'custom' ? msgId : undefined,
+					mlSchema: 'iotistica.ml.v1',
+					contextJson: context ? JSON.stringify(context) : undefined,
+					datasetJson: undefined,
+				});
+
+				continue;
+			}
 
 			// Dataset-linked subscriptions use windowed aggregation: accumulate matching
 			// readings across buffer ticks, then flush all features as one combined

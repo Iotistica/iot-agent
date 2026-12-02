@@ -12,6 +12,12 @@ services:
       - /app/data/sockets:/app/data/sockets
     cpus: "1.0"
     mem_limit: 2560m
+    logging:
+      driver: "local"
+      options:
+        max-size: "20m"
+        max-file: "3"
+        compress: "true"
     command: ["node", "--max-old-space-size=2560", "--expose-gc", "--inspect=0.0.0.0:9229", "dist/app.js"]
     environment:
       STANDALONE: "true"

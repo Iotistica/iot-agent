@@ -1,7 +1,4 @@
 use napi::bindgen_prelude::*;
-use napi::threadsafe_function::{
-    ErrorStrategy, ThreadsafeFunction, ThreadsafeFunctionCallMode,
-};
 use napi_derive::napi;
 
 use opcua::client::prelude::*;
@@ -82,6 +79,9 @@ struct Stats {
     started_at: parking_lot::Mutex<Option<Instant>>,
     reconnect_count: AtomicU64,
     reconnect_failures: AtomicU64,
+    incoming_readings: AtomicU64,
+    ipc_rejected_readings: AtomicU64,
+    ipc_forward_errors: AtomicU64,
 }
 
 impl Stats {
@@ -98,6 +98,9 @@ impl Stats {
             started_at: parking_lot::Mutex::new(None),
             reconnect_count: AtomicU64::new(0),
             reconnect_failures: AtomicU64::new(0),
+            incoming_readings: AtomicU64::new(0),
+            ipc_rejected_readings: AtomicU64::new(0),
+            ipc_forward_errors: AtomicU64::new(0),
         }
     }
 }
@@ -321,7 +324,7 @@ struct SubscribeParams {
     sampling_interval_ms: f64,
     deadband_type: u32,
     deadband_value: f64,
-    on_data: Arc<ThreadsafeFunction<Buffer, ErrorStrategy::Fatal>>,
+    ipc_sender: Arc<ipc_core::BatchSender>,
 }
 
 struct SubscriberInner {
@@ -332,6 +335,7 @@ struct SubscriberInner {
     node_configs: parking_lot::Mutex<Vec<NodeConfig>>,
     node_id_to_index: parking_lot::Mutex<HashMap<u32, usize>>,
     subscribe_params: parking_lot::Mutex<Option<SubscribeParams>>,
+    ipc_sender: parking_lot::Mutex<Option<Arc<ipc_core::BatchSender>>>,
     watchdog_stop: AtomicBool,
 }
 
@@ -437,8 +441,13 @@ fn do_teardown(inner: &SubscriberInner) {
     }
     let session = inner.session.lock().take();
     if let Some(session) = session {
-        let s = session.write();
-        s.disconnect();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let s = session.write();
+            s.disconnect();
+        }));
+        if result.is_err() {
+            eprintln!("[opcua-rust] Session::disconnect() panicked (channel already torn down) — suppressed");
+        }
     }
     inner.stats.connected.store(false, Ordering::Relaxed);
     inner.node_id_to_index.lock().clear();
@@ -456,7 +465,7 @@ fn do_subscribe_arc(inner_arc: &Arc<SubscriberInner>) -> std::result::Result<(),
                 sampling_interval_ms: p.sampling_interval_ms,
                 deadband_type: p.deadband_type,
                 deadband_value: p.deadband_value,
-                on_data: p.on_data.clone(),
+                ipc_sender: p.ipc_sender.clone(),
             },
             None => return Err("No subscribe params stored".into()),
         }
@@ -472,7 +481,7 @@ fn do_subscribe_arc(inner_arc: &Arc<SubscriberInner>) -> std::result::Result<(),
     let sampling_interval_ms = params.sampling_interval_ms;
     let deadband_type = params.deadband_type;
     let deadband_value = params.deadband_value;
-    let on_data = &params.on_data;
+    let ipc_sender = &params.ipc_sender;
     let node_count = nodes.len();
 
     // Phase 1: Pre-validate nodes via batch Read
@@ -601,7 +610,7 @@ fn do_subscribe_arc(inner_arc: &Arc<SubscriberInner>) -> std::result::Result<(),
                 true,
                 {
                     let cb_inner = inner_arc.clone();
-                    let on_data = on_data.clone();
+                    let ipc_sender = ipc_sender.clone();
                     DataChangeCallback::new(move |items| {
                         let configs = cb_inner.node_configs.lock();
                         let id_map = cb_inner.node_id_to_index.lock();
@@ -653,6 +662,7 @@ fn do_subscribe_arc(inner_arc: &Arc<SubscriberInner>) -> std::result::Result<(),
                         ) {
                             Some(batch) => {
                                 let len = batch.len() as u64;
+                                let count = changes.len() as u64;
                                 let prev_batches = cb_inner.stats.batches_sent.fetch_add(
                                     1,
                                     Ordering::Relaxed,
@@ -661,17 +671,29 @@ fn do_subscribe_arc(inner_arc: &Arc<SubscriberInner>) -> std::result::Result<(),
                                     len,
                                     Ordering::Relaxed,
                                 );
+                                cb_inner.stats.incoming_readings.fetch_add(
+                                    count,
+                                    Ordering::Relaxed,
+                                );
                                 if prev_batches == 0 {
                                     eprintln!(
                                         "[opcua-rust] First batch encoded: {} readings, {} bytes (wire format v2: mask+ts+dn+optA+metric+typedVal+unit?+q+optB)",
                                         changes.len(), len
                                     );
                                 }
-                                let buffer = Buffer::from(batch);
-                                on_data.call(
-                                    buffer,
-                                    ThreadsafeFunctionCallMode::NonBlocking,
-                                );
+                                if !ipc_sender.send_batch(batch) {
+                                    cb_inner.stats.ipc_rejected_readings.fetch_add(
+                                        count,
+                                        Ordering::Relaxed,
+                                    );
+                                    let errs = cb_inner.stats.ipc_forward_errors.fetch_add(1, Ordering::Relaxed) + 1;
+                                    if errs == 1 || errs % 100 == 0 {
+                                        eprintln!(
+                                            "[opcua-rust] IPC backpressure — batch dropped ({} bytes, errors={})",
+                                            len, errs,
+                                        );
+                                    }
+                                }
                             }
                             None => {
                                 cb_inner.stats.encode_errors.fetch_add(
@@ -994,6 +1016,7 @@ impl OpcuaSubscriber {
                 node_configs: parking_lot::Mutex::new(Vec::new()),
                 node_id_to_index: parking_lot::Mutex::new(HashMap::new()),
                 subscribe_params: parking_lot::Mutex::new(None),
+                ipc_sender: parking_lot::Mutex::new(None),
                 watchdog_stop: AtomicBool::new(false),
             }),
         }
@@ -1011,20 +1034,31 @@ impl OpcuaSubscriber {
         .map_err(|e| Error::from_reason(format!("Connect task panicked: {e}")))?
     }
 
+    /// Accept a raw pointer to an ipc_core::BatchSender (created by NativeIpcServer.createBatchSenderPtr).
+    /// The sender is cloned internally — the caller may release the original pointer after this call.
+    #[napi]
+    pub fn set_ipc_sender(&self, ptr: i64) {
+        assert!(ptr != 0, "null batch sender pointer");
+        let sender: &ipc_core::BatchSender = unsafe { &*(ptr as *const ipc_core::BatchSender) };
+        *self.inner.ipc_sender.lock() = Some(Arc::new(sender.clone()));
+        eprintln!("[opcua-rust] IPC sender wired (direct Rust-to-Rust path)");
+    }
+
     #[napi]
     pub async fn subscribe(
         &self,
         nodes: Vec<NodeConfig>,
         publishing_interval_ms: f64,
         sampling_interval_ms: f64,
-        on_data: ThreadsafeFunction<Buffer, ErrorStrategy::Fatal>,
         deadband_type: Option<u32>,
         deadband_value: Option<f64>,
     ) -> Result<()> {
         let inner = self.inner.clone();
-        let on_data = Arc::new(on_data);
         let db_type = deadband_type.unwrap_or(0);
         let db_value = deadband_value.unwrap_or(0.0);
+
+        let ipc_sender = inner.ipc_sender.lock().clone()
+            .ok_or_else(|| Error::from_reason("IPC sender not set — call setIpcSender() before subscribe()"))?;
 
         if db_type > 0 {
             eprintln!(
@@ -1043,7 +1077,7 @@ impl OpcuaSubscriber {
                 sampling_interval_ms,
                 deadband_type: db_type,
                 deadband_value: db_value,
-                on_data: on_data.clone(),
+                ipc_sender,
             });
         }
 
@@ -1190,5 +1224,30 @@ impl OpcuaSubscriber {
     #[napi]
     pub fn get_reconnect_count(&self) -> u32 {
         self.inner.stats.reconnect_count.load(Ordering::Relaxed) as u32
+    }
+
+    #[napi]
+    pub fn get_incoming_readings(&self) -> f64 {
+        self.inner.stats.incoming_readings.load(Ordering::Relaxed) as f64
+    }
+
+    #[napi]
+    pub fn get_ipc_rejected_readings(&self) -> f64 {
+        self.inner.stats.ipc_rejected_readings.load(Ordering::Relaxed) as f64
+    }
+
+    #[napi]
+    pub fn get_batches_forwarded(&self) -> f64 {
+        self.inner.stats.batches_sent.load(Ordering::Relaxed) as f64
+    }
+
+    #[napi]
+    pub fn get_bytes_forwarded(&self) -> f64 {
+        self.inner.stats.bytes_encoded.load(Ordering::Relaxed) as f64
+    }
+
+    #[napi]
+    pub fn get_forward_errors(&self) -> f64 {
+        self.inner.stats.ipc_forward_errors.load(Ordering::Relaxed) as f64
     }
 }

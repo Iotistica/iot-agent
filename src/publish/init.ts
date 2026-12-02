@@ -19,6 +19,8 @@ import { AwsPublishPlugin } from './plugins/aws.js';
 import { GcpPublishPlugin } from './plugins/gcp.js';
 import { InfluxDbPublishPlugin } from './plugins/influxdb.js';
 import { MqttPublishPlugin } from './plugins/mqtt.js';
+import { RustMqttPublishPlugin } from './plugins/rust-mqtt.js';
+import { createMqttPublishEngine, type NativeMqttPublishEngine, type MqttBrokerConfig } from '../core/rust-mqtt-engine.js';
 import { NoopPublishPlugin } from './plugins/noop.js';
 import { TimescaleDbPublishPlugin } from './plugins/timescaledb.js';
 import { SocketPublishPlugin } from './plugins/socket.js';
@@ -57,6 +59,7 @@ export class DevicePublish extends EventEmitter {
 	private eventBus?: { submit: (event: AgentEventInput) => void };
 	private liveDataInterceptor?: (messages: any[], endpointName: string) => Promise<any[]> | any[];
 	private proPlugins: { azure?: any; aws?: any; gcp?: any; influxdb?: any } = {};
+	private rustMqttEngine: NativeMqttPublishEngine | null = null;
 	private readonly sharedDatasetAccumulators = new Map<number, DatasetAccumulatorEntry>();
 
 	constructor(
@@ -416,7 +419,7 @@ export class DevicePublish extends EventEmitter {
 
 		const deviceContext = this.loadDeviceContext(config.name);
 
-		return new PublishManager(
+		const manager = new PublishManager(
 			config,
 			this.mqttConnection!,
 			protocol,
@@ -434,6 +437,8 @@ export class DevicePublish extends EventEmitter {
 			this.maintenanceEnergyService,
 			deviceContext,
 		);
+		manager.setRustMqttEngine(this.rustMqttEngine);
+		return manager;
 	}
 
 	private createPublishPlugin(
@@ -456,7 +461,7 @@ export class DevicePublish extends EventEmitter {
 			case 'gcp':
 				if (!this.proPlugins.gcp) throw new Error('Google Cloud IoT destination requires Iotistica Agent Pro');
 				return this.proPlugins.gcp.fromEnv(this.agentLogger, logger);
-			case 'mqtt': return MqttPublishPlugin.fromConfig(config, this.agentLogger, logger, publisher.id, publisher.name);
+			case 'mqtt': return this.createMqttPlugin(config, logger, publisher.id, publisher.name);
 			case 'influxdb':
 				if (!this.proPlugins.influxdb) throw new Error('InfluxDB destination requires Iotistica Agent Pro');
 				return this.proPlugins.influxdb.fromConfig(config, logger);
@@ -465,6 +470,88 @@ export class DevicePublish extends EventEmitter {
 			case 'databricks': return DatabricksPublishPlugin.fromConfig(config, logger, this.deviceUuid);
 			default: throw new Error(`Publish destination type not found: ${target}`);
 		}
+	}
+
+	private createMqttPlugin(
+		config: Record<string, unknown> | null | undefined,
+		logger: Logger | undefined,
+		destinationId: number | undefined,
+		destinationName: string | undefined,
+	): IPublishPlugin {
+		if (!this.rustMqttEngine) {
+			this.rustMqttEngine = createMqttPublishEngine();
+		}
+
+		if (this.rustMqttEngine && destinationId !== undefined) {
+			try {
+				const brokerConfig = this.buildRustBrokerConfig(config, destinationId, destinationName);
+				if (brokerConfig) {
+					this.logger.info(`[RustMqtt] Using Rust MQTT engine for destination ${destinationName ?? destinationId}`);
+					return new RustMqttPublishPlugin(this.rustMqttEngine, brokerConfig, logger);
+				}
+			} catch (err) {
+				this.logger.warn(`[RustMqtt] Failed to build Rust config, falling back to JS: ${err}`);
+			}
+		}
+
+		return MqttPublishPlugin.fromConfig(config, this.agentLogger, logger, destinationId, destinationName);
+	}
+
+	private buildRustBrokerConfig(
+		config: Record<string, unknown> | null | undefined,
+		destinationId: number,
+		destinationName: string | undefined,
+	): MqttBrokerConfig | null {
+		if (!config || typeof config !== 'object') return null;
+
+		let brokerUrl = typeof config.brokerUrl === 'string'
+			? config.brokerUrl
+			: typeof config.url === 'string'
+				? config.url
+				: '';
+
+		if (!brokerUrl && typeof config.host === 'string' && config.host) {
+			const port = typeof config.port === 'number' ? config.port : 1883;
+			brokerUrl = `mqtt://${config.host}:${port}`;
+		}
+
+		if (!brokerUrl) return null;
+		if (!brokerUrl.includes('://')) brokerUrl = `mqtt://${brokerUrl}`;
+
+		const parsed = new URL(brokerUrl);
+		const protocol = parsed.protocol.replace(':', '').toLowerCase();
+		const defaultPort = protocol === 'mqtts' ? 8883 : protocol === 'mqtt' ? 1883 : protocol === 'wss' ? 443 : 80;
+
+		const sanitize = (s: string) => s.toLowerCase().replace(/[^a-z0-9_-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
+		const namePart = destinationName?.trim() ? sanitize(destinationName) : '';
+		const generatedClientId = `iotistica-${namePart || 'mqtt'}-${destinationId}`;
+
+		const topicTemplate = typeof config.topicTemplate === 'string' && config.topicTemplate.trim().length > 0
+			? config.topicTemplate
+			: typeof config.publishTopicTemplate === 'string' && (config.publishTopicTemplate as string).trim().length > 0
+				? config.publishTopicTemplate as string
+				: '{topic}';
+
+		return {
+			destinationId,
+			destinationName: destinationName ?? `mqtt-${destinationId}`,
+			host: parsed.hostname,
+			port: parsed.port ? Number(parsed.port) : defaultPort,
+			protocol,
+			path: typeof config.path === 'string'
+				? config.path
+				: parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : undefined,
+			clientId: typeof config.clientId === 'string' && (config.clientId as string).trim().length > 0
+				? config.clientId as string
+				: generatedClientId,
+			username: typeof config.username === 'string' ? config.username : parsed.username || undefined,
+			password: typeof config.password === 'string' ? config.password : parsed.password || undefined,
+			topicTemplate,
+			ca: typeof config.ca === 'string' ? config.ca : undefined,
+			cert: typeof config.cert === 'string' ? config.cert : undefined,
+			key: typeof config.key === 'string' ? config.key : undefined,
+			rejectUnauthorized: typeof config.rejectUnauthorized === 'boolean' ? config.rejectUnauthorized : undefined,
+		};
 	}
 
 	private isValidProtocol(value: string): boolean {

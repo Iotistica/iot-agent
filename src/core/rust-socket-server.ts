@@ -16,6 +16,8 @@ interface NativeIpcInstance {
 	start(): void;
 	send(data: string): boolean;
 	sendBatch(data: Buffer): boolean;
+	createBatchSenderPtr(): number;
+	releaseBatchSenderPtr(ptr: number): void;
 	getClientCount(): number;
 	isRunning(): boolean;
 	getStats(): string;

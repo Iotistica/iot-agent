@@ -1,0 +1,16 @@
+{
+  "name": "@iot-agent/mqtt-publish",
+  "version": "0.1.0",
+  "private": true,
+  "main": "mqtt-publish.node",
+  "napi": {
+    "name": "mqtt-publish"
+  },
+  "scripts": {
+    "build": "napi build --release",
+    "build-debug": "napi build"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^2.18.0"
+  }
+}

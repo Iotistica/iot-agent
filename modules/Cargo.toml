@@ -1,0 +1,7 @@
+[workspace]
+members = ["ipc/core", "ipc", "adapters/opcua", "publish/core", "publish", "publish/mqtt"]
+resolver = "2"
+
+[profile.release]
+lto = true
+strip = true

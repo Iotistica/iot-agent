@@ -4,6 +4,10 @@ import type { DeviceConfig, Logger } from './types.js';
 import { DeviceState } from './types.js';
 
 /**
+ * @deprecated Replaced by NativeIpcConsumer (modules/ipc/src/consumer.rs).
+ * Kept as fallback when the native addon is not available.
+ * Remove once NativeIpcConsumer is proven stable in production.
+ *
  * Manages the Unix-domain socket lifecycle for one endpoint.
  * Emits:
  *   'connected'    — socket is ready (after subscription ACK received)

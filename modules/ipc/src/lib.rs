@@ -1,5 +1,8 @@
+mod consumer;
+
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use crossbeam_channel::{bounded, Sender, TrySendError};
+use ipc_core::WriteMsg;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use std::collections::VecDeque;
@@ -21,10 +24,12 @@ type UnixStream = std::net::TcpStream;
 
 const SEND_CHANNEL_CAP: usize = 2048;
 const MAX_QUEUED_BYTES: u64 = 128 * 1024 * 1024;
-const PER_CLIENT_BUF_CAP: usize = 64 * 1024 * 1024;
+const PER_CLIENT_BUF_CAP: usize = 128 * 1024 * 1024;
 const WRITER_THREADS: usize = 2;
 const MAX_BATCH_AGE: Duration = Duration::from_secs(30);
-const CLIENT_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+const CLIENT_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+const COALESCE_MAX_BYTES: usize = 4 * 1024 * 1024;
+const COALESCE_MAX_MSGS: u32 = 512;
 
 struct PendingFrame {
     data: Arc<Vec<u8>>,
@@ -44,12 +49,31 @@ impl ClientState {
         Self { stream, id, write_buf: VecDeque::new(), pending_bytes: 0, stalled_since: None }
     }
 
-    fn queue(&mut self, data: &Arc<Vec<u8>>) -> bool {
+    fn queue(&mut self, data: &Arc<Vec<u8>>, shed_counter: &AtomicU64) -> bool {
         if data.is_empty() { return true; }
         let Some(next) = self.pending_bytes.checked_add(data.len()) else { return false; };
-        if next > PER_CLIENT_BUF_CAP { return false; }
+        if next > PER_CLIENT_BUF_CAP {
+            let target = PER_CLIENT_BUF_CAP * 80 / 100;
+            let mut shed = 0u64;
+            while self.pending_bytes + data.len() > target {
+                match self.write_buf.pop_front() {
+                    Some(frame) => {
+                        let remaining = frame.data.len() - frame.offset;
+                        self.pending_bytes -= remaining;
+                        shed += 1;
+                    }
+                    None => break,
+                }
+            }
+            if shed > 0 {
+                shed_counter.fetch_add(shed, Ordering::Relaxed);
+            }
+            if self.pending_bytes + data.len() > PER_CLIENT_BUF_CAP {
+                return false;
+            }
+        }
         self.write_buf.push_back(PendingFrame { data: Arc::clone(data), offset: 0 });
-        self.pending_bytes = next;
+        self.pending_bytes += data.len();
         true
     }
 
@@ -102,13 +126,10 @@ struct ServerInner {
     evicted_batches: AtomicU64,
     evicted_bytes: AtomicU64,
     stall_disconnects: AtomicU64,
+    shed_frames: AtomicU64,
 }
 
-enum WriteMsg {
-    Data(Vec<u8>, Instant),
-    Batch(Vec<u8>, Instant),
-    Stop,
-}
+// WriteMsg is re-exported from ipc_core
 
 #[napi]
 pub struct NativeIpcServer {
@@ -163,6 +184,7 @@ impl NativeIpcServer {
                 evicted_batches: AtomicU64::new(0),
                 evicted_bytes: AtomicU64::new(0),
                 stall_disconnects: AtomicU64::new(0),
+                shed_frames: AtomicU64::new(0),
             }),
         }
     }
@@ -173,9 +195,12 @@ impl NativeIpcServer {
             return Ok(());
         }
 
-        if self.inner.disk_worker.lock().unwrap().is_some() {
+        let disk_worker_guard = self.inner.disk_worker.lock()
+            .map_err(|_| Error::from_reason("IPC disk_worker mutex poisoned"))?;
+        if disk_worker_guard.is_some() {
             return Err(Error::from_reason("IPC disk worker stopped; call stop before restarting"));
         }
+        drop(disk_worker_guard);
         // Open and validate the dedicated Rust-owned spool before accepting traffic.
         let disk = match self.inner.database_path.as_ref() {
             Some(path) => Some(open_disk(path, &self.inner.socket_path)
@@ -183,7 +208,10 @@ impl NativeIpcServer {
             None => None,
         };
         let (write_tx, write_rx) = bounded::<WriteMsg>(SEND_CHANNEL_CAP);
-        *self.inner.write_tx.lock().unwrap() = Some(write_tx);
+        match self.inner.write_tx.lock() {
+            Ok(mut guard) => *guard = Some(write_tx),
+            Err(poisoned) => *poisoned.into_inner() = Some(write_tx),
+        }
 
         self.inner.running.store(true, Ordering::Relaxed);
 
@@ -223,7 +251,10 @@ impl NativeIpcServer {
                                 continue;
                             }
                             enlarge_send_buffer(&stream, 4 * 1024 * 1024);
-                            let mut clients = inner.clients.lock().unwrap();
+                            let mut clients = match inner.clients.lock() {
+                                Ok(g) => g,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
                             if inner.database_path.is_some() && !clients.is_empty() {
                                 stream.shutdown(Shutdown::Both).ok();
                                 continue;
@@ -249,7 +280,10 @@ impl NativeIpcServer {
                 drop(listener);
             })
             .map_err(|e| Error::from_reason(format!("spawn acceptor: {e}")))?;
-        *self.inner.acceptor_handle.lock().unwrap() = Some(acceptor);
+        match self.inner.acceptor_handle.lock() {
+            Ok(mut guard) => *guard = Some(acceptor),
+            Err(poisoned) => *poisoned.into_inner() = Some(acceptor),
+        }
 
         // Writer threads
         if let Some(conn) = disk {
@@ -257,7 +291,10 @@ impl NativeIpcServer {
             let worker = std::thread::Builder::new().name(format!("{}-disk", inner.label))
                 .spawn(move || disk_loop(write_rx, inner, conn))
                 .map_err(|e| Error::from_reason(format!("spawn disk worker: {e}")))?;
-            *self.inner.disk_worker.lock().unwrap() = Some(worker);
+            match self.inner.disk_worker.lock() {
+                Ok(mut guard) => *guard = Some(worker),
+                Err(poisoned) => *poisoned.into_inner() = Some(worker),
+            }
             return Ok(());
         }
         for t in 0..WRITER_THREADS {
@@ -277,7 +314,10 @@ impl NativeIpcServer {
 
     #[napi]
     pub fn send(&self, data: String) -> bool {
-        let tx_guard = self.inner.write_tx.lock().unwrap();
+        let tx_guard = match self.inner.write_tx.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         let tx = match tx_guard.as_ref() {
             Some(tx) => tx,
             None => return false,
@@ -285,14 +325,15 @@ impl NativeIpcServer {
 
         let queued = self.inner.queued_bytes.load(Ordering::Relaxed);
         if queued > MAX_QUEUED_BYTES {
-            let mut last = self.inner.last_backpressure_log.lock().unwrap();
-            if last.elapsed() >= Duration::from_secs(10) {
-                eprintln!(
-                    "[ipc] Backpressure: {:.1}MB queued (cap {:.0}MB), skipping",
-                    queued as f64 / 1_048_576.0,
-                    MAX_QUEUED_BYTES as f64 / 1_048_576.0,
-                );
-                *last = Instant::now();
+            if let Ok(mut last) = self.inner.last_backpressure_log.lock() {
+                if last.elapsed() >= Duration::from_secs(10) {
+                    eprintln!(
+                        "[ipc] Backpressure: {:.1}MB queued (cap {:.0}MB), skipping",
+                        queued as f64 / 1_048_576.0,
+                        MAX_QUEUED_BYTES as f64 / 1_048_576.0,
+                    );
+                    *last = Instant::now();
+                }
             }
             return false;
         }
@@ -315,7 +356,10 @@ impl NativeIpcServer {
 
     #[napi]
     pub fn send_batch(&self, data: Buffer) -> bool {
-        let tx_guard = self.inner.write_tx.lock().unwrap();
+        let tx_guard = match self.inner.write_tx.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         let tx = match tx_guard.as_ref() {
             Some(tx) => tx,
             None => return false,
@@ -323,14 +367,15 @@ impl NativeIpcServer {
 
         let queued = self.inner.queued_bytes.load(Ordering::Relaxed);
         if queued > MAX_QUEUED_BYTES {
-            let mut last = self.inner.last_backpressure_log.lock().unwrap();
-            if last.elapsed() >= Duration::from_secs(10) {
-                eprintln!(
-                    "[ipc] Backpressure: {:.1}MB queued (cap {:.0}MB), skipping batch",
-                    queued as f64 / 1_048_576.0,
-                    MAX_QUEUED_BYTES as f64 / 1_048_576.0,
-                );
-                *last = Instant::now();
+            if let Ok(mut last) = self.inner.last_backpressure_log.lock() {
+                if last.elapsed() >= Duration::from_secs(10) {
+                    eprintln!(
+                        "[ipc] Backpressure: {:.1}MB queued (cap {:.0}MB), skipping batch",
+                        queued as f64 / 1_048_576.0,
+                        MAX_QUEUED_BYTES as f64 / 1_048_576.0,
+                    );
+                    *last = Instant::now();
+                }
             }
             return false;
         }
@@ -347,6 +392,26 @@ impl NativeIpcServer {
                 self.inner.queued_bytes.fetch_sub(len, Ordering::Relaxed);
                 false
             }
+        }
+    }
+
+    /// Create a BatchSender and return its heap pointer as i64.
+    /// The caller MUST call release_batch_sender_ptr when done.
+    #[napi]
+    pub fn create_batch_sender_ptr(&self) -> Result<i64> {
+        let tx_guard = self.inner.write_tx.lock()
+            .map_err(|_| Error::from_reason("IPC write_tx mutex poisoned"))?;
+        let tx = tx_guard.as_ref()
+            .ok_or_else(|| Error::from_reason("IPC server not started"))?;
+        let sender = ipc_core::BatchSender::new(tx.clone());
+        Ok(Box::into_raw(Box::new(sender)) as i64)
+    }
+
+    /// Drop a BatchSender previously created by create_batch_sender_ptr.
+    #[napi]
+    pub fn release_batch_sender_ptr(&self, ptr: i64) {
+        if ptr != 0 {
+            unsafe { drop(Box::from_raw(ptr as *mut ipc_core::BatchSender)); }
         }
     }
 
@@ -368,11 +433,15 @@ impl NativeIpcServer {
         let evicted = self.inner.evicted_batches.load(Ordering::Relaxed);
         let evicted_mb = self.inner.evicted_bytes.load(Ordering::Relaxed) as f64 / 1_048_576.0;
         let stalls = self.inner.stall_disconnects.load(Ordering::Relaxed);
-        let clients = self.inner.clients.lock().unwrap();
+        let shed = self.inner.shed_frames.load(Ordering::Relaxed);
+        let clients = match self.inner.clients.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         let buf_total: usize = clients.iter().map(|c| c.pending_bytes).sum();
         let stalled_count = clients.iter().filter(|c| c.stalled_since.is_some()).count();
         format!(
-            "queued={:.1}MB written={:.1}MB msgs={} client_bufs={:.1}MB evicted={} evicted_mb={:.1} stall_disconnects={} stalled_clients={} disk_bytes={} disk_failures={} disk_socket_completed={}",
+            "queued={:.1}MB written={:.1}MB msgs={} client_bufs={:.1}MB evicted={} evicted_mb={:.1} stall_disconnects={} stalled_clients={} shed_frames={} disk_bytes={} disk_failures={} disk_socket_completed={}",
             queued as f64 / 1_048_576.0,
             written as f64 / 1_048_576.0,
             msgs,
@@ -381,6 +450,7 @@ impl NativeIpcServer {
             evicted_mb,
             stalls,
             stalled_count,
+            shed,
             self.inner.disk_bytes.load(Ordering::Relaxed),
             self.inner.disk_failures.load(Ordering::Relaxed),
             self.inner.disk_written.load(Ordering::Relaxed),
@@ -397,11 +467,13 @@ impl NativeIpcServer {
         let batches = self.inner.evicted_batches.load(Ordering::Relaxed);
         let bytes = self.inner.evicted_bytes.load(Ordering::Relaxed);
         let stalls = self.inner.stall_disconnects.load(Ordering::Relaxed);
+        let shed = self.inner.shed_frames.load(Ordering::Relaxed);
         format!(
-            "evicted_batches={} evicted_bytes={:.1}MB stall_disconnects={}",
+            "evicted_batches={} evicted_bytes={:.1}MB stall_disconnects={} shed_frames={}",
             batches,
             bytes as f64 / 1_048_576.0,
             stalls,
+            shed,
         )
     }
 
@@ -409,21 +481,48 @@ impl NativeIpcServer {
     pub fn stop(&self) -> Result<()> {
         self.inner.running.store(false, Ordering::Relaxed);
 
-        if let Some(tx) = self.inner.write_tx.lock().unwrap().take() {
-            drop(tx);
+        match self.inner.write_tx.lock() {
+            Ok(mut guard) => { guard.take(); }
+            Err(poisoned) => { poisoned.into_inner().take(); }
         }
 
-        if let Some(worker) = self.inner.disk_worker.lock().unwrap().take() {
-            if worker.join().is_err() { eprintln!("[ipc] disk worker panicked during shutdown"); }
+        match self.inner.disk_worker.lock() {
+            Ok(mut guard) => {
+                if let Some(worker) = guard.take() {
+                    if worker.join().is_err() { eprintln!("[ipc] disk worker panicked during shutdown"); }
+                }
+            }
+            Err(poisoned) => {
+                if let Some(worker) = poisoned.into_inner().take() {
+                    worker.join().ok();
+                }
+            }
         }
 
-        if let Some(acceptor) = self.inner.acceptor_handle.lock().unwrap().take() {
-            if acceptor.join().is_err() { eprintln!("[ipc] acceptor thread panicked during shutdown"); }
+        match self.inner.acceptor_handle.lock() {
+            Ok(mut guard) => {
+                if let Some(acceptor) = guard.take() {
+                    if acceptor.join().is_err() { eprintln!("[ipc] acceptor thread panicked during shutdown"); }
+                }
+            }
+            Err(poisoned) => {
+                if let Some(acceptor) = poisoned.into_inner().take() {
+                    acceptor.join().ok();
+                }
+            }
         }
 
-        let mut clients = self.inner.clients.lock().unwrap();
-        for client in clients.drain(..) {
-            client.stream.shutdown(Shutdown::Both).ok();
+        match self.inner.clients.lock() {
+            Ok(mut clients) => {
+                for client in clients.drain(..) {
+                    client.stream.shutdown(Shutdown::Both).ok();
+                }
+            }
+            Err(poisoned) => {
+                for client in poisoned.into_inner().drain(..) {
+                    client.stream.shutdown(Shutdown::Both).ok();
+                }
+            }
         }
         self.inner.client_count.store(0, Ordering::Relaxed);
 
@@ -436,13 +535,16 @@ impl NativeIpcServer {
 
 fn broadcast_frame(inner: &ServerInner, data: Vec<u8>) {
     let data = Arc::new(data);
-    let mut clients = inner.clients.lock().unwrap();
+    let mut clients = match inner.clients.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
     let mut disconnected = Vec::new();
 
     for client in clients.iter_mut() {
-        if !client.queue(&data) {
+        if !client.queue(&data, &inner.shed_frames) {
             eprintln!(
-                "[ipc] Client {} buffer full ({:.1}MB), disconnecting",
+                "[ipc] Client {} buffer full after shedding ({:.1}MB), disconnecting",
                 client.id,
                 client.pending_bytes as f64 / 1_048_576.0,
             );
@@ -474,7 +576,10 @@ fn broadcast_frame(inner: &ServerInner, data: Vec<u8>) {
 }
 
 fn flush_pending_buffers(inner: &ServerInner) {
-    let mut clients = inner.clients.lock().unwrap();
+    let mut clients = match inner.clients.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
     let mut disconnected = Vec::new();
 
     for client in clients.iter_mut() {
@@ -517,6 +622,43 @@ fn flush_pending_buffers(inner: &ServerInner) {
     }
 }
 
+fn process_write_msg(msg: WriteMsg, inner: &ServerInner) -> Option<Vec<u8>> {
+    match msg {
+        WriteMsg::Data(data, created_at) => {
+            let data_len = data.len() as u64;
+            inner.queued_bytes.fetch_sub(data_len, Ordering::Relaxed);
+            if created_at.elapsed() > MAX_BATCH_AGE {
+                inner.evicted_batches.fetch_add(1, Ordering::Relaxed);
+                inner.evicted_bytes.fetch_add(data_len, Ordering::Relaxed);
+                None
+            } else {
+                Some(data)
+            }
+        }
+        WriteMsg::Batch(raw, created_at) => {
+            let raw_len = raw.len() as u64;
+            inner.queued_bytes.fetch_sub(raw_len, Ordering::Relaxed);
+            if created_at.elapsed() > MAX_BATCH_AGE {
+                inner.evicted_batches.fetch_add(1, Ordering::Relaxed);
+                inner.evicted_bytes.fetch_add(raw_len, Ordering::Relaxed);
+                None
+            } else {
+                match decode_batch_to_json(&raw) {
+                    Some(mut json) => {
+                        json.extend_from_slice(&inner.delimiter);
+                        Some(json)
+                    }
+                    None => {
+                        eprintln!("[ipc] Failed to decode batch ({raw_len} bytes)");
+                        None
+                    }
+                }
+            }
+        }
+        WriteMsg::Stop => None,
+    }
+}
+
 fn writer_loop(rx: crossbeam_channel::Receiver<WriteMsg>, inner: Arc<ServerInner>) {
     let mut last_maintenance = Instant::now();
     loop {
@@ -525,67 +667,54 @@ fn writer_loop(rx: crossbeam_channel::Receiver<WriteMsg>, inner: Arc<ServerInner
             last_maintenance = Instant::now();
         }
         match rx.recv_timeout(Duration::from_millis(5)) {
-            Ok(WriteMsg::Data(data, created_at)) => {
-                let data_len = data.len() as u64;
-                inner.queued_bytes.fetch_sub(data_len, Ordering::Relaxed);
-                let age = created_at.elapsed();
-                if age > MAX_BATCH_AGE {
-                    inner.evicted_batches.fetch_add(1, Ordering::Relaxed);
-                    inner.evicted_bytes.fetch_add(data_len, Ordering::Relaxed);
-                    eprintln!(
-                        "[ipc] Evicting stale data frame ({:.1}s old, limit {}s, {:.1}KB)",
-                        age.as_secs_f64(),
-                        MAX_BATCH_AGE.as_secs(),
-                        data_len as f64 / 1024.0,
-                    );
-                    continue;
-                }
-                broadcast_frame(&inner, data);
-            }
-            Ok(WriteMsg::Batch(raw, created_at)) => {
-                let raw_len = raw.len() as u64;
-                inner.queued_bytes.fetch_sub(raw_len, Ordering::Relaxed);
-                let age = created_at.elapsed();
-                if age > MAX_BATCH_AGE {
-                    inner.evicted_batches.fetch_add(1, Ordering::Relaxed);
-                    inner.evicted_bytes.fetch_add(raw_len, Ordering::Relaxed);
-                    eprintln!(
-                        "[ipc] Evicting stale batch ({:.1}s old, limit {}s, {:.1}KB)",
-                        age.as_secs_f64(),
-                        MAX_BATCH_AGE.as_secs(),
-                        raw_len as f64 / 1024.0,
-                    );
-                    continue;
-                }
-                match decode_batch_to_json(&raw) {
-                    Some(mut json) => {
-                        json.extend_from_slice(&inner.delimiter);
-                        broadcast_frame(&inner, json);
-                    }
-                    None => {
-                        eprintln!("[ipc] Failed to decode batch ({raw_len} bytes)");
-                    }
-                }
-            }
             Ok(WriteMsg::Stop) => break,
+            Ok(first_msg) => {
+                let mut coalesced = match process_write_msg(first_msg, &inner) {
+                    Some(bytes) => bytes,
+                    None => continue,
+                };
+                let mut coalesced_count = 1u32;
+
+                while coalesced.len() < COALESCE_MAX_BYTES && coalesced_count < COALESCE_MAX_MSGS {
+                    match rx.try_recv() {
+                        Ok(WriteMsg::Stop) => {
+                            broadcast_frame(&inner, coalesced);
+                            return;
+                        }
+                        Ok(msg) => {
+                            if let Some(bytes) = process_write_msg(msg, &inner) {
+                                coalesced.extend_from_slice(&bytes);
+                                coalesced_count += 1;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+
+                broadcast_frame(&inner, coalesced);
+            }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                 flush_pending_buffers(&inner);
             }
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
         }
 
-        let mut last = inner.last_stats_log.lock().unwrap();
+        let Ok(mut last) = inner.last_stats_log.lock() else { continue };
         if last.elapsed() >= Duration::from_secs(30) {
             let written = inner.bytes_written.load(Ordering::Relaxed);
             let msgs = inner.msgs_written.load(Ordering::Relaxed);
             let evicted = inner.evicted_batches.load(Ordering::Relaxed);
             let evicted_mb = inner.evicted_bytes.load(Ordering::Relaxed) as f64 / 1_048_576.0;
             let stalls = inner.stall_disconnects.load(Ordering::Relaxed);
-            let clients = inner.clients.lock().unwrap();
+            let shed = inner.shed_frames.load(Ordering::Relaxed);
+            let clients = match inner.clients.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
             let buf_total: usize = clients.iter().map(|c| c.pending_bytes).sum();
             let stalled_count = clients.iter().filter(|c| c.stalled_since.is_some()).count();
             eprintln!(
-                "[ipc] stats: written={:.1}MB msgs={} clients={} pending_bufs={:.1}MB evicted={} evicted_mb={:.1} stall_disconnects={} stalled_clients={}",
+                "[ipc] stats: written={:.1}MB msgs={} clients={} pending_bufs={:.1}MB evicted={} evicted_mb={:.1} stall_disconnects={} stalled_clients={} shed_frames={}",
                 written as f64 / 1_048_576.0,
                 msgs,
                 clients.len(),
@@ -594,6 +723,7 @@ fn writer_loop(rx: crossbeam_channel::Receiver<WriteMsg>, inner: Arc<ServerInner
                 evicted_mb,
                 stalls,
                 stalled_count,
+                shed,
             );
             *last = Instant::now();
         }
@@ -943,7 +1073,15 @@ fn disk_loop(rx: crossbeam_channel::Receiver<WriteMsg>, inner: Arc<ServerInner>,
     let source = inner.socket_path.as_str();
     let mut bytes: u64 = match conn.query_row("SELECT COALESCE(SUM(payload_size),0) FROM ipc_buffer_queue WHERE source_id=?1", [source], |r| r.get(0)) {
         Ok(n) => n,
-        Err(e) => { disk_error(&inner, &mut None, "startup", &e, None); inner.running.store(false, Ordering::Relaxed); inner.write_tx.lock().unwrap().take(); return; }
+        Err(e) => {
+            disk_error(&inner, &mut None, "startup", &e, None);
+            inner.running.store(false, Ordering::Relaxed);
+            match inner.write_tx.lock() {
+                Ok(mut g) => { g.take(); }
+                Err(poisoned) => { poisoned.into_inner().take(); }
+            }
+            return;
+        }
     };
     inner.disk_bytes.store(bytes, Ordering::Relaxed);
     // (row id, payload bytes, client id); at most one expanded frame in flight.
@@ -1010,7 +1148,10 @@ fn disk_loop(rx: crossbeam_channel::Receiver<WriteMsg>, inner: Arc<ServerInner>,
         if !inner.running.load(Ordering::Relaxed) { continue; }
         flush_pending_buffers(&inner);
         if let Some((id, len, client_id)) = pending {
-            let clients = inner.clients.lock().unwrap();
+            let clients = match inner.clients.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
             match clients.iter().find(|c| c.id == client_id) {
                 Some(c) if c.write_buf.is_empty() => { completed = Some((id,len)); pending = None; }
                 None => { pending = None; } // retain row for reconnect
@@ -1055,18 +1196,23 @@ fn disk_loop(rx: crossbeam_channel::Receiver<WriteMsg>, inner: Arc<ServerInner>,
                 continue;
             }
         };
-        let mut clients = inner.clients.lock().unwrap();
+        let mut clients = match inner.clients.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         if let Some(client) = clients.first_mut() {
-            if client.write_buf.is_empty() && client.queue(&frame) {
+            if client.write_buf.is_empty() && client.queue(&frame, &inner.shed_frames) {
                 pending = Some((id,len,client.id));
                 inner.msgs_written.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
     if fatal {
-        // Close ingress before draining the channel, so no new sends can race cleanup.
         inner.running.store(false, Ordering::Relaxed);
-        inner.write_tx.lock().unwrap().take();
+        match inner.write_tx.lock() {
+            Ok(mut g) => { g.take(); }
+            Err(poisoned) => { poisoned.into_inner().take(); }
+        }
         let mut lost = 0u64;
         for msg in rx.try_iter() {
             if let WriteMsg::Data(v, _) | WriteMsg::Batch(v, _) = msg {
@@ -1075,7 +1221,10 @@ fn disk_loop(rx: crossbeam_channel::Receiver<WriteMsg>, inner: Arc<ServerInner>,
             }
         }
         inner.disk_failures.fetch_add(lost, Ordering::Relaxed);
-        let mut clients = inner.clients.lock().unwrap();
+        let mut clients = match inner.clients.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         for client in clients.drain(..) { client.stream.shutdown(Shutdown::Both).ok(); }
         inner.client_count.store(0, Ordering::Relaxed);
         eprintln!("[ipc] disk worker halted source={source} unpersisted_frames_discarded={lost} rejected_frames={rejected_total} persisted_bytes={bytes}; restart required",);
