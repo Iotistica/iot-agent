@@ -29,7 +29,7 @@ import {
 	stopMemoryLeakSimulation,
 	stopGCMonitoring as _stopGCMonitoring
 } from "./system/memory.js";
-import { type DiscoveryService } from "./discovery/service.js";
+import { type DiscoveryService } from "./data/discovery/service.js";
 import { type FeatureInitializer } from "./init/features.js";
 import type { ConfigManager } from "./core/config.js";
 import type { HttpClient } from './lib/http-client.js';import {

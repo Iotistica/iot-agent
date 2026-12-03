@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { AttributeIds, BrowseDirection, NodeClass, type BrowseResult, type ClientSession, type ReferenceDescription } from 'node-opcua-client';
-import type { DiscoveryObject, DiscoveryPoint, DiscoverySnapshot } from '../../discovery/device-candidates.js';
+import type { DiscoveryObject, DiscoveryPoint, DiscoverySnapshot } from '../../data/discovery/device-candidates.js';
 import type { Logger } from '../types.js';
 
 export const OPCUADeviceIdentificationSchema = z.object({

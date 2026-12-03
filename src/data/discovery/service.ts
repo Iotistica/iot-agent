@@ -1,16 +1,16 @@
 /** Discovery orchestration service for protocol plugins and persistence. */
 import crypto from 'crypto';
 import { EventEmitter } from 'events';
-import type { AgentLogger } from '../logging/agent-logger';
-import { LogComponents } from '../logging/types';
-import { EndpointModel } from '../db/models/endpoint.model';
-import { MetadataModel } from '../db/models';
-import type { IDiscovery, DiscoveredDevice } from '../plugins/types';
-import { ModbusDiscovery } from '../plugins/modbus/discovery';
-import { OPCUADiscovery, type OPCUABrowseRequest, type OPCUABrowseTreeNode } from '../plugins/opcua/discovery';
-import { MqttDiscovery } from '../plugins/mqtt/discovery';
-import { BACnetDiscovery } from '../plugins/bacnet/discovery';
-import type { ConfigManager } from '../core/config.js';
+import type { AgentLogger } from '../../logging/agent-logger';
+import { LogComponents } from '../../logging/types';
+import { EndpointModel } from '../../db/models/endpoint.model';
+import { MetadataModel } from '../../db/models';
+import type { IDiscovery, DiscoveredDevice } from '../../plugins/types';
+import { ModbusDiscovery } from '../../plugins/modbus/discovery';
+import { OPCUADiscovery, type OPCUABrowseRequest, type OPCUABrowseTreeNode } from '../../plugins/opcua/discovery';
+import { MqttDiscovery } from '../../plugins/mqtt/discovery';
+import { BACnetDiscovery } from '../../plugins/bacnet/discovery';
+import type { ConfigManager } from '../../core/config.js';
 import { DiscoveryOptionsBuilder } from './options.js';
 import { DiscoveryStore } from './db.js';
 import type { DiscoverySnapshot } from './device-candidates.js';
@@ -45,7 +45,7 @@ export interface DiscoveryOptions {
 	signal?: AbortSignal;
 }
 
-export type { DiscoveredDevice } from '../plugins/types';
+export type { DiscoveredDevice } from '../../plugins/types';
 
 export interface DiscoveryMetadata {
   lastDiscoveryAt?: Date;

@@ -1,14 +1,14 @@
 /** Discovery persistence store for endpoints and staleness checks. */
-import type { AgentLogger } from '../logging/agent-logger.js';
-import { LogComponents } from '../logging/types.js';
-import { EndpointModel, DuplicateEndpointConnectionError, type Endpoint } from '../db/models/endpoint.model.js';
-import { ProtocolDevicesModel } from '../db/models/index.js';
-import type { DiscoveredDevice } from '../plugins/types.js';
-import type { ConfigManager } from '../core/config.js';
-import { normalizeModbusRegisters } from '../plugins/modbus/types.js';
-import { BACnetObjectType, BACnetProperty } from '../plugins/bacnet/types.js';
+import type { AgentLogger } from '../../logging/agent-logger.js';
+import { LogComponents } from '../../logging/types.js';
+import { EndpointModel, DuplicateEndpointConnectionError, type Endpoint } from '../../db/models/endpoint.model.js';
+import { ProtocolDevicesModel } from '../../db/models/index.js';
+import type { DiscoveredDevice } from '../../plugins/types.js';
+import type { ConfigManager } from '../../core/config.js';
+import { normalizeModbusRegisters } from '../../plugins/modbus/types.js';
+import { BACnetObjectType, BACnetProperty } from '../../plugins/bacnet/types.js';
 import { coerceNodeId } from 'node-opcua-client';
-import { DiscoveryBlocklistModel } from '../db/models/discovery-blocklist.model.js';
+import { DiscoveryBlocklistModel } from '../../db/models/discovery-blocklist.model.js';
 
 // A device must be absent from this many *consecutive* prune-eligible scans before
 // its endpoint is disabled. Protects against a single corrupted/dropped discovery

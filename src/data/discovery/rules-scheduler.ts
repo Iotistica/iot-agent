@@ -1,10 +1,10 @@
-import type { AgentLogger } from '../logging/agent-logger';
-import { LogComponents } from '../logging/types';
+import type { AgentLogger } from '../../logging/agent-logger';
+import { LogComponents } from '../../logging/types';
 import type { DiscoveryService, DiscoveredDevice } from './service';
-import { DiscoveryRuleModel, type DiscoveryRule } from '../db/models/discovery-rule.model';
-import { DiscoveryRunModel } from '../db/models/discovery-run.model';
-import { DiscoveryBlocklistModel } from '../db/models/discovery-blocklist.model';
-import type { AgentEventInput } from '../events/types.js';
+import { DiscoveryRuleModel, type DiscoveryRule } from '../../db/models/discovery-rule.model';
+import { DiscoveryRunModel } from '../../db/models/discovery-run.model';
+import { DiscoveryBlocklistModel } from '../../db/models/discovery-blocklist.model';
+import type { AgentEventInput } from '../../events/types.js';
 
 const POLL_INTERVAL_MS = 30_000;
 // start() only resets a rule stuck at status='running' when the agent process
