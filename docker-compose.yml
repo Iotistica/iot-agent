@@ -11,24 +11,23 @@ services:
       - agent-data:/app/data
       - /app/data/sockets:/app/data/sockets
     cpus: "1.0"
-    mem_limit: 2560m
+    mem_limit: 3584m
     logging:
       driver: "local"
       options:
         max-size: "20m"
         max-file: "3"
         compress: "true"
-    command: ["node", "--max-old-space-size=2560", "--expose-gc", "--inspect=0.0.0.0:9229", "dist/app.js"]
+    command: ["node", "--max-old-space-size=3584", "--expose-gc", "--inspect=0.0.0.0:9229", "dist/app.js"]
     environment:
       STANDALONE: "true"
       API_SECURITY_MODE: "LOCAL_NETWORK"
       MQTT_BROKER_URL: "mqtt://iotistic-mosquitto-agent:1883"
       MQTT_USERNAME: "admin"
       MQTT_PASSWORD: "iotistic42!"
-      IPC_ENGINE: "rust"
       OPCUA_ENGINE: "rust"
       IPC_SQLITE_BUFFER_ENABLED: "false"
-      LOG_LEVEL: "info"
+      LOG_LEVEL: "debug"
     networks:
       - iotistica-net
 

@@ -2103,7 +2103,8 @@ router.post('/v1/endpoints/test', requireRole('operator'), async (req: Request, 
  */
 router.get('/v1/endpoints', async (req: Request, res: Response, next: NextFunction) => {
 	try {
-		const endpoints = await actions.getEndpoints(req.query.protocol as string | undefined);
+		const includeDataPoints = req.query.fields !== 'summary';
+		const endpoints = await actions.getEndpoints(req.query.protocol as string | undefined, includeDataPoints);
 		return res.status(200).json({ endpoints });
 	} catch (error) {
 		next(error);
@@ -4078,7 +4079,7 @@ router.get('/v1/mqtt/broker/history/:id', (req: Request, res: Response) => {
 
 // Latest compression result for this exact destination topic, if the publish
 // pipeline has recorded one — see PublishManager.collectRouteEntries() /
-// ActivityMonitor.recordCompression() (../publish/core/activity-monitor.js,
+// ActivityMonitor.recordCompression() (../publish/napi/activity-monitor.js,
 // imported below for the Pipeline Activity Monitor routes). Not every topic
 // has one: only topics actually fed by a publish subscription (not every
 // MQTT topic the broker-monitor's `#` firehose happens to see) ever get a
@@ -4141,7 +4142,7 @@ router.patch('/v1/mqtt/broker/config', requireRole('admin'), async (req: Request
 // aggregate "last value per subscription" plus a bounded recent-events feed,
 // not a raw per-message firehose (endpoints can poll as fast as every second).
 
-import { activityMonitor } from '../publish/core/activity-monitor.js';
+import { activityMonitor } from '../publish/napi/activity-monitor.js';
 
 router.get('/v1/pipeline/subscriptions', (_req: Request, res: Response) => {
 	res.json({ subscriptions: activityMonitor.getSubscriptions() });

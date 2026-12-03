@@ -14,7 +14,6 @@ import type { ContainerManager } from '../containers/container-manager.js';
 import type { CloudSync } from '../sync/index.js';
 import type { DeviceAPI } from '../api/index.js';
 import type { ContainerLogMonitor } from '../logging/container-monitor.js';
-import type { DictionaryManager } from '../mqtt/dictionary.js';
 import type { HttpClient } from '../lib/http-client.js';
 import type { LicenseService } from '../licensing/index.js';
 import type { EventBus } from '../events/event-bus.js';
@@ -48,7 +47,6 @@ export interface AgentInitContext {
 	discoveryService?: DiscoveryService;
 	discoveryRulesScheduler?: DiscoveryRulesScheduler;
 	backupScheduler?: BackupScheduler;
-	dictionaryManager?: DictionaryManager;
 	liveDataInterceptor?: (messages: any[], endpointName: string) => Promise<any[]> | any[];
 	normalizationToggles?: {
 		setUnitNormalizationEnabled: (enabled: boolean) => void;

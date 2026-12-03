@@ -21,6 +21,7 @@ export interface NativeIpcConsumerInstance {
 		onStateChange: (state: string) => void,
 	): void;
 	readonly state: string;
+	readonly shedReadings: number;
 	stop(): void;
 }
 
@@ -33,7 +34,7 @@ let cachedBinding: NativeIpcConsumerBinding | null = null;
 export function loadIpcConsumerBinding(): NativeIpcConsumerBinding {
 	if (cachedBinding) return cachedBinding;
 	const candidates = [
-		path.join(__dirname, '..', '..', 'modules', 'ipc', 'ipc.node'),
+		path.join(__dirname, '..', '..', '..', 'modules', 'ipc', 'ipc.node'),
 	];
 	for (const candidate of candidates) {
 		try {

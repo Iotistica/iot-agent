@@ -190,7 +190,7 @@ export class BrokerMonitorService extends EventEmitter {
 	private _connected = false;
 	// LRU: Map insertion order is recency — delete+re-set on access bumps a topic
 	// to most-recently-used. Mirrors ActivityMonitor's bounded ring-buffer idiom
-	// (src/publish/core/activity-monitor.ts) rather than inventing a new one.
+	// (src/publish/napi/activity-monitor.ts) rather than inventing a new one.
 	private watchedTopics = new Map<string, true>();
 	private historyByTopic = new Map<string, TopicHistoryEntry[]>();
 	private nextHistoryId = 1;

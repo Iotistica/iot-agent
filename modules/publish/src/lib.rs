@@ -1,6 +1,8 @@
+mod activity;
 mod buffer;
 mod formatter;
 
+pub use activity::*;
 pub use buffer::*;
 pub use formatter::*;
 

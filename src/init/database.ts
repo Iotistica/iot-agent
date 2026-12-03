@@ -8,6 +8,6 @@ export async function initializeDatabase(ctx: AgentInitContext): Promise<void> {
 	const { initialized } = await import('../db/connection.js');
 	await initialized(ctx.agentLogger);
 
-	const { initRustBufferStore } = await import('../core/rust-buffer-store.js');
+	const { initRustBufferStore } = await import('../publish/napi/buffer-store.js');
 	initRustBufferStore(ctx.agentLogger);
 }

@@ -25,9 +25,10 @@ const healthUnavailable = ref(true)
 const incomingRate = ref<number | null>(null)
 const publishedReadingRate = ref<number | null>(null)
 const publishedMsgRate = ref<number | null>(null)
+const compactedRate = ref<number | null>(null)
 let previousHealth: ExplorerHealth | null = null
 const DELIVERY_RATE_WINDOW = 6
-const deliveryRateHistory = ref<Array<{ incoming: number; published: number }>>([])
+const deliveryRateHistory = ref<Array<{ incoming: number; published: number; compacted: number }>>([])
 const loading = ref(true)
 const error = ref('')
 const search = ref('')
@@ -440,6 +441,15 @@ function onDatasetSaved() {
 }
 
 
+const acquisitionBufferLabel = computed(() => {
+  if (healthUnavailable.value || !health.value) return 'N/A'
+  const bytes = health.value.ipcDiskBytes
+  if (bytes == null) return 'N/A'
+  if (bytes === 0) return '0 B'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+})
 function formatInterval(secs: number): string {
   if (secs < 60) return `${secs}s`
   if (secs < 3600) return `${secs / 60}m`
@@ -470,8 +480,10 @@ const deliveryRate = computed(() => {
   if (deliveryRateHistory.value.length < 2) return null
   const totalIncoming = deliveryRateHistory.value.reduce((s, d) => s + d.incoming, 0)
   const totalPublished = deliveryRateHistory.value.reduce((s, d) => s + d.published, 0)
-  if (totalIncoming === 0) return null
-  return Math.min(100, Math.round((totalPublished / totalIncoming) * 100))
+  const totalCompacted = deliveryRateHistory.value.reduce((s, d) => s + d.compacted, 0)
+  const effectiveIncoming = totalIncoming - totalCompacted
+  if (effectiveIncoming <= 0) return null
+  return Math.min(100, Math.round((totalPublished / effectiveIncoming) * 100))
 })
 const qualityCounts = computed(() => {
   if (pointStats.value) return { bad: pointStats.value.bad, stale: pointStats.value.stale, recent: pointStats.value.recentIn5m }
@@ -551,9 +563,12 @@ function applyHealth(h: ExplorerHealth) {
     if (h.destinationSeen && prior.destinationSeen && h.destinationPublishedReadings >= prior.destinationPublishedReadings) publishedReadingRate.value = Math.round((h.destinationPublishedReadings - prior.destinationPublishedReadings) / seconds)
     processingRate.value = Math.round((h.processingSamples - prior.processingSamples) * 1000 / (h.timestamp - prior.timestamp))
     const incomingDelta = h.acquisitionSeen && prior.acquisitionSeen ? h.incomingReadings - prior.incomingReadings : 0
+    const processedDelta = h.processingSamples - prior.processingSamples
+    const pipelineCompacted = Math.max(0, incomingDelta - processedDelta)
+    compactedRate.value = Math.round(pipelineCompacted / seconds)
     const publishedDelta = h.destinationSeen && prior.destinationSeen ? h.destinationPublishedReadings - prior.destinationPublishedReadings : 0
     if (incomingDelta >= 0 && publishedDelta >= 0) {
-      deliveryRateHistory.value.push({ incoming: incomingDelta, published: publishedDelta })
+      deliveryRateHistory.value.push({ incoming: incomingDelta, published: publishedDelta, compacted: pipelineCompacted })
       if (deliveryRateHistory.value.length > DELIVERY_RATE_WINDOW) deliveryRateHistory.value.shift()
     }
   }
@@ -701,9 +716,10 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer); if (nowTimer)
         <a-card size="small" class="metric-card"><a-statistic :value="healthUnavailable ? 'N/A' : (health?.shedReadings ?? 'N/A')"><template #title><span class="metric-title">Dropped points<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Point updates discarded when the processing queue was too full. An increasing count indicates ongoing data loss." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Dropped points"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></a-card>
         <a-card size="small" class="metric-card"><a-statistic :value="healthUnavailable ? 'N/A' : (health?.monitored ?? 'N/A')"><template #title><span class="metric-title">Monitored points<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Points reported as registered for monitoring. A point can remain monitored even when its value stays unchanged for hours." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Monitored points"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></a-card>
         <a-card size="small" class="metric-card"><a-statistic :value="incomingRate ?? 'N/A'"><template #title><span class="metric-title">Incoming points/s<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Point updates reported by acquisition each second. Busy equipment may generate more updates than idle equipment." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Incoming points/s"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></a-card>
-        <a-card size="small" class="metric-card"><a-statistic :value="publishedMsgRate ?? 'N/A'"><template #title><span class="metric-title">Published messages/s<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Messages successfully delivered to configured destinations each second. One message can contain many readings." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Published messages/s"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></a-card>
-        <a-card size="small" class="metric-card"><a-statistic :value="deliveryRate != null ? deliveryRate + '%' : 'N/A'"><template #title><span class="metric-title">Delivery rate<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Percentage of incoming point updates delivered to destinations, averaged over the last 30 seconds. The gap between 100% and this value reflects batcher compaction (duplicate readings for the same point collapsed to latest value) plus any delivery failures. A stable value is normal; a declining trend may indicate destination problems." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Delivery rate"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></a-card>
+        <a-card size="small" class="metric-card" data-testid="stat-compacted-rate"><a-statistic :value="compactedRate ?? 'N/A'"><template #title><span class="metric-title">Compacted points/s<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Duplicate point updates collapsed by the batcher each second. When a point reports faster than the batch interval, only the latest value is kept. These are intentionally discarded, not lost data." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Compacted points/s"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></a-card>
+        <a-card size="small" class="metric-card"><a-statistic :value="deliveryRate != null ? deliveryRate + '%' : 'N/A'"><template #title><span class="metric-title">Delivery rate<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Percentage of non-compacted incoming point updates delivered to destinations, averaged over the last 30 seconds. Compacted duplicates are excluded from this calculation. A stable value near 100% is normal; a declining trend may indicate destination problems." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Delivery rate"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></a-card>
         <a-card size="small" class="metric-card"><a-statistic :value="healthUnavailable ? 'N/A' : (health?.destinationQueue?.count ?? 'N/A')"><template #title><span class="metric-title">Buffered messages<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Outgoing messages waiting for delivery in the destination queue. This may increase when a destination is offline or slow." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Buffered messages"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></a-card>
+        <a-card size="small" class="metric-card" data-testid="stat-acq-buffer"><a-statistic :value="acquisitionBufferLabel"><template #title><span class="metric-title">Acquisition buffer<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Bytes held in the IPC disk buffer between acquisition and publishing. Grows when the publishing pipeline is slower than acquisition. Zero or N/A is normal." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Acquisition buffer"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></a-card>
         <a-card size="small" class="metric-card"><a-statistic :value="healthUnavailable || !health?.acquisitionSeen ? 'N/A' : health.ipcRejectedReadings"><template #title><span class="metric-title">Rejected points<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Point updates rejected by the internal acquisition transport. An increasing count warns of possible data loss before processing." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Rejected points"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></a-card>
         <a-card size="small" class="metric-card"><a-statistic :value="publishedReadingRate ?? 'N/A'"><template #title><span class="metric-title">Published points/s<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Point updates delivered to configured destinations each second. N/A means a rate is not yet available, not zero delivery." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Published points/s"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></a-card>
       </div>

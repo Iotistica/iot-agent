@@ -223,3 +223,12 @@ export interface MessageBatch {
   totalBytes: number;
   firstMessageTime: number; // Timestamp (ms since epoch) - format once at publish
 }
+
+export interface CompressionInfo {
+  method: 'json' | 'json+deflate' | 'baseline';
+  originalSize: number;
+  compressedSize: number;
+  ratio: number;
+  compressionMs: number;
+  isBaseline?: boolean;
+}

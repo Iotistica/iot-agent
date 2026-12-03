@@ -78,9 +78,12 @@ export interface DeviceDiscoveryPreview {
 }
 
 export const sourcesApi = {
-  getAll(protocol?: string): Promise<Endpoint[]> {
+  getAll(protocol?: string, opts?: { summary?: boolean }): Promise<Endpoint[]> {
+    const params: Record<string, string> = {}
+    if (protocol) params.protocol = protocol
+    if (opts?.summary) params.fields = 'summary'
     return client
-      .get<{ endpoints: Endpoint[] }>(BASE, { params: protocol ? { protocol } : {} })
+      .get<{ endpoints: Endpoint[] }>(BASE, { params })
       .then((r) => r.data.endpoints)
   },
 

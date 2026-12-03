@@ -6,7 +6,7 @@ use napi::JsFunction;
 use napi_derive::napi;
 use std::io::{self, Read as IoRead, Write as IoWrite};
 use std::net::Shutdown;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -157,11 +157,12 @@ struct Batcher {
     max_batch_bytes: u32,
     max_backlog: u32,
     lifetime_shed: u64,
+    shed_counter: Arc<AtomicU64>,
     endpoint_name: String,
 }
 
 impl Batcher {
-    fn new(config: &IpcConsumerConfig) -> Self {
+    fn new(config: &IpcConsumerConfig, shed_counter: Arc<AtomicU64>) -> Self {
         Self {
             frames: Vec::with_capacity(256),
             total_bytes: 0,
@@ -171,6 +172,7 @@ impl Batcher {
             max_batch_bytes: config.max_batch_bytes,
             max_backlog: config.max_backlog,
             lifetime_shed: 0,
+            shed_counter,
             endpoint_name: config.endpoint_name.clone(),
         }
     }
@@ -191,6 +193,7 @@ impl Batcher {
             let dropped_bytes: usize = dropped.iter().map(|f| f.len()).sum();
             self.total_bytes = self.total_bytes.saturating_sub(dropped_bytes);
             self.lifetime_shed += drop_count as u64;
+            self.shed_counter.fetch_add(drop_count as u64, Ordering::Relaxed);
             eprintln!(
                 "[ipc-consumer] Shed {} oldest frames for '{}' (backlog was {}, capped to {}, lifetime shed: {})",
                 drop_count,
@@ -379,6 +382,7 @@ fn reader_loop(
     config: IpcConsumerConfig,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
     state: Arc<AtomicU8>,
+    shed_counter: Arc<AtomicU64>,
     tsfn_batch: ThreadsafeFunction<BatchPayload, ErrorStrategy::Fatal>,
     tsfn_control: ThreadsafeFunction<Vec<u8>, ErrorStrategy::Fatal>,
     tsfn_state: ThreadsafeFunction<String, ErrorStrategy::Fatal>,
@@ -453,7 +457,7 @@ fn reader_loop(
             .ok();
 
         let mut reader = FrameReader::new(&delimiter, buffer_capacity);
-        let mut batcher = Batcher::new(&config);
+        let mut batcher = Batcher::new(&config, Arc::clone(&shed_counter));
         let mut last_timer_flush = Instant::now();
         let mut read_buf = [0u8; 64 * 1024];
 
@@ -567,6 +571,7 @@ fn flush_batch(
 pub struct NativeIpcConsumer {
     shutdown: Arc<std::sync::atomic::AtomicBool>,
     state: Arc<AtomicU8>,
+    shed_readings: Arc<AtomicU64>,
     thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -577,6 +582,7 @@ impl NativeIpcConsumer {
         Self {
             shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             state: Arc::new(AtomicU8::new(STATE_DISCONNECTED)),
+            shed_readings: Arc::new(AtomicU64::new(0)),
             thread: std::sync::Mutex::new(None),
         }
     }
@@ -632,11 +638,12 @@ impl NativeIpcConsumer {
 
         let shutdown = Arc::clone(&self.shutdown);
         let state = Arc::clone(&self.state);
+        let shed_readings = Arc::clone(&self.shed_readings);
 
         let handle = std::thread::Builder::new()
             .name(format!("ipc-consumer-{}", config.endpoint_name))
             .spawn(move || {
-                reader_loop(config, shutdown, state, tsfn_batch, tsfn_control, tsfn_state);
+                reader_loop(config, shutdown, state, shed_readings, tsfn_batch, tsfn_control, tsfn_state);
             })
             .map_err(|e| Error::from_reason(format!("spawn failed: {e}")))?;
 
@@ -647,6 +654,11 @@ impl NativeIpcConsumer {
     #[napi(getter)]
     pub fn state(&self) -> String {
         state_str(self.state.load(Ordering::Relaxed)).to_string()
+    }
+
+    #[napi(getter, js_name = "shedReadings")]
+    pub fn shed_readings(&self) -> u32 {
+        self.shed_readings.load(Ordering::Relaxed) as u32
     }
 
     #[napi]

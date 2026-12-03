@@ -22,6 +22,8 @@ export interface MqttBrokerConfig {
 export interface SubscriptionConfig {
   subscriptionId: number;
   destinationId: number;
+  destinationName?: string;
+  destinationType?: string;
   destinationTopic: string;
   payloadFormat: string;
   filterBadQuality: boolean;
@@ -55,12 +57,21 @@ export interface SubscriptionPublishResult {
   readingsPublished: number;
   bytesPublished: number;
   error?: string;
+  activityRecordsJson?: string;
+  filterMs: number;
+  formatMs: number;
+  publishMs: number;
+  activityMs: number;
+  readingsFiltered: number;
 }
 
 export interface BatchPublishResult {
   subscriptions: SubscriptionPublishResult[];
   totalReadingsInput: number;
+  qualityGoodCount: number;
+  qualityTotalCount: number;
   jsonParseMs: number;
+  flattenMs: number;
   totalMs: number;
 }
 
@@ -74,7 +85,7 @@ export interface NativeMqttPublishEngine {
   addConnection(config: MqttBrokerConfig): Promise<void>;
   removeConnection(destinationId: number): Promise<void>;
   loadSubscriptions(subscriptions: SubscriptionConfig[]): void;
-  processAndPublish(messagesJson: Buffer, endpointName: string, subscriptions?: SubscriptionConfig[]): Promise<BatchPublishResult>;
+  processAndPublish(messagesJson: Buffer, endpointName: string, subscriptions?: SubscriptionConfig[], endpointProtocol?: string): Promise<BatchPublishResult>;
   publishRaw(destinationId: number, topic: string, payload: Buffer, qos?: number): Promise<void>;
   getConnectionStatuses(): ConnectionStatus[];
   getStats(): string;
@@ -93,7 +104,7 @@ function loadNativeModule(): NativeMqttModule | null {
   loadAttempted = true;
 
   const candidates = [
-    path.join(__dirname, '..', '..', 'modules', 'publish', 'mqtt', 'mqtt-publish.node'),
+    path.join(__dirname, '..', '..', '..', 'modules', 'publish', 'mqtt', 'mqtt-publish.node'),
   ];
 
   for (const candidate of candidates) {
@@ -107,7 +118,7 @@ function loadNativeModule(): NativeMqttModule | null {
     }
   }
 
-  console.info('[RustMqttEngine] Native module not available, MQTT will use JS fallback');
+  console.info('[RustMqttEngine] Native module not available');
   return null;
 }
 

@@ -29,7 +29,17 @@ import { type CloudMqttClient } from '../mqtt/manager.js';
 import { agentTopic } from '../mqtt/topics.js';
 import { type StateManager } from '../core/state.js';
 import { isStandaloneMode } from '../utils/env.js';
-import { composeInterceptors } from '../publish/core/interceptor-chain.js';
+type LiveDataInterceptor = (messages: any[], endpointName: string) => Promise<any[]> | any[];
+function composeInterceptors(...stages: LiveDataInterceptor[]): LiveDataInterceptor {
+	return async function composedInterceptor(messages: any[], endpointName: string): Promise<any[]> {
+		let current = messages;
+		for (const stage of stages) {
+			const result = await stage(current, endpointName);
+			if (Array.isArray(result)) current = result;
+		}
+		return current;
+	};
+}
 import { createUnitNormalizationInterceptor } from '../units/index.js';
 import { createDataQualityInterceptor } from '../quality/index.js';
 import { createPointNameNormalizationInterceptor } from '../points/index.js';
@@ -50,7 +60,6 @@ export interface FeatureContext {
   anomalyService?: any;
   maintenanceEnergyService?: any;
   discoveryService?: any; // Discovery service for endpoint auto-reload
-  dictionaryManager?: any; // Dictionary manager for MQTT message key compaction
   pipelineService?: PipelineService; // Node-RED payload transform pipeline (optional)
   liveDataInterceptor?: (messages: any[], endpointName: string) => Promise<any[]> | any[];
   eventBus?: { submit: (event: any) => void };
@@ -425,18 +434,12 @@ export class FeatureInitializer {
 				endpoints: devices,
 			};
 
-			// Read compression flags from environment (configured at agent startup)
-			const useMsgpackPoc = process.env.USE_MSGPACK_POC === 'true';
-			const useKeyCompactionPoc = process.env.USE_KEY_COMPACTION_POC === 'true';
 			const useDeflatePoc = process.env.USE_DEFLATE_COMPRESSION === 'true';
 
 			this.features.devicePublish = new DevicePublish(
         AdapterConfig as any,
         logger,
         deviceInfo.uuid,
-        this.context.dictionaryManager,
-        useMsgpackPoc,
-        useKeyCompactionPoc,
         useDeflatePoc,
         anomalyService,
         maintenanceEnergyService,
@@ -764,8 +767,7 @@ export async function initFeatures(ctx: AgentInitContext): Promise<void> {
 		deviceApiPort: ctx.configManager!.getAgentApiPort(),
 		anomalyService: ctx.anomalyService,
 		maintenanceEnergyService: ctx.maintenanceEnergyService,
-		dictionaryManager: ctx.dictionaryManager,
-		pipelineService: ctx.pipelineService,
+pipelineService: ctx.pipelineService,
 		liveDataInterceptor: composeInterceptors(
 			pointNameNormalizationInterceptor,
 			unitNormalizationInterceptor,

@@ -9,8 +9,7 @@ import { ModbusAdapter } from "./modbus/adapter.js";
 import { type ModbusAdapterConfig, normalizeModbusRegisters } from "./modbus/types.js";
 import { MqttAdapter, type MqttReadingEvidence, type MqttShadowOptions } from "./mqtt/adapter.js";
 import { type MqttAdapterConfig } from "./mqtt/types.js";
-import { SocketServer, type ISocketServer } from "../core/socket-server.js";
-import { RustSocketServer } from "../core/rust-socket-server.js";
+import { type ISocketServer, RustSocketServer } from "../core/napi/socket-server.js";
 import {
 	type DeviceDataPoint,
 	type ExternalPluginConfig,
@@ -29,7 +28,7 @@ import { createIdentities, resolveEndpoints } from "../points/configured-point-r
 import { canonicalizeAddress } from "../points/canonical-address.js";
 import { resolveMqttConfiguredFields } from "../points/mqtt-configured-fields.js";
 import { isEventLoopHealthy, getEventLoopDelayMs } from "../system/memory.js";
-import { loadOpcuaBinding, isRustOpcuaAvailable, type OpcuaNative } from "../core/opcua-native.js";
+import { loadOpcuaBinding, isRustOpcuaAvailable, type OpcuaNative } from "../core/napi/opcua-native.js";
 import { explorerMetrics, monitoredReaders, ipcReaders } from "../publish/core/explorer-metrics.js";
 
 // Type-only import.
@@ -546,13 +545,7 @@ export class AdapterManager extends EventEmitter {
 			includeTimestamp: dbOutput.include_timestamp,
 			includeDeviceName: dbOutput.include_device_name,
 		};
-		const useRustIpc = process.env.IPC_ENGINE === "rust";
-		const socket: ISocketServer = useRustIpc
-			? new RustSocketServer(outputConfig, this.logger, `ipc-${protocol}`)
-			: new SocketServer(outputConfig, this.logger);
-		if (useRustIpc) {
-			this.logger.info(`Using Rust-native IPC server for ${protocol}`);
-		}
+		const socket: ISocketServer = new RustSocketServer(outputConfig, this.logger, `ipc-${protocol}`);
 		await socket.start();
 		this.socketServers.set(protocol, socket);
 		return socket;
@@ -1279,10 +1272,21 @@ export class AdapterManager extends EventEmitter {
 		this.opcuaMetricsTimer = setInterval(() => {
 			let totalIncoming = 0;
 			let totalRejected = 0;
+			const now = Date.now();
 
 			for (const [name, sub] of this.rustOpcuaSubscribers) {
 				totalIncoming += sub.getIncomingReadings();
 				totalRejected += sub.getIpcRejectedReadings();
+
+				// Keep lastSeen fresh for connected Rust subscribers
+				if (sub.isConnected()) {
+					const lastUpdated = this.lastSeenAtUpdated.get(name) ?? 0;
+					if (now - lastUpdated >= this.LAST_SEEN_THROTTLE_MS) {
+						this.lastSeenAtUpdated.set(name, now);
+						EndpointModel.updateLastSeenByName(name).catch(() => {});
+						DeviceModel.updateLastSeenByEndpointName(name).catch(() => {});
+					}
+				}
 
 				// Reconnect detection
 				const rc = sub.getReconnectCount();
@@ -1755,6 +1759,94 @@ export class AdapterManager extends EventEmitter {
 		await this.startMQTTAdapter();
 	}
 
+	async addEndpointLive(protocol: string, endpointName: string): Promise<boolean> {
+		const normalizedProtocol = protocol.toLowerCase();
+		this.logger.info(`[addEndpointLive] Adding ${endpointName} to ${normalizedProtocol}`);
+
+		const endpoint = await EndpointModel.getByName(endpointName);
+		if (!endpoint || !endpoint.enabled) {
+			this.logger.warn(`[addEndpointLive] ${endpointName} not found or not enabled`);
+			return false;
+		}
+
+		if (normalizedProtocol === "opcua" && process.env.OPCUA_ENGINE === "rust") {
+			if (this.rustOpcuaSubscribers.has(endpointName)) {
+				this.logger.info(`[addEndpointLive] ${endpointName} already has a Rust subscriber`);
+				return true;
+			}
+
+			const socket = this.socketServers.get("opcua") ?? await this.createSocketServer("opcua");
+			const binding = loadOpcuaBinding();
+			const nativeIpc = (socket as any).native;
+			const senderPtr: number = nativeIpc.createBatchSenderPtr();
+
+			try {
+				const connection = this.normalizeOpcuaConnection(endpoint.name, endpoint.connection) as Record<string, any>;
+				const dataPoints = (endpoint.data_points || []) as Array<Record<string, any>>;
+				if (dataPoints.length === 0) {
+					this.logger.info(`[addEndpointLive] ${endpointName}: no data points, skipping`);
+					return false;
+				}
+
+				const subscriber = new binding.OpcuaSubscriber({
+					endpointUrl: connection.endpointUrl,
+					securityMode: connection.securityMode,
+					securityPolicy: connection.securityPolicy,
+					username: connection.username,
+					password: connection.password,
+					certificateTrustMode: connection.certificateTrustMode,
+				});
+				subscriber.setIpcSender(senderPtr);
+				await subscriber.connect();
+
+				const nodeConfigs = dataPoints.map((dp) => ({
+					nodeId: dp.nodeId as string,
+					deviceName: endpoint.name,
+					metric: dp.name as string || dp.nodeId as string,
+					deviceId: undefined,
+					endpointUuid: endpoint.uuid,
+					deviceUuid: undefined,
+					protocol: "opcua",
+					resolvedDisplayName: undefined,
+					deviceDisplayName: undefined,
+					sourceEndpointName: endpoint.name,
+					pointUuid: undefined,
+					unit: dp.unit as string | undefined,
+					writable: dp.writable as boolean | undefined,
+					rawObjectName: undefined,
+					rawPointName: dp.name as string | undefined,
+					normalizationName: undefined,
+					normalizationDeviceName: undefined,
+				}));
+
+				const publishInterval = (endpoint.connection as any)?.publishingInterval ?? 1000;
+				const samplingInterval = (endpoint.connection as any)?.samplingInterval ?? 500;
+				const deadbandTypeStr = (endpoint.connection as any)?.deadbandType as string | undefined;
+				const deadbandType = deadbandTypeStr === 'absolute' ? 1 : deadbandTypeStr === 'percent' ? 2 : 0;
+				const deadbandValue = (endpoint.connection as any)?.deadbandValue as number | undefined;
+				await subscriber.subscribe(nodeConfigs, publishInterval, samplingInterval, deadbandType, deadbandValue ?? 0);
+
+				monitoredReaders.set(subscriber, () => subscriber.isConnected() ? subscriber.getSubscribedCount() : 0);
+				ipcReaders.set(subscriber, () => ({ server: socket, stats: nativeIpc?.getStats?.() ?? "" }));
+				this.rustOpcuaSubscribers.set(endpointName, subscriber);
+				this.logger.info(`[addEndpointLive] ${endpointName}: Rust subscriber started (${dataPoints.length} nodes)`);
+				return true;
+			} finally {
+				nativeIpc.releaseBatchSenderPtr(senderPtr);
+			}
+		}
+
+		if (normalizedProtocol === "mqtt") {
+			(this.config as any).mqtt = { enabled: true };
+			await this.startMQTTAdapter();
+			return true;
+		}
+
+		this.logger.info(`[addEndpointLive] ${normalizedProtocol} has no targeted add — falling back to full reload`);
+		await this.reloadAdapterGroup(normalizedProtocol);
+		return true;
+	}
+
 	async removeEndpointLive(protocol: string, endpointName: string): Promise<boolean> {
 		const normalizedProtocol = protocol.toLowerCase();
 		this.logger.info(`[removeEndpointLive] Looking for ${endpointName} in ${normalizedProtocol} adapters`);
@@ -1875,17 +1967,17 @@ export class AdapterManager extends EventEmitter {
 		}
 	}
 
-	/** Get endpoint health across configured devices and running adapters. */
-	async getAllDeviceStatuses(): Promise<Record<string, any>> {
+	/** Get endpoint health across configured devices and running adapters.
+	 *  When prefetchedEndpoints is provided, skip the DB query. */
+	async getAllDeviceStatuses(prefetchedEndpoints?: any[]): Promise<Record<string, any>> {
 		const health: Record<string, any> = {};
 
 		this.logger.debug(
 			`getAllDeviceStatuses called - adapters.size: ${this.adapters.size}, keys: [${Array.from(this.adapters.keys()).join(", ")}]`,
 		);
 
-		// Load all configured and discovered devices from the database.
 		try {
-			const allDevices = await EndpointModel.getAll();
+			const allDevices = prefetchedEndpoints ?? await EndpointModel.getAll(undefined, false);
 			const stalenessThresholdMs = 24 * 60 * 60 * 1000; // 24 hours
 
 			this.logger.debug(`Found ${allDevices.length} devices in database`);

@@ -66,7 +66,7 @@ function loadBinding(): OpcuaBinding {
 	if (nativeBinding) return nativeBinding;
 
 	const candidates = [
-		path.join(__dirname, "..", "..", "modules", "adapters", "opcua", "opcua.node"),
+		path.join(__dirname, "..", "..", "..", "modules", "adapters", "opcua", "opcua.node"),
 	];
 
 	for (const candidate of candidates) {

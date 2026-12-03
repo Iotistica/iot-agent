@@ -31,7 +31,7 @@ import {
 } from "./system/memory.js";
 import { type DiscoveryService } from "./discovery/service.js";
 import { type FeatureInitializer } from "./init/features.js";
-import type { ConfigManager } from "./core/config.js";import type { DictionaryManager } from './mqtt/dictionary.js';
+import type { ConfigManager } from "./core/config.js";
 import type { HttpClient } from './lib/http-client.js';import {
 	initCore as runInitCore,
 } from './init/core.js';
@@ -66,7 +66,6 @@ export default class Agent {
 	private simulationOrchestrator?: any; // Simulation framework for testing
 	private discoveryService?: DiscoveryService; // Protocol discovery (Modbus, OPC-UA, CAN, etc.)
 	private configManager!: ConfigManager; // Configuration manager (centralized config access)
-	private dictionaryManager?: DictionaryManager; // MQTT message key compaction (top-level service)
 	private sharedHttpClient?: HttpClient; // Shared HTTP client for connection pooling
 
 	// System settings (config-driven with env var defaults)
@@ -133,7 +132,6 @@ export default class Agent {
 			maintenanceEnergyService: this.maintenanceEnergyService,
 			simulationOrchestrator: this.simulationOrchestrator,
 			discoveryService: this.discoveryService,
-			dictionaryManager: this.dictionaryManager,
 		};
 
 		const initStartedAt = Date.now();
@@ -211,7 +209,6 @@ export default class Agent {
 		this.maintenanceEnergyService = ctx.maintenanceEnergyService ?? undefined;
 		this.simulationOrchestrator = ctx.simulationOrchestrator;
 		this.discoveryService = ctx.discoveryService;
-		this.dictionaryManager = ctx.dictionaryManager;
 	}
 
 	private async startServices(): Promise<void> {
@@ -445,14 +442,6 @@ export default class Agent {
 			});
 			await this.stopLogBackends(cleanupFailures);
 
-			await this.safeStopSubsystem('Dictionary Manager', !!this.dictionaryManager, async () => {
-				try {
-					await this.dictionaryManager?.shutdown();
-				} finally {
-					this.dictionaryManager = undefined;
-				}
-			}, cleanupFailures);
-
 			await this.safeStopSubsystem('Cloud MQTT Client', CloudMqttClient.getInstance().isConnected(), async () => {
 				const mqttManager = CloudMqttClient.getInstance();
 				await mqttManager.disconnect();
@@ -481,7 +470,7 @@ export default class Agent {
 			// No manual removal needed since ConfigManager is garbage collected
 
 			await this.safeStopSubsystem('Buffer database', true, async () => {
-				const { shutdownRustBufferStore } = await import('./core/rust-buffer-store.js');
+				const { shutdownRustBufferStore } = await import('./publish/napi/buffer-store.js');
 				await shutdownRustBufferStore();
 			}, cleanupFailures);
 
@@ -581,14 +570,6 @@ export default class Agent {
 				component: LogComponents.agent,
 			});
 			await this.stopLogBackends(cleanupFailures);
-
-			await this.safeStopSubsystem('Dictionary manager', !!this.dictionaryManager, async () => {
-				try {
-					await this.dictionaryManager?.shutdown();
-				} finally {
-					this.dictionaryManager = undefined;
-				}
-			}, cleanupFailures);
 
 			// SKIP MQTT - keep it running for shell session and MQTT monitoring
 			this.agentLogger?.infoSync('✓ MQTT connection preserved (not restarted)', {

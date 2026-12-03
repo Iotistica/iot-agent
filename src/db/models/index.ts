@@ -31,10 +31,6 @@ export type { OfflineQueueRecord } from './offline-queue.model';
 export { MessageBufferModel } from './buffer.model';
 export type { MessageBufferRecord, BufferStats, BufferAdmissionDecision } from './buffer.model';
 
-// Dictionary persistence (MQTT key compression)
-export { DictionaryModel } from './dictionary.model';
-export type { DictionaryEntry, DictionaryDelta, DictionaryMetadata } from './dictionary.model';
-
 // Schema drift persistence
 export { SchemaDriftModel } from './schema-drift.model';
 export type {

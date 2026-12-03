@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, watch, onMounted } from 'vue'
 import { message, Modal } from 'ant-design-vue'
 import { PlusOutlined, EditOutlined, DeleteOutlined, CheckCircleOutlined, StopOutlined } from '@ant-design/icons-vue'
 import type { TableColumnType } from 'ant-design-vue'
@@ -64,18 +64,13 @@ async function load() {
   loading.value = true
   error.value = null
   try {
-    const [subs, dests, settings, endpoints] = await Promise.all([
+    const [subs, dests, settings] = await Promise.all([
       subscriptionsApi.getAll(),
       destinationsApi.getAll(),
       settingsApi.get(),
-      sourcesApi.getAll().catch(() => []),
     ])
     rows.value = subs
     destinations.value = dests
-    allEndpoints.value = endpoints
-    metricNames.value = endpoints.flatMap((e) =>
-      ((e.data_points ?? []) as { name?: string }[]).map((dp) => dp.name).filter((n): n is string => !!n),
-    )
     const { uuid, tenantId } = settings.agent ?? {}
     if (uuid && tenantId) iotisticaTopicBase.value = buildIotisticaTopicBase(uuid, tenantId)
   } catch (err: unknown) {
@@ -84,6 +79,19 @@ async function load() {
   } finally {
     loading.value = false
   }
+}
+
+let endpointsLoaded = false
+async function loadEndpoints() {
+  if (endpointsLoaded) return
+  try {
+    const endpoints = await sourcesApi.getAll()
+    allEndpoints.value = endpoints
+    metricNames.value = endpoints.flatMap((e) =>
+      ((e.data_points ?? []) as { name?: string }[]).map((dp) => dp.name).filter((n): n is string => !!n),
+    )
+    endpointsLoaded = true
+  } catch { /* non-fatal: drawer source picker will be empty */ }
 }
 
 async function toggleEnabled(row: Subscription) {
@@ -165,6 +173,7 @@ async function bulkDisable() {
   }
 }
 
+watch(drawerOpen, (open) => { if (open) loadEndpoints() })
 onMounted(load)
 </script>
 

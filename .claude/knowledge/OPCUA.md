@@ -61,7 +61,7 @@ Public API: `.client_handle()`, `.id()`, `.item_to_monitor()` → `&ReadValueId`
 
 ## IPC Server
 
-### Rust IPC (`src/core/rust-socket-server.ts`)
+### Rust IPC (`src/core/napi/socket-server.ts`)
 
 - Native addon loaded from `modules/ipc/ipc.node`
 - Constructor: `new NativeIpcServer(socketPath, delimiter, label, databasePath?)`

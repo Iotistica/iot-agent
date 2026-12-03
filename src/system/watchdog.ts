@@ -51,11 +51,16 @@ function normalizeHealthResult(raw: boolean | HealthCheckResult): HealthCheckRes
 	return raw;
 }
 
+export interface WatchdogCallbacks {
+	onDrift?: (driftMs: number, expectedIntervalMs: number) => void;
+	onSkip?: (consecutiveSkips: number) => void;
+}
+
 /**
  * Starts systemd watchdog notifications.
  * Returns async cleanup for shutdown.
  */
-export function startWatchdog(healthCheck?: HealthCheckFn, logger?: AgentLogger): () => Promise<void> {
+export function startWatchdog(healthCheck?: HealthCheckFn, logger?: AgentLogger, callbacks?: WatchdogCallbacks): () => Promise<void> {
 	const socketPath = process.env.NOTIFY_SOCKET;
   
 	if (!socketPath) {
@@ -144,6 +149,7 @@ export function startWatchdog(healthCheck?: HealthCheckFn, logger?: AgentLogger)
 				invocationId
 			});
 			if (!logger) console.warn(`[watchdog] Watchdog timer delayed by ${drift}ms`);
+			try { callbacks?.onDrift?.(drift, intervalMs); } catch { /* best-effort */ }
 		}
 		if (tickInProgress || stopped) return;
 		tickInProgress = true;
@@ -198,6 +204,7 @@ export function startWatchdog(healthCheck?: HealthCheckFn, logger?: AgentLogger)
 					consequence: 'systemd_will_restart'
 				});
 				if (!logger) console.error('[watchdog] Watchdog ping skipped - unhealthy state');
+				try { callbacks?.onSkip?.(consecutiveSkippedPings); } catch { /* best-effort */ }
 			}
 		} catch (error) {
 			consecutiveSkippedPings++;

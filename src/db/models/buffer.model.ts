@@ -1,4 +1,4 @@
-import { getRustBufferStore, type NativeBufferStoreInstance } from '../../core/rust-buffer-store';
+import { getRustBufferStore, type NativeBufferStoreInstance } from '../../publish/napi/buffer-store';
 
 export interface MessageBufferRecord {
   id?: number;

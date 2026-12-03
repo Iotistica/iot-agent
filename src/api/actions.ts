@@ -1496,11 +1496,11 @@ export const deprovisionDevice = async () => {
  * Get all configured endpoints/devices
  * Used by: GET /v1/endpoints
  */
-export const getEndpoints = async (protocol?: string) => {
+export const getEndpoints = async (protocol?: string, includeDataPoints = true) => {
 	const { EndpointModel: EndpointModel } = await import('../db/models/endpoint.model.js');
-	const endpoints = await EndpointModel.getAll(protocol);
+	const endpoints = await EndpointModel.getAll(protocol, includeDataPoints);
 	const deviceHealth = adapterManager
-		? await adapterManager.getAllDeviceStatuses().catch(() => ({} as Record<string, any>))
+		? await adapterManager.getAllDeviceStatuses(endpoints).catch(() => ({} as Record<string, any>))
 		: {};
 
 	return endpoints.map((endpoint: any) => {
@@ -1719,9 +1719,7 @@ export const addEndpoint = async (body: {
 export const updateEndpoint = async (uuidOrName: string, patch: { enabled?: boolean; poll_interval?: number }) => {
 	const { EndpointModel } = await import('../db/models/endpoint.model.js');
 
-	// Try to find by name first, then by uuid
-	const all = await EndpointModel.getAll();
-	const ep = all.find((e: any) => e.name === uuidOrName || e.uuid === uuidOrName);
+	const ep = await EndpointModel.getByUuid(uuidOrName) ?? await EndpointModel.getByName(uuidOrName);
 
 	if (!ep) {
 		throw Object.assign(new Error(`Endpoint not found: ${uuidOrName}`), { statusCode: 404 });
@@ -1744,10 +1742,18 @@ export const updateEndpoint = async (uuidOrName: string, patch: { enabled?: bool
 			resource_id: ep.uuid,
 			metadata: { protocol: ep.protocol, endpoint_name: ep.name },
 		});
-		await adapterManager?.reloadAdapterGroup(ep.protocol).catch((err) => {
-			logger?.warn(`Failed to reload ${ep.protocol} adapter after endpoint update`, err as Error);
+		if (patch.enabled) {
+			adapterManager?.addEndpointLive(ep.protocol, ep.name).catch((err) => {
+				logger?.warn(`Failed to add ${ep.name} to live ${ep.protocol} adapter`, err as Error);
+			});
+		} else {
+			adapterManager?.removeEndpointLive(ep.protocol, ep.name).catch((err) => {
+				logger?.warn(`Failed to remove ${ep.name} from live ${ep.protocol} adapter`, err as Error);
+			});
+		}
+		devicePublish?.reloadAllBindings().catch((err) => {
+			logger?.warn(`Failed to reload publish bindings after endpoint update`, err as Error);
 		});
-		if (devicePublish) await devicePublish.reloadAllBindings();
 	}
 
 	return { uuid: ep.uuid, name: ep.name, enabled: result?.enabled };
@@ -1801,11 +1807,13 @@ export const removeEndpoint = async (uuid: string) => {
 		logger?.info(`[Endpoint] Targeted removal succeeded for ${existing.name} — no adapter restart`);
 	} else {
 		logger?.info(`[Endpoint] Targeted removal not possible for ${existing.name} — falling back to full ${existing.protocol} adapter reload`);
-		await adapterManager?.reloadAdapterGroup(existing.protocol).catch((err) => {
+		adapterManager?.reloadAdapterGroup(existing.protocol).catch((err) => {
 			logger?.warn(`[Endpoint] Full adapter reload failed for ${existing.protocol}: ${err}`);
 		});
 	}
-	if (devicePublish) await devicePublish.reloadAllBindings();
+	devicePublish?.reloadAllBindings().catch((err) => {
+		logger?.warn('Failed to reload publish bindings after endpoint removal', err as Error);
+	});
 };
 
 /**
@@ -1905,7 +1913,11 @@ export const replaceEndpoint = async (
 		}
 	}
 
-	if (existing.name !== body.name && devicePublish) await devicePublish.reloadAllBindings();
+	if (existing.name !== body.name) {
+		devicePublish?.reloadAllBindings().catch((err) => {
+			logger?.warn('Failed to reload publish bindings after endpoint rename', err as Error);
+		});
+	}
 
 	return { uuid, name: body.name, protocol: body.protocol, enabled: updatedEndpoint.enabled };
 };
@@ -2121,7 +2133,7 @@ export const createPublishSubscription = async (body: {
 	topics?: string[];
 	route_json?: Record<string, unknown> | null;
 	payload_format?: 'custom' | 'tags' | 'ecp' | 'ml';
-	compression?: 'json' | 'msgpack' | 'json+deflate' | 'msgpack+deflate' | null;
+	compression?: 'json' | 'json+deflate' | null;
 	ml_dataset_id?: string | null;
 	enabled?: boolean;
 }) => {
@@ -2139,7 +2151,7 @@ export const createPublishSubscription = async (body: {
 		throw new Error(`Invalid payload_format: ${format}`);
 	}
 
-	const VALID_COMPRESSIONS = ['json', 'msgpack', 'json+deflate', 'msgpack+deflate'];
+	const VALID_COMPRESSIONS = ['json', 'json+deflate'];
 	if (body.compression != null && !VALID_COMPRESSIONS.includes(body.compression)) {
 		throw new Error(`Invalid compression: ${body.compression}. Supported: ${VALID_COMPRESSIONS.join(', ')}`);
 	}
@@ -2204,7 +2216,7 @@ export const updatePublishSubscription = async (id: number, body: {
 	topics?: string[];
 	route_json?: Record<string, unknown> | null;
 	payload_format?: 'custom' | 'tags' | 'ecp' | 'ml';
-	compression?: 'json' | 'msgpack' | 'json+deflate' | 'msgpack+deflate' | null;
+	compression?: 'json' | 'json+deflate' | null;
 	ml_dataset_id?: string | null;
 	enabled?: boolean;
 }) => {
@@ -2232,7 +2244,7 @@ export const updatePublishSubscription = async (id: number, body: {
 		}
 	}
 
-	const VALID_COMPRESSIONS = ['json', 'msgpack', 'json+deflate', 'msgpack+deflate'];
+	const VALID_COMPRESSIONS = ['json', 'json+deflate'];
 	if (body.compression != null && !VALID_COMPRESSIONS.includes(body.compression)) {
 		throw new Error(`Invalid compression: ${body.compression}. Supported: ${VALID_COMPRESSIONS.join(', ')}`);
 	}

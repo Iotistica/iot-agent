@@ -229,7 +229,7 @@ async function load(showLoader = true) {
   if (showLoader) loading.value = true
   error.value = null
   try {
-    rows.value = await sourcesApi.getAll()
+    rows.value = await sourcesApi.getAll(undefined, { summary: true })
   } catch (err: unknown) {
     const e = err as { message?: string }
     error.value = e?.message ?? 'Failed to load sources'
@@ -249,10 +249,12 @@ async function loadRules() {
 }
 
 async function toggleEnabled(row: Endpoint) {
+  const prev = row.enabled
+  row.enabled = !prev
   try {
-    await sourcesApi.update(row.uuid, { enabled: !row.enabled })
-    await load(false)
+    await sourcesApi.update(row.uuid, { enabled: !prev })
   } catch {
+    row.enabled = prev
     message.error('Failed to update')
   }
 }

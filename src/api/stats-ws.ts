@@ -2,7 +2,7 @@ import type { Server, IncomingMessage } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { AdminSessionModel } from '../db/models/admin-session.model.js';
 import { parseCookie, SESSION_COOKIE } from './middleware/roles.js';
-import { activityMonitor } from '../publish/core/activity-monitor.js';
+import { activityMonitor } from '../publish/napi/activity-monitor.js';
 import { explorerNativeSnapshot } from '../publish/core/explorer-metrics.js';
 import { MessageBufferModel } from '../db/models/buffer.model.js';
 import { getConfiguredPointsTotal } from './configured-points.js';

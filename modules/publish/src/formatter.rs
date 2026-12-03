@@ -199,7 +199,7 @@ impl PublishFormatter {
         config: BatchConfig,
     ) -> Result<BatchResult> {
         tokio::task::spawn_blocking(move || {
-            set_thread_name("publish-batch");
+            set_thread_name("iot-publish");
             let core_config = to_core_config(&config);
             publish_core::process_batch_impl(messages, &core_config)
                 .map(from_core_result)
@@ -216,7 +216,7 @@ impl PublishFormatter {
     ) -> Result<BatchResult> {
         let json_bytes = json_buf.to_vec();
         tokio::task::spawn_blocking(move || {
-            set_thread_name("publish-batch");
+            set_thread_name("iot-publish");
             let parse_start = Instant::now();
             let messages: Value = serde_json::from_slice(&json_bytes)
                 .map_err(|e| Error::from_reason(format!("JSON parse: {e}")))?;

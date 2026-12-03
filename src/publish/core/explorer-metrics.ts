@@ -17,6 +17,7 @@ export const explorerMetrics = {
 };
 export const monitoredReaders = new Map<object, () => number>();
 export const ipcReaders = new Map<object, () => { server: object | null; stats: string }>();
+export const compactedReaders = new Map<object, () => number>();
 export function explorerNativeSnapshot() {
   let monitored: number | null = monitoredReaders.size ? 0 : null;
   let ipcDiskBytes: number | null = ipcReaders.size ? 0 : null;
@@ -33,5 +34,7 @@ export function explorerNativeSnapshot() {
       ipcDiskBytes! += Number(match[1]);
     }
   } catch { ipcDiskBytes = null; }
-  return { ...explorerMetrics, monitored, ipcDiskBytes };
+  let compactedReadings = 0;
+  try { for (const read of compactedReaders.values()) compactedReadings += read(); } catch { /* best-effort */ }
+  return { ...explorerMetrics, monitored, ipcDiskBytes, compactedReadings };
 }

@@ -41,7 +41,6 @@ function initBrokerMonitor(ctx: AgentInitContext): void {
 export async function initializeConnections(ctx: AgentInitContext): Promise<void> {
 	try {
 		await _connectIotisticaMqtt(ctx);
-		await initializeDictionaryManager(ctx);
 	} catch (error) {
 		ctx.agentLogger?.errorSync(
 			'Failed to initialize connections',
@@ -103,32 +102,6 @@ export async function initializeMqttManager(ctx: AgentInitContext): Promise<void
 	return initializeConnections(ctx);
 }
 
-export async function initializeDictionaryManager(ctx: AgentInitContext): Promise<void> {
-	if (process.env.USE_KEY_COMPACTION_POC !== 'true') {
-		return;
-	}
-
-	try {
-		const { DictionaryManager } = await import('../mqtt/dictionary.js');
-		const mqttManager = CloudMqttClient.getInstance();
-
-		ctx.dictionaryManager = new DictionaryManager(mqttManager, ctx.agentLogger, ctx.agentInfo!.uuid);
-		await ctx.dictionaryManager.initialize();
-
-		ctx.agentLogger?.infoSync('Dictionary manager initialized', {
-			component: LogComponents.mqtt,
-		});
-	} catch (error) {
-		ctx.agentLogger?.errorSync(
-			'Failed to initialize Dictionary Manager',
-			error instanceof Error ? error : new Error(String(error)),
-			{
-				component: LogComponents.agent,
-				note: 'Dictionary compaction will be unavailable',
-			}
-		);
-	}
-}
 
 export async function initContainerManager(ctx: AgentInitContext): Promise<void> {
 	ctx.containerManager = ctx.stateReconciler?.getContainerManager();

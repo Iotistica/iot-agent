@@ -3,7 +3,7 @@ import { getDatabase, transact } from '../sqlite';
 import { readSubscriptionSources, writeSubscriptionSources } from './subscription-sources.js';
 
 export type PublishPayloadFormat = 'custom' | 'tags' | 'ecp' | 'ml';
-export type SubscriptionCompression = 'json' | 'msgpack' | 'json+deflate' | 'msgpack+deflate';
+export type SubscriptionCompression = 'json' | 'json+deflate';
 
 export interface PublishSubscriptionRoute {
 	includeMetrics?: string[];

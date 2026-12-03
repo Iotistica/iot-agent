@@ -1,7 +1,14 @@
 import * as path from "path";
-import type { DeviceDataPoint, SocketOutput, Logger } from "../plugins/types.js";
-import type { ISocketServer } from "./socket-server.js";
-import { getDatabasePath } from "../db/db-path.js";
+import type { DeviceDataPoint, SocketOutput, Logger } from "../../plugins/types.js";
+import { getDatabasePath } from "../../db/db-path.js";
+
+export interface ISocketServer {
+	start(): Promise<void>;
+	stop(): Promise<void>;
+	sendData(dataPoints: DeviceDataPoint[], topic?: string): void;
+	sendControl(payload: Record<string, unknown>, topic?: string): void;
+	isBackpressured?(): boolean;
+}
 
 interface NativeIpcBinding {
 	NativeIpcServer: new (
@@ -31,7 +38,7 @@ let nativeBinding: NativeIpcBinding | null = null;
 function loadNativeBinding(): NativeIpcBinding {
 	if (nativeBinding) return nativeBinding;
 	const candidates = [
-		path.join(__dirname, "..", "..", "modules", "ipc", "ipc.node"),
+		path.join(__dirname, "..", "..", "..", "modules", "ipc", "ipc.node"),
 	];
 	for (const candidate of candidates) {
 		try {

@@ -1027,7 +1027,7 @@ impl OpcuaSubscriber {
         let inner = self.inner.clone();
 
         tokio::task::spawn_blocking(move || -> Result<()> {
-            set_thread_name("opcua-connect");
+            set_thread_name("iot-opcua");
             do_connect(&inner).map_err(|e| Error::from_reason(e))
         })
         .await

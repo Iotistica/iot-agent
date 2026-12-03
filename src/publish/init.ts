@@ -11,16 +11,15 @@ import {
 import { PublishManager, type DatasetAccumulatorEntry, type DeviceContext } from './core/manager.js';
 import { getDatabase } from '../db/sqlite.js';
 import { CloudMqttClient } from '../mqtt/manager.js';
-import type { DictionaryManager } from '../mqtt/dictionary.js';
 import { EventEmitter } from 'events';
+import { compactedReaders } from './core/explorer-metrics.js';
 import { isProLicensed } from '../licensing/runtime.js';
 import { AzurePublishPlugin } from './plugins/azure.js';
 import { AwsPublishPlugin } from './plugins/aws.js';
 import { GcpPublishPlugin } from './plugins/gcp.js';
 import { InfluxDbPublishPlugin } from './plugins/influxdb.js';
-import { MqttPublishPlugin } from './plugins/mqtt.js';
 import { RustMqttPublishPlugin } from './plugins/rust-mqtt.js';
-import { createMqttPublishEngine, type NativeMqttPublishEngine, type MqttBrokerConfig } from '../core/rust-mqtt-engine.js';
+import { createMqttPublishEngine, type NativeMqttPublishEngine, type MqttBrokerConfig } from './napi/mqtt-engine.js';
 import { NoopPublishPlugin } from './plugins/noop.js';
 import { TimescaleDbPublishPlugin } from './plugins/timescaledb.js';
 import { SocketPublishPlugin } from './plugins/socket.js';
@@ -50,9 +49,6 @@ export class DevicePublish extends EventEmitter {
 	private mqttConnection?: MqttConnection;
 	private readonly deviceUuid: string;
 	private isRunning = false;
-	private dictionaryManager?: DictionaryManager; // Dictionary manager for MQTT message key compaction
-	private readonly useMsgpackPoc: boolean;
-	private readonly useKeyCompactionPoc: boolean;
 	private readonly useDeflatePoc: boolean;
 	private anomalyService?: any;
 	private maintenanceEnergyService?: any;
@@ -66,9 +62,6 @@ export class DevicePublish extends EventEmitter {
 		config: DevicePublishConfig & { enabled: boolean },
 		agentLogger: AgentLogger,
 		deviceUuid: string,
-		dictionaryManager?: DictionaryManager, // Optional dictionary manager
-		useMsgpackPoc: boolean = false, // Enable MessagePack compression POC
-		useKeyCompactionPoc: boolean = false, // Enable dictionary key compaction POC
 		useDeflatePoc: boolean = false, // Enable DEFLATE compression POC
 		anomalyService?: any,
 		maintenanceEnergyService?: any,
@@ -128,9 +121,6 @@ export class DevicePublish extends EventEmitter {
 					...(context || {}),
 				}),
 		};
-		this.dictionaryManager = dictionaryManager;
-		this.useMsgpackPoc = useMsgpackPoc;
-		this.useKeyCompactionPoc = useKeyCompactionPoc;
 		this.useDeflatePoc = useDeflatePoc;
 		this.anomalyService = anomalyService;
 		this.maintenanceEnergyService = maintenanceEnergyService;
@@ -238,6 +228,11 @@ export class DevicePublish extends EventEmitter {
 			return;
 		}
 
+		// Eagerly create Rust MQTT engine so it's available when managers are created
+		if (!this.rustMqttEngine) {
+			this.rustMqttEngine = createMqttPublishEngine();
+		}
+
 		// Create and start all devices
 		for (let i = 0; i < deviceConfig.endpoints.length; i++) {
 			const config = deviceConfig.endpoints[i];
@@ -248,12 +243,13 @@ export class DevicePublish extends EventEmitter {
 			if (this.eventBus) device.setEventBus(this.eventBus);
 			this.attachDeviceEventHandlers(device, config.name!);
 			this.devices.push(device);
+			compactedReaders.set(device, () => device.getTotalCompacted());
 			await this.startDeviceManager(device, config);
 		}
 	}
 
 	private async onStop(): Promise<void> {
-		// Stop all devices
+		for (const device of this.devices) compactedReaders.delete(device);
 		await Promise.all(this.devices.map(device => device.stop()));
 
 		this.devices = [];
@@ -428,9 +424,6 @@ export class DevicePublish extends EventEmitter {
 			(publisher, client, logger, endpointName) => this.createPublishPlugin(publisher, client, logger, endpointName),
 			protocolLogger,
 			this.deviceUuid,
-			this.dictionaryManager,
-			this.useMsgpackPoc,
-			this.useKeyCompactionPoc,
 			this.useDeflatePoc,
 			this.anomalyService,
 			'custom',
@@ -482,19 +475,21 @@ export class DevicePublish extends EventEmitter {
 			this.rustMqttEngine = createMqttPublishEngine();
 		}
 
-		if (this.rustMqttEngine && destinationId !== undefined) {
-			try {
-				const brokerConfig = this.buildRustBrokerConfig(config, destinationId, destinationName);
-				if (brokerConfig) {
-					this.logger.info(`[RustMqtt] Using Rust MQTT engine for destination ${destinationName ?? destinationId}`);
-					return new RustMqttPublishPlugin(this.rustMqttEngine, brokerConfig, logger);
-				}
-			} catch (err) {
-				this.logger.warn(`[RustMqtt] Failed to build Rust config, falling back to JS: ${err}`);
-			}
+		if (!this.rustMqttEngine) {
+			throw new Error(`Rust MQTT engine not available — cannot create MQTT plugin for ${destinationName ?? destinationId}`);
 		}
 
-		return MqttPublishPlugin.fromConfig(config, this.agentLogger, logger, destinationId, destinationName);
+		if (destinationId === undefined) {
+			throw new Error(`MQTT destination requires a destinationId (destination: ${destinationName ?? 'unknown'})`);
+		}
+
+		const brokerConfig = this.buildRustBrokerConfig(config, destinationId, destinationName);
+		if (!brokerConfig) {
+			throw new Error(`Failed to build MQTT broker config for ${destinationName ?? destinationId}`);
+		}
+
+		this.logger.info(`[RustMqtt] Using Rust MQTT engine for destination ${destinationName ?? destinationId}`);
+		return new RustMqttPublishPlugin(this.rustMqttEngine, brokerConfig, logger);
 	}
 
 	private buildRustBrokerConfig(

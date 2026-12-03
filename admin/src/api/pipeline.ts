@@ -103,6 +103,7 @@ export interface ExplorerHealth {
   destinationPublishedReadings: number
   destinationFailedMessages: number
   destinationSeen: boolean
+  compactedReadings: number
 }
 
 export const pipelineApi = {

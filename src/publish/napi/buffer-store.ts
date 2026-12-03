@@ -1,5 +1,5 @@
 import * as path from 'path';
-import { getDatabasePath } from '../db/db-path';
+import { getDatabasePath } from '../../db/db-path';
 
 export interface NativeBufferStoreInstance {
 	enqueue(recordJson: string): Promise<number>;
@@ -29,7 +29,7 @@ interface NativeBufferBinding {
 let instance: NativeBufferStoreInstance | null = null;
 
 function loadNativeBinding(): NativeBufferBinding {
-	const bindingPath = path.join(__dirname, '..', '..', 'modules', 'publish', 'publish.node');
+	const bindingPath = path.join(__dirname, '..', '..', '..', 'modules', 'publish', 'publish.node');
 	// eslint-disable-next-line @typescript-eslint/no-require-imports
 	const binding = require(bindingPath) as Record<string, unknown>;
 	if (!binding.NativeBufferStore) {

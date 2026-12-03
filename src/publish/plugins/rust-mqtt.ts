@@ -6,7 +6,7 @@ import type {
   SubscriptionConfig,
   BatchPublishResult,
   ConnectionStatus,
-} from '../../core/rust-mqtt-engine.js';
+} from '../napi/mqtt-engine.js';
 import { explorerMetrics } from '../core/explorer-metrics.js';
 
 class RustMqttClient implements IPublishClient {

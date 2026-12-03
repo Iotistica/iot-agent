@@ -20,6 +20,8 @@ import { healthcheck } from './system/memory';
 import { CloudMqttClient } from './mqtt';
 import { DatabaseModel } from './db/models';
 import { setHealthReporter } from './api/actions';
+import { initLifecycleEvents, emitShutdown, emitCrash, emitFatal, emitWatchdogDrift, emitWatchdogSkip } from './system/lifecycle-events.js';
+import { EventBus } from './events/event-bus.js';
 
 // Heap profiling for memory leak investigation
 // Enable with: ENABLE_HEAP_PROFILING=true HEAP_SNAPSHOT_INTERVAL_MIN=5
@@ -189,6 +191,9 @@ const stopWatchdog = startWatchdog(async () => {
 	if (!ready) return { healthy: false, reason: 'initializing' as const };
 	const ok = await health.isHealthy();
 	return { healthy: ok, reason: ok ? 'ok' as const : 'health_check_failed' as const };
+}, undefined, {
+	onDrift: emitWatchdogDrift,
+	onSkip: emitWatchdogSkip,
 });
 
 // Track if shutdown is in progress
@@ -207,6 +212,7 @@ async function gracefulShutdown(signal: string, exitCode = 0) {
 
 	shuttingDown = true;
 	console.log(`\n${signal} received. Starting graceful shutdown...`);
+	emitShutdown(signal, exitCode);
 
 	// Hard timeout to avoid hang during shutdown (edge devices may stall)
 	const shutdownTimeout = setTimeout(() => {
@@ -260,6 +266,7 @@ function hasSystemdWatchdog(): boolean {
  * up running in.
  */
 function markFatalAndRecover(reason: string): void {
+	emitFatal(reason);
 	health.markFatal(reason);
 
 	if (hasSystemdWatchdog()) {
@@ -294,6 +301,9 @@ process.on('unhandledRejection', (reason, promise) => {
 		promise: String(promise)
 	});
 	
+	// Record the crash event before marking fatal.
+	emitCrash('unhandledRejection', errorMsg);
+
 	// Mark health as fatal. Under systemd, the watchdog withholds pings and
 	// systemd restarts us cleanly (safer than calling process.exit() directly
 	// here — no racing shutdown logic, no risk of a half-alive process).
@@ -313,6 +323,9 @@ process.on('uncaughtException', (error) => {
 		stack: error.stack
 	});
 	
+	// Record the crash event before marking fatal.
+	emitCrash('uncaughtException', error.message);
+
 	// Mark health as fatal — see the unhandledRejection handler above for why
 	// markFatalAndRecover() (not a direct process.exit()) is the right call
 	// both under systemd and under Docker/tini.
@@ -342,6 +355,11 @@ agent.init()
 		registerRuntimeHealthSubsystems();
 		// Start periodic health checks (includes memory) on fixed cadence
 		health.startPeriodicChecks(parseInt(process.env.HEALTH_CHECK_INTERVAL_MS || '30000', 10));
+
+		// Initialize lifecycle event recording (DB is ready after agent.init())
+		const lifecycleEventBus = new EventBus();
+		lifecycleEventBus.start();
+		initLifecycleEvents(lifecycleEventBus, agent.agentLogger);
 
 		// Mark agent as ready - enables watchdog pings
 		// IMPORTANT: Set this BEFORE notifyReady() to ensure health checks work
