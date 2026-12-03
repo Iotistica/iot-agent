@@ -26,21 +26,21 @@ import { getDatabase } from '../db/sqlite';
 import { CloudMqttClient } from '../mqtt/manager';
 import { encodeIfUuid } from '../mqtt/codec';
 import type { AgentUpdater } from '../update/updater';
-import type { DiscoveryService } from '../data/discovery/service';
+import type { DiscoveryService } from '../discovery/service';
 import type { OPCUABrowseRequest } from '../plugins/opcua/discovery';
 import { TailscaleManager } from '../network/vpn/tailscale-manager';
 import type { TailscaleConfig, TailscaleStatus } from '../network/vpn/tailscale-manager';
 import type { DevicePublish } from '../publish/index.js';
-import type { DiscoveryRulesScheduler } from '../data/discovery/rules-scheduler.js';
+import type { DiscoveryRulesScheduler } from '../discovery/rules-scheduler.js';
 import type { AgentFirewall, FirewallMode } from '../network/firewall.js';
 import type { CaptureEngine } from '../network/capture.js';
 import type { AgentEventInput } from '../events/types.js';
 import type { DockerOptions } from 'dockerode';
 import { isProLicensed } from '../licensing/runtime.js';
 import { queueAgentUpdateRequest } from '../update/update-request.js';
-import { generateDeviceCandidates, type DeviceCandidateStrategy } from '../data/discovery/device-candidates.js';
-import { DeviceResolutionStore } from '../data/discovery/device-resolution-store.js';
-import { previewDeviceResolution, resolveConfirmedDevicePoints } from '../data/discovery/device-resolution.js';
+import { generateDeviceCandidates, type DeviceCandidateStrategy } from '../discovery/device-candidates.js';
+import { DeviceResolutionStore } from '../discovery/device-resolution-store.js';
+import { previewDeviceResolution, resolveConfirmedDevicePoints } from '../discovery/device-resolution.js';
 
 type AgentInstance = {
 	getLifecycleState: () => string;

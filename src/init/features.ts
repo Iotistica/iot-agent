@@ -12,8 +12,8 @@ import { LogComponents } from '../logging/types';
 import { isProLicensed as _isProLicensed } from '../licensing/runtime.js';
 import { JobsFeature } from '../jobs/index.js';
 import { ShellHandler } from '../shell/index.js';
-import { DiscoveryService } from '../data/discovery/service.js';
-import { DiscoveryRulesScheduler } from '../data/discovery/rules-scheduler.js';
+import { DiscoveryService } from '../discovery/service.js';
+import { DiscoveryRulesScheduler } from '../discovery/rules-scheduler.js';
 import { BackupScheduler } from '../db/backup-scheduler.js';
 
 import { DevicePublish } from '../publish/index.js';

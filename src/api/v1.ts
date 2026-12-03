@@ -32,7 +32,7 @@ import { requireRole, parseCookie, SESSION_COOKIE } from './middleware/roles.js'
 import { AppMarketplaceModel } from '../db/models/app-marketplace.model.js';
 import type { MarketplaceImage } from '../containers/types.js';
 import { MarketplaceCategoriesModel } from '../db/models/marketplace-categories.model.js';
-import { DeviceCandidateStrategySchema } from '../data/discovery/device-candidates.js';
+import { DeviceCandidateStrategySchema } from '../discovery/device-candidates.js';
 import { OPCUAConnectionSchema } from '../plugins/opcua/types.js';
 import { configuredPointsRouter } from './configured-points.js';
 

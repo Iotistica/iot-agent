@@ -21,7 +21,7 @@ import {
 	getDiscoveryCache, setDiscoveryCache, computeStructuralHash,
 	type DiscoveryCacheEntry, type FolderCacheEntry,
 } from './discovery-cache.js';
-import type { DiscoverySnapshot } from '../../data/discovery/device-candidates.js';
+import type { DiscoverySnapshot } from '../../discovery/device-candidates.js';
 import type { ClientSession } from 'node-opcua-client';
 
 export interface OPCUADiscoveryOptions {

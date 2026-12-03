@@ -1,7 +1,7 @@
 import type { AgentLogger } from '../logging/agent-logger.js';
 import type { FeatureInitializer } from './features.js';
-import type { DiscoveryService } from '../data/discovery/service.js';
-import type { DiscoveryRulesScheduler } from '../data/discovery/rules-scheduler.js';
+import type { DiscoveryService } from '../discovery/service.js';
+import type { DiscoveryRulesScheduler } from '../discovery/rules-scheduler.js';
 import type { BackupScheduler } from '../db/backup-scheduler.js';
 import type { AgentUpdater } from '../update/updater.js';
 import type { AgentFirewall } from '../network/firewall.js';
