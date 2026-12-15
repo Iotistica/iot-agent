@@ -7,7 +7,6 @@ import type { TableColumnType } from 'ant-design-vue'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import { useAuth } from '@/composables/useAuth'
 import SourceDrawer from '@/components/sources/SourceDrawer.vue'
-import DevicesPanel from '@/components/devices/DevicesPanel.vue'
 import DiscoveryDrawer from '@/components/discovery/DiscoveryDrawer.vue'
 import DiscoveryRuleDrawer, { type DiscoveryRulePrefill } from '@/components/discovery/DiscoveryRuleDrawer.vue'
 import DiscoveryRunsDrawer from '@/components/discovery/DiscoveryRunsDrawer.vue'
@@ -23,7 +22,7 @@ const DISCOVERABLE_PROTOCOLS = new Set(['bacnet', 'modbus', 'opcua', 'mqtt'])
 
 const { hasRole } = useAuth()
 const route = useRoute()
-const VALID_TABS = new Set(['sources', 'devices', 'discovery'])
+const VALID_TABS = new Set(['sources', 'discovery'])
 const activeTab = ref(VALID_TABS.has(route.query.tab as string) ? (route.query.tab as string) : 'sources')
 watch(() => route.query.tab, tab => { activeTab.value = VALID_TABS.has(tab as string) ? (tab as string) : 'sources' })
 
@@ -739,10 +738,6 @@ onUnmounted(() => {
     </a-table>
     </a-card>
       </a-tab-pane>
-      <a-tab-pane key="devices" tab="Connected Devices">
-        <DevicesPanel />
-      </a-tab-pane>
-
       <!-- ── Discovery Rules tab ──────────────────────────────────────────── -->
       <a-tab-pane key="discovery" tab="Discovery Rules">
         <div class="heading">

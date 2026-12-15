@@ -33,7 +33,7 @@ const router = createRouter({
       component: () => import('@/views/SourcesView.vue'),
       meta: { title: 'Sources' },
     },
-    { path: '/devices', redirect: '/sources?tab=devices' },
+    { path: '/devices', redirect: '/sources' },
     {
       path: '/assets',
       component: () => import('@/views/AssetsView.vue'),
