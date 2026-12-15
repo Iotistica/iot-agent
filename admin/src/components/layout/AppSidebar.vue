@@ -6,7 +6,6 @@ import {
   CloudUploadOutlined,
   PartitionOutlined,
   ApartmentOutlined,
-  RadarChartOutlined,
   AlertOutlined,
   FundOutlined,
   FileTextOutlined,
@@ -108,11 +107,6 @@ function onMenuClick({ key }: { key: string }) {
         <a-menu-item key="/assets">
           <template #icon><ToolOutlined /></template>
           Assets
-        </a-menu-item>
-
-        <a-menu-item key="/discovery-rules">
-          <template #icon><RadarChartOutlined /></template>
-          Discovery
         </a-menu-item>
 
         <a-menu-item key="/applications">

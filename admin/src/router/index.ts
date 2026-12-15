@@ -43,11 +43,8 @@ const router = createRouter({
     // sidebar — redirect old bookmarks/links rather than 404 them.
     { path: '/maintenance', redirect: '/assets' },
     { path: '/energy', redirect: '/assets' },
-    {
-      path: '/discovery-rules',
-      component: () => import('@/views/DiscoveryRulesView.vue'),
-      meta: { title: 'Discovery' },
-    },
+    { path: '/discovery-rules', redirect: '/sources?tab=discovery' },
+    { path: '/discovery', redirect: '/sources?tab=discovery' },
     {
       path: '/applications',
       component: () => import('@/views/ContainersView.vue'),

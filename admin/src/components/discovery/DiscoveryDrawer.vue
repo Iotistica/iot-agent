@@ -467,7 +467,7 @@ watch(selectedRuleUuid, () => {
         style="width: 100%"
         :disabled="running"
         :options="rules.map(r => ({ value: r.uuid, label: r.name }))"
-        :not-found-content="rules.length === 0 ? 'No rules configured — create one on the Discovery page' : undefined"
+        :not-found-content="rules.length === 0 ? 'No rules configured — create one on the Discovery Rules tab' : undefined"
         allow-clear
       >
         <template #option="{ value: val, label }">
@@ -659,7 +659,7 @@ watch(selectedRuleUuid, () => {
       style="margin: 40px 0"
     >
       <template #extra>
-        <span style="color: var(--text-tertiary); font-size: 13px">Go to the Discovery page to create a rule first.</span>
+        <span style="color: var(--text-tertiary); font-size: 13px">Go to the Discovery Rules tab to create a rule first.</span>
       </template>
     </a-empty>
 
