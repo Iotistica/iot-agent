@@ -92,7 +92,7 @@ function handleUnitChange(newUnit: 'KB' | 'MB'): void {
           :step="0.1"
           style="flex: 1"
           placeholder="1-1000"
-          @update:value="(val) => setMaxPayloadSize(val, maxPayloadSizeUnit)"
+          @update:value="(val: number | null) => setMaxPayloadSize(val, maxPayloadSizeUnit)"
         />
         <a-select
           :value="maxPayloadSizeUnit"
