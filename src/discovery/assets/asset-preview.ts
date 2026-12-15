@@ -387,8 +387,8 @@ export async function previewAssets(request: PreviewRequest) {
 		autoRule: autoRule as Record<string, unknown> | undefined,
 		suggestions: suggestions.map(item => ({
 			type: item.rule.type,
-			template: item.rule.type === 'tag-pattern' ? (item.rule as Extract<typeof item.rule, { type: 'tag-pattern' }>).template : undefined,
-			assetSegment: item.rule.type === 'path-pattern' ? (item.rule as Extract<typeof item.rule, { type: 'path-pattern' }>).assetSegment : undefined,
+			template: item.rule.type === 'tag-pattern' ? item.rule.template : undefined,
+			assetSegment: item.rule.type === 'path-pattern' ? item.rule.assetSegment : undefined,
 			candidateCount: item.candidateCount, coveragePercent: item.coveragePercent,
 			examples: item.examples.slice(0, 4).map(e => e.name),
 		})),

@@ -177,9 +177,9 @@ export class EndpointModel {
 	 * protocol needs the same protection.
 	 */
 	static async findDuplicateConnection(
-    protocol: string,
-    connection: Record<string, any>,
-    excludeUuid?: string
+		protocol: string,
+		connection: Record<string, any>,
+		excludeUuid?: string
 	): Promise<Endpoint | null> {
 
 		if (protocol !== 'opcua' || !connection?.endpointUrl) {

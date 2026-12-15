@@ -14,7 +14,7 @@ function authenticate(req: IncomingMessage): boolean {
 	return !!AdminSessionModel.find(token);
 }
 
-export function attachStatsHandler(server: Server, logger?: AgentLogger): void {
+export function attachStatsHandler(server: Server, _logger?: AgentLogger): void {
 	const wss = new WebSocketServer({ noServer: true });
 	let lastPayload = '';
 	let queueCache: { at: number; value: { count: number; bytes: number } | null } = { at: 0, value: null };

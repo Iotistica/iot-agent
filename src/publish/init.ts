@@ -536,8 +536,8 @@ export class DevicePublish extends EventEmitter {
 
 		const topicTemplate = typeof config.topicTemplate === 'string' && config.topicTemplate.trim().length > 0
 			? config.topicTemplate
-			: typeof config.publishTopicTemplate === 'string' && (config.publishTopicTemplate as string).trim().length > 0
-				? config.publishTopicTemplate as string
+			: typeof config.publishTopicTemplate === 'string' && config.publishTopicTemplate.trim().length > 0
+				? config.publishTopicTemplate
 				: '{topic}';
 
 		return {
@@ -549,8 +549,8 @@ export class DevicePublish extends EventEmitter {
 			path: typeof config.path === 'string'
 				? config.path
 				: parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : undefined,
-			clientId: typeof config.clientId === 'string' && (config.clientId as string).trim().length > 0
-				? config.clientId as string
+			clientId: typeof config.clientId === 'string' && config.clientId.trim().length > 0
+				? config.clientId
 				: generatedClientId,
 			username: typeof config.username === 'string' ? config.username : parsed.username || undefined,
 			password: typeof config.password === 'string' ? config.password : parsed.password || undefined,

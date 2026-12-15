@@ -878,7 +878,7 @@ export class ConfigManager extends EventEmitter {
 					protocol,
 					action: step.action === "registerDevice" ? "added"
 						: step.action === "unregisterDevice" ? "removed"
-						: "modified",
+							: "modified",
 				};
 			};
 			result.changedEndpoints = [...applied.values(), ...steps]

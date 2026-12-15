@@ -6,6 +6,7 @@ import mqtt from 'mqtt';
 import type { IClientOptions, MqttClient } from 'mqtt';
 import type { AgentLogger } from '../../logging/agent-logger.js';
 import { LogComponents } from '../../logging/types.js';
+import type { Socket as NetSocket } from 'node:net';
 import type { MqttConnection, PublishMode } from './types.js';
 
 // If a connection dies this fast after connecting, it's more likely a broker-side
@@ -174,7 +175,7 @@ export abstract class BaseMqttClient extends EventEmitter implements MqttConnect
 			// mqtt.js fires 'reconnect' BEFORE creating the new stream in connect(),
 			// so defer to nextTick to grab the freshly-created socket.
 			process.nextTick(() => {
-				const stream = (client as unknown as { stream?: import('net').Socket }).stream;
+				const stream = (client as unknown as { stream?: NetSocket }).stream;
 				if (!stream || typeof stream.once !== 'function') return;
 				const attemptNum = this.reconnectAttemptCount;
 				const tcpStart = Date.now();

@@ -779,7 +779,7 @@ export async function initFeatures(ctx: AgentInitContext): Promise<void> {
 		deviceApiPort: ctx.configManager!.getAgentApiPort(),
 		anomalyService: ctx.anomalyService,
 		maintenanceEnergyService: ctx.maintenanceEnergyService,
-pipelineService: ctx.pipelineService,
+		pipelineService: ctx.pipelineService,
 		liveDataInterceptor: composeInterceptors(
 			pointNameNormalizationInterceptor,
 			unitNormalizationInterceptor,

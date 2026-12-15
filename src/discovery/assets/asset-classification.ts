@@ -60,7 +60,7 @@ export function classifyAsset(
 		}
 		const choices = template.required.map(options);
 		const owners = new Map<string, number>();
-		function assign(index: number, visited: Set<string>): boolean {
+		const assign = (index: number, visited: Set<string>): boolean => {
 			for (const address of choices[index]) {
 				if (visited.has(address)) continue;
 				visited.add(address);
@@ -71,7 +71,7 @@ export function classifyAsset(
 				}
 			}
 			return false;
-		}
+		};
 		const matched = choices.every((_, i) => assign(i, new Set()));
 		if (!matched) continue;
 		matches.push({

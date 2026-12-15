@@ -100,34 +100,34 @@ let nativeModule: NativeMqttModule | null = null;
 let loadAttempted = false;
 
 function loadNativeModule(): NativeMqttModule | null {
-  if (loadAttempted) return nativeModule;
-  loadAttempted = true;
+	if (loadAttempted) return nativeModule;
+	loadAttempted = true;
 
-  const candidates = [
-    path.join(__dirname, '..', '..', '..', 'modules', 'publish', 'mqtt', 'mqtt-publish.node'),
-  ];
+	const candidates = [
+		path.join(__dirname, '..', '..', '..', 'modules', 'publish', 'mqtt', 'mqtt-publish.node'),
+	];
 
-  for (const candidate of candidates) {
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      nativeModule = require(candidate) as NativeMqttModule;
-      console.info('[RustMqttEngine] Loaded native Rust MQTT module');
-      return nativeModule;
-    } catch {
-      continue;
-    }
-  }
+	for (const candidate of candidates) {
+		try {
+			// eslint-disable-next-line @typescript-eslint/no-require-imports
+			nativeModule = require(candidate) as NativeMqttModule;
+			console.info('[RustMqttEngine] Loaded native Rust MQTT module');
+			return nativeModule;
+		} catch {
+			continue;
+		}
+	}
 
-  console.info('[RustMqttEngine] Native module not available');
-  return null;
+	console.info('[RustMqttEngine] Native module not available');
+	return null;
 }
 
 export function createMqttPublishEngine(): NativeMqttPublishEngine | null {
-  const mod = loadNativeModule();
-  if (!mod) return null;
-  return new mod.MqttPublishEngine();
+	const mod = loadNativeModule();
+	if (!mod) return null;
+	return new mod.MqttPublishEngine();
 }
 
 export function isMqttEngineAvailable(): boolean {
-  return loadNativeModule() !== null;
+	return loadNativeModule() !== null;
 }

@@ -291,9 +291,7 @@ export class MessageBufferSync {
 	}
 
 	private async drainBufferedMessages(): Promise<void> {
-		let cycle = 0;
 		while (this.isFlushRequested && this.publishClient.isConnected()) {
-			cycle++;
 			await this.periodicFlush();
 			if (!this.isFlushRequested) break;
 			await new Promise<void>((resolve) => setTimeout(resolve, 1000));

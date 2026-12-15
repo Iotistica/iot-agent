@@ -2176,7 +2176,7 @@ export const createPublishSubscription = async (body: {
 		}
 	}
 
-if (!TOPIC_OPTIONAL_DESTINATION_TYPES.has(destination.type)) {
+	if (!TOPIC_OPTIONAL_DESTINATION_TYPES.has(destination.type)) {
 		const destinationTopic = typeof body.route_json?.topic === 'string' ? body.route_json.topic.trim() : '';
 		if (!destinationTopic) {
 			throw new Error('route_json.topic is required for external destinations');
@@ -2269,7 +2269,7 @@ export const updatePublishSubscription = async (id: number, body: {
 		}
 	}
 
-if (!TOPIC_OPTIONAL_DESTINATION_TYPES.has(destination.type)) {
+	if (!TOPIC_OPTIONAL_DESTINATION_TYPES.has(destination.type)) {
 		const effectiveRoute = body.route_json !== undefined ? body.route_json : (existing.route_json as Record<string, unknown> | null | undefined);
 		const destinationTopic = typeof effectiveRoute?.topic === 'string' ? effectiveRoute.topic.trim() : '';
 		if (!destinationTopic) {

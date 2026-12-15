@@ -385,7 +385,7 @@ export class PublishManager extends EventEmitter {
 				this.logger?.error('Failed to parse consumer batch JSON', err instanceof Error ? err : undefined, { source: name });
 				return;
 			}
-			const parseMs = performance.now() - parseStart;
+			const _parseMs = performance.now() - parseStart;
 
 			let messagesModified = false;
 			const phaseStart = performance.now();
@@ -459,7 +459,7 @@ export class PublishManager extends EventEmitter {
 			}
 
 			const onlineStart = performance.now();
-			const onlinePhases = await this.publishOnline(topic, data, msgId, baselineSize, messageCount, totalBytes, enriched, name, jsonString, jsonBytes, readingCount, messagesJson, messagesModified);
+			const _onlinePhases = await this.publishOnline(topic, data, msgId, baselineSize, messageCount, totalBytes, enriched, name, jsonString, jsonBytes, readingCount, messagesJson, messagesModified);
 			phaseMs.publishOnlineMs = performance.now() - onlineStart;
 
 		} finally {
@@ -1165,7 +1165,7 @@ export class PublishManager extends EventEmitter {
 				return;
 			}
 
-			const { data, baselineSize, jsonString, jsonBytes } = result;
+			const { data, baselineSize: _baselineSize, jsonString, jsonBytes: _jsonBytes } = result;
 
 			const subscriptionCompression = binding.subscription.compression ?? null;
 			const useDeflate = subscriptionCompression === 'json+deflate';
@@ -1527,8 +1527,8 @@ export class PublishManager extends EventEmitter {
 		datasetConfig?: MlDatasetRecord,
 		maxPacketSizeBytes?: number,
 		maxPointsPerMessage?: number,
-		destinationId?: number,
-		destinationType?: string,
+		_destinationId?: number,
+		_destinationType?: string,
 	): Promise<Array<{ payload: string | Buffer; info?: CompressionInfo; explorerReadingCount?: number }>> {
 		const cachedPayload = compressedPayloadCache.get(cacheKey);
 		if (cachedPayload !== undefined) {
@@ -1882,7 +1882,7 @@ export class PublishManager extends EventEmitter {
 							return;
 						}
 						const compressedPayload = compressed?.compressed ?? jsonString;
-						const compressedSize = Buffer.isBuffer(compressedPayload) ? compressedPayload.length : Buffer.byteLength(compressedPayload as string);
+						const compressedSize = Buffer.isBuffer(compressedPayload) ? compressedPayload.length : Buffer.byteLength(compressedPayload);
 						const info: CompressionInfo = {
 							method: 'json+deflate',
 							originalSize: baselineSize,
