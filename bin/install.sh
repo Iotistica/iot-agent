@@ -445,6 +445,124 @@ should_manage_mosquitto() {
     return 1
 }
 
+install_rust_toolchain() {
+    if command -v cargo >/dev/null 2>&1; then
+        echo "✓ Rust toolchain already installed ($(rustc --version))"
+        return 0
+    fi
+
+    echo "Installing Rust toolchain..."
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+    # shellcheck source=/dev/null
+    . "$HOME/.cargo/env"
+
+    if ! command -v cargo >/dev/null 2>&1; then
+        echo "✗ Error: Rust installation completed but cargo not found on PATH"
+        exit 1
+    fi
+    echo "✓ Rust toolchain installed ($(rustc --version))"
+}
+
+build_rust_modules() {
+    MODULES_DIR="$1"
+
+    if [ ! -f "$MODULES_DIR/Cargo.toml" ]; then
+        echo "Warning: modules/Cargo.toml not found, skipping Rust module build"
+        return 0
+    fi
+
+    echo ""
+    echo "=================================="
+    echo "Building Rust Native Modules"
+    echo "=================================="
+
+    install_rust_toolchain
+
+    # System deps for Rust compilation (openssl needed by opcua crate)
+    apt-get install -y -qq --no-install-recommends libssl-dev pkg-config || {
+        echo "✗ Error: Failed to install Rust build dependencies"
+        exit 1
+    }
+
+    # Limit parallel jobs on memory-constrained devices (< 1 GB available)
+    MEM_AVAILABLE_KB=$(grep MemAvailable /proc/meminfo 2>/dev/null | awk '{print $2}')
+    if [ -n "$MEM_AVAILABLE_KB" ] && [ "$MEM_AVAILABLE_KB" -lt 1048576 ]; then
+        export CARGO_BUILD_JOBS=2
+        echo "  Low memory detected (${MEM_AVAILABLE_KB}K available) — limiting Cargo to 2 parallel jobs"
+    fi
+
+    _RUST_BUILD_LOG=$(mktemp)
+
+    # Build order: shared crates first (ipc-core, publish-core are path deps, cargo handles them),
+    # then each cdylib module. Matches Dockerfile rust-builder stage.
+    RUST_MODULES="ipc adapters/opcua publish publish/mqtt anomaly"
+    for _mod in $RUST_MODULES; do
+        _mod_dir="$MODULES_DIR/$_mod"
+        if [ ! -f "$_mod_dir/package.json" ]; then
+            echo "Warning: $_mod_dir/package.json not found, skipping"
+            continue
+        fi
+
+        _mod_name=$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$_mod_dir/package.json" | head -n 1)
+        _node_file=$(sed -n 's/.*"main"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$_mod_dir/package.json" | head -n 1)
+        echo ""
+        echo "  Building $_mod_name..."
+
+        cd "$_mod_dir"
+
+        # Install @napi-rs/cli (the only devDependency)
+        npm ci > "$_RUST_BUILD_LOG" 2>&1 || {
+            echo "✗ Error: npm ci failed for $_mod_name"
+            cat "$_RUST_BUILD_LOG"
+            rm -f "$_RUST_BUILD_LOG"
+            exit 1
+        }
+
+        # opcua needs static OpenSSL linking
+        _EXTRA_ENV=""
+        if [ "$_mod" = "adapters/opcua" ]; then
+            _EXTRA_ENV="OPENSSL_STATIC=1"
+        fi
+
+        if [ -n "$_EXTRA_ENV" ]; then
+            env $_EXTRA_ENV npm run build > "$_RUST_BUILD_LOG" 2>&1
+        else
+            npm run build > "$_RUST_BUILD_LOG" 2>&1
+        fi
+
+        if [ $? -ne 0 ]; then
+            echo "✗ Error: Rust build failed for $_mod_name"
+            echo "--- Build output ---"
+            cat "$_RUST_BUILD_LOG"
+            rm -f "$_RUST_BUILD_LOG"
+            exit 1
+        fi
+
+        if [ ! -s "$_node_file" ]; then
+            echo "✗ Error: Expected output $_node_file not found after build"
+            rm -f "$_RUST_BUILD_LOG"
+            exit 1
+        fi
+
+        # Strip debug symbols for smaller binary
+        strip --strip-unneeded "$_node_file" 2>/dev/null || true
+
+        # Verify the addon loads
+        if ! node -e "require('./$_node_file')" > /dev/null 2>&1; then
+            echo "✗ Error: Built $_node_file failed to load in Node.js"
+            rm -f "$_RUST_BUILD_LOG"
+            exit 1
+        fi
+
+        echo "  ✓ $_mod_name built and verified"
+    done
+
+    rm -f "$_RUST_BUILD_LOG"
+    cd /opt/iotistic/agent
+    echo ""
+    echo "✓ All Rust native modules built successfully"
+}
+
 is_port_in_use() {
     local port="$1"
     if command -v ss >/dev/null 2>&1; then
@@ -1081,6 +1199,13 @@ echo ""
         fi
         echo "✓ Agent built successfully"
 
+        # Build Rust native modules (IPC, OPC UA, publish, MQTT, anomaly)
+        if [ -d /opt/iotistic/agent/modules ]; then
+            build_rust_modules /opt/iotistic/agent/modules
+        else
+            echo "Warning: modules/ directory not found, skipping Rust module build"
+        fi
+
         # Build web admin UI
         if [ -d /opt/iotistic/agent/admin ]; then
             echo ""
@@ -1144,6 +1269,30 @@ echo ""
             fi
             rm -f "$_BUILD_LOG"
             echo "✓ Native modules compiled for aarch64"
+        fi
+
+        # Verify Rust native modules load; rebuild from source if they don't.
+        # Tarballs are architecture-specific but a mismatch (e.g. generic tarball
+        # deployed on armhf) requires a local Rust compilation.
+        if [ -d /opt/iotistic/agent/modules ]; then
+            RUST_MODULES_OK=yes
+            for _node_file in modules/ipc/ipc.node modules/adapters/opcua/opcua.node modules/publish/publish.node modules/publish/mqtt/mqtt-publish.node modules/anomaly/anomaly.node; do
+                if [ ! -f "/opt/iotistic/agent/$_node_file" ]; then
+                    echo "  Missing: $_node_file"
+                    RUST_MODULES_OK=no
+                elif ! (cd /opt/iotistic/agent && node -e "require('./$_node_file')" > /dev/null 2>&1); then
+                    echo "  Failed to load: $_node_file"
+                    RUST_MODULES_OK=no
+                fi
+            done
+
+            if [ "$RUST_MODULES_OK" = "no" ]; then
+                echo ""
+                echo "Rust native modules missing or incompatible with this architecture — rebuilding from source..."
+                build_rust_modules /opt/iotistic/agent/modules
+            else
+                echo "✓ Rust native modules verified"
+            fi
         fi
 
         # Verify admin UI is included in the tarball
