@@ -41,12 +41,6 @@ export interface PersistedTypeFrequency {
 	total: number;
 }
 
-/**
- * One device's learned schema-drift state. An endpoint that multiplexes many
- * devices (e.g. a shared BACnet pipe) persists one of these per device,
- * keyed by device identity, instead of a single flat baseline for the whole
- * endpoint — see SchemaDriftDetector's per-device model.
- */
 export interface PersistedDeviceDriftState {
 	baselineFields: string[];
 	baselineTypeFreq: Record<string, PersistedTypeFrequency>;
@@ -61,6 +55,21 @@ export interface PersistedDeviceDriftState {
 }
 
 export interface PersistedBaselineState {
+	endpointName: string;
+	baselineFields: string[];
+	baselineTypeFreq: Record<string, PersistedTypeFrequency>;
+	missingStreakByField: Record<string, number>;
+	totalBatches: number;
+	warmupSeen: number;
+	tombstones?: Record<string, number>;
+	newFieldCounts?: Record<string, number>;
+	newFieldFirstSeen?: Record<string, number>;
+	newFieldTypeFreq?: Record<string, PersistedTypeFrequency>;
+	newFieldLastSeen?: Record<string, number>;
+}
+
+/** @deprecated Legacy shape — kept for backward-compatible deserialization of old persisted data. */
+export interface LegacyDeviceBaselineState {
 	endpointName: string;
 	devices: Record<string, PersistedDeviceDriftState>;
 }
@@ -93,6 +102,10 @@ export class SchemaDriftModel {
 		return getDatabase();
 	}
 
+	private static insertCount = 0;
+	private static readonly TRIM_EVERY = 500;
+	private static readonly MAX_ROWS = 50_000;
+
 	static saveDrift(event: SchemaDriftEvent): void {
 		this.getDb()
 			.prepare(`
@@ -123,6 +136,25 @@ export class SchemaDriftModel {
 				event.timestamp instanceof Date ? event.timestamp.toISOString() : (event.timestamp ?? new Date().toISOString()),
 				event.details ? JSON.stringify(event.details) : null,
 			);
+
+		if (++this.insertCount % this.TRIM_EVERY === 0) {
+			this.trimOldEntries();
+		}
+	}
+
+	static trimOldEntries(): void {
+		try {
+			this.getDb().prepare(`
+				DELETE FROM ${this.driftTable}
+				WHERE id NOT IN (
+					SELECT id FROM ${this.driftTable}
+					ORDER BY detected_at DESC
+					LIMIT ${this.MAX_ROWS}
+				)
+			`).run();
+		} catch {
+			// non-fatal
+		}
 	}
 
 	static saveBaseline(state: PersistedBaselineState): void {

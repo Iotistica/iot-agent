@@ -439,6 +439,73 @@ export class AnomalyStorageService {
 	}
 
 	/**
+	 * Store a baseline from pre-computed statistics (e.g. exported from Rust engine).
+	 * Unlike storeBaseline(), does not require a raw value buffer.
+	 */
+	async storeBaselineFromStats(
+		metric: string,
+		stats: { sampleCount: number; mean: number; stdDev: number; median: number; mad: number },
+		calculatedAt: number,
+		timeSlot: number = -1,
+		profile: string | null = null,
+		deviceState: CanonicalDeviceState = 'unknown',
+		deviceId: string = 'unknown-device'
+	): Promise<void> {
+		try {
+			const schema = this.getBaselineSchema();
+
+			const record: AnomalyBaselineInsertRecord = {
+				metric,
+				profile: profile ?? '',
+				mean: stats.mean,
+				median: stats.median,
+				std_dev: stats.stdDev,
+				mad: stats.mad,
+				min: null,
+				max: null,
+				q1: null,
+				q3: null,
+				iqr: null,
+				sample_count: stats.sampleCount,
+				calculated_at: calculatedAt,
+				window_start: null,
+				window_end: null,
+			};
+
+			if (schema.hasTimeSlot) {
+				record.time_slot = timeSlot;
+			}
+			if (schema.hasDeviceState) {
+				record.device_state = deviceState;
+			}
+			if (schema.hasDeviceId) {
+				record.device_id = deviceId;
+			}
+
+			const conflictColumns: Array<keyof AnomalyBaselineInsertRecord & string> = ['metric', 'profile'];
+			if (schema.hasTimeSlot) {
+				conflictColumns.push('time_slot');
+			}
+			if (schema.hasDeviceState) {
+				conflictColumns.push('device_state');
+			}
+			if (schema.hasDeviceId) {
+				conflictColumns.push('device_id');
+			}
+
+			const { sql, values } = this.buildInsertStatementForTable('anomaly_baselines', record, conflictColumns);
+			this.db.prepare(sql).run(...values as SQLInputValue[]);
+		} catch (error) {
+			this.logger?.errorSync('Failed to store anomaly baseline', error as Error, {
+				component: 'Anomaly',
+				metric,
+				device_id: deviceId,
+				device_state: deviceState,
+			});
+		}
+	}
+
+	/**
 	* Check if sufficient baselines exist for warm-up skip logic
 	* Returns true if baselines exist for at least minCoveragePercent of metrics with minSamples each
 	*/

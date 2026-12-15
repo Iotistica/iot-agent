@@ -82,11 +82,47 @@ describe('pointNameNormalizationInterceptor', () => {
 		expect(r2[0].pointIdentity.sourceAddress).toBeUndefined();
 	});
 
-	it('carries rawDeviceName through from message.deviceName when present', () => {
+	it('uses deviceName as source segment (not device) — produces source.point format', () => {
 		const interceptor = createPointNameNormalizationInterceptor();
 		const messages = [{ metric: 'SAT', value: 1, deviceName: 'AHU-1' }];
 		const result = interceptor(messages, 'endpoint-1') as any[];
+		expect(result[0].pointIdentity.normalizedName).toBe('ahu_1.sat');
+		expect(result[0].pointIdentity.rawDeviceName).toBeUndefined();
+	});
+
+	it('carries rawDeviceName through from normalizationDeviceName when it differs from source', () => {
+		const interceptor = createPointNameNormalizationInterceptor();
+		const messages = [{ metric: 'SAT', value: 1, sourceEndpointName: 'bacnet-conn-1', normalizationDeviceName: 'AHU-1' }];
+		const result = interceptor(messages, 'endpoint-1') as any[];
 		expect(result[0].pointIdentity.rawDeviceName).toBe('AHU-1');
+		expect(result[0].pointIdentity.normalizedName).toBe('bacnet_conn_1.ahu_1.sat');
+	});
+
+	it('keeps same-named OPC UA points under different equipment folders distinct when no device identity applies', () => {
+		const interceptor = createPointNameNormalizationInterceptor();
+		const reading = (folder: string, extra: Record<string, unknown> = {}) => ({
+			protocol: 'opcua', metric: 'analoginput0002', sourceEndpointName: 'sim-1',
+			endpoint_uuid: 'ep-1', device_uuid: 'ep-1', normalizationDeviceName: folder, ...extra,
+		});
+		const messages = [reading('Motor02'), reading('Tank01'), reading('Motor02')];
+		const result = interceptor(messages, 'sim-1') as any[];
+
+		expect(result[0].pointIdentity.normalizedName).toBe('sim_1.motor02.analoginput0002');
+		expect(result[1].pointIdentity.normalizedName).toBe('sim_1.tank01.analoginput0002');
+		expect(result[1].pointIdentity.provisionalPointId).not.toBe(result[0].pointIdentity.provisionalPointId);
+		expect(result[2].pointIdentity.provisionalPointId).toBe(result[0].pointIdentity.provisionalPointId);
+		expect(result[0].pointIdentity.rawName).toBe('analoginput0002');
+	});
+
+	it('does not scope points of an identified device or of other protocols', () => {
+		const interceptor = createPointNameNormalizationInterceptor();
+		const messages = [
+			{ protocol: 'opcua', metric: 'temp', sourceEndpointName: 'sim-1', endpoint_uuid: 'ep-1', device_uuid: 'dev-1', normalizationDeviceName: 'AHU-1' },
+			{ protocol: 'bacnet', metric: 'temp', sourceEndpointName: 'sim-1', endpoint_uuid: 'ep-1', device_uuid: 'ep-1', normalizationDeviceName: 'AHU-1' },
+		];
+		const result = interceptor(messages, 'sim-1') as any[];
+		expect(result[0].pointIdentity.normalizedName).toBe('sim_1.ahu_1.temp');
+		expect(result[1].pointIdentity.rawName).toBe('temp');
 	});
 
 	it('fault isolation: a malformed reading (non-extensible) is skipped without affecting other readings in the same batch', () => {

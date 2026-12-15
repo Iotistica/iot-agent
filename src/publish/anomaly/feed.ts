@@ -19,6 +19,11 @@ export class AnomalyFeed {
 	private batchMetricLabels = new Map<string, string>();
 	private currentService?: any;
 
+	// Native batch path — bypasses per-point processDataPoint when Rust engine is active
+	private useNativeBatch = false;
+	private pendingReadings: Array<{m: string; v: number; ts: number; did: string; ds: string; q?: string; w?: boolean; src?: string; unit?: string; dn?: string}> = [];
+	private warmupEndLogged = false;
+
 	constructor(
 		private readonly getService: () => any | undefined,
 		private readonly deviceUuid: string,
@@ -27,7 +32,7 @@ export class AnomalyFeed {
 		private readonly getMaintenanceEnergyService?: () => any | undefined,
 	) {}
 
-	processBatch(messages: unknown[], deviceName: string): void {
+	processBatch(messages: unknown[], sourceName: string): void {
 		const service = this.getService();
 		const hasService = !!service;
 
@@ -35,7 +40,7 @@ export class AnomalyFeed {
 			this.logger?.debug(
 				"Anomaly processing skipped",
 				{
-					source: deviceName,
+					source: sourceName,
 					protocol: this.protocol,
 					messages: messages.length,
 					reason: "service unavailable",
@@ -44,7 +49,26 @@ export class AnomalyFeed {
 			return;
 		}
 
+		// Skip anomaly feed entirely when no rules are enabled or during warmup.
+		// System metric rules (cpu_usage, memory_percent) go through processDataPoint,
+		// not the endpoint feed — no point iterating 1000+ OPC UA readings here.
+		if (!service.hasEnabledRules?.()) return;
+		if (service.isWarmingUp()) return;
+
 		this.currentService = service;
+		this.useNativeBatch = !!service.hasNativeFeedBatch?.();
+		this.pendingReadings = [];
+
+		if (!this.warmupEndLogged) {
+			this.warmupEndLogged = true;
+			this.logger?.info("[Anomaly] *** Warmup period ended — anomaly detection now active ***", {
+				source: sourceName,
+				protocol: this.protocol,
+				useNativeBatch: this.useNativeBatch,
+				hasRustEngine: !!service.hasRustEngine?.(),
+				hasNativeFeedBatch: !!service.hasNativeFeedBatch?.(),
+			});
+		}
 
 		const timestampMs = Date.now();
 		this.batchVisited = new WeakSet();
@@ -55,34 +79,51 @@ export class AnomalyFeed {
 
 		try {
 			for (const data of messages) {
-				this.extractNumericFields(data, deviceName, timestampMs);
+				this.extractNumericFields(data, sourceName, timestampMs);
 			}
 		} finally {
 			this.currentService = undefined;
 		}
 
+		// Native batch path: send lightweight tuples to Rust for config matching + detection
+		if (this.useNativeBatch && this.pendingReadings.length > 0) {
+			this.logger?.debug("Anomaly feed", {
+				source: sourceName,
+				readings: this.pendingReadings.length,
+			});
+			service.processFeedBatchNative(this.pendingReadings, sourceName, this.protocol || '');
+			this.pendingReadings = [];
+		} else {
+			this.logger?.debug("[Anomaly] feed → JS flushBatch", {
+				source: sourceName,
+				processed: this.batchProcessedMetrics.size,
+			});
+			service.flushBatch();
+		}
+
 		if (this.batchProcessedMetrics.size > 0 && this.batchSkippedMetrics.size < this.batchCandidateMetrics.size) {
 			this.logger?.debug("Anomaly processing complete", {
-				source: deviceName,
+				source: sourceName,
 				protocol: this.protocol,
 				messages: messages.length,
 				extractedMetrics: this.batchProcessedMetrics.size,
-				sampleMetrics: Array.from(this.batchProcessedMetrics).slice(0, 10),
+				skippedMetrics: this.batchSkippedMetrics.size,
+				candidateMetrics: this.batchCandidateMetrics.size,
+			});
+		} else if (this.batchSkippedMetrics.size > 0) {
+			this.logger?.debug("Anomaly evaluation summary", {
+				source: sourceName,
+				protocol: this.protocol,
+				messages: messages.length,
+				candidateMetrics: this.batchCandidateMetrics.size,
+				evaluatedMetrics: this.batchProcessedMetrics.size,
+				skippedMetrics: this.batchSkippedMetrics.size,
+				sampleSkippedMetrics: Array.from(this.batchSkippedMetrics).slice(0, 10),
+				sampleSkippedLabels: Array.from(this.batchSkippedMetrics)
+					.slice(0, 10)
+					.map((metricKey) => this.batchMetricLabels.get(metricKey) || metricKey),
 			});
 		}
-
-		this.logger?.debug("Anomaly evaluation summary", {
-			source: deviceName,
-			protocol: this.protocol,
-			messages: messages.length,
-			candidateMetrics: this.batchCandidateMetrics.size,
-			evaluatedMetrics: this.batchProcessedMetrics.size,
-			skippedMetrics: this.batchSkippedMetrics.size,
-			sampleSkippedMetrics: Array.from(this.batchSkippedMetrics).slice(0, 10),
-			sampleSkippedLabels: Array.from(this.batchSkippedMetrics)
-				.slice(0, 10)
-				.map((metricKey) => this.batchMetricLabels.get(metricKey) || metricKey),
-		});
 	}
 
 	getLastBatchCandidateCount(): number { return this.batchCandidateMetrics.size; }
@@ -104,13 +145,13 @@ export class AnomalyFeed {
 	// Canonical 3-part key: <endpointDeviceUuid>_<deviceIdentifier>_<fieldName>
 	private buildMetricKey(
 		deviceIdentifier: string | undefined,
-		deviceName: string,
+		sourceName: string,
 		fieldName: string,
 	): string {
 		const identifier =
 			typeof deviceIdentifier === "string" && deviceIdentifier.trim()
 				? deviceIdentifier.trim()
-				: deviceName || "unknown";
+				: sourceName || "unknown";
 		const metricKey = `${this.deviceUuid}_${identifier}_${fieldName}`;
 
 		// this.logger?.debug('Built metricKey', {
@@ -176,7 +217,10 @@ export class AnomalyFeed {
 		this.batchProcessedMetrics.add(dedupKey);
 		service.processDataPoint({ metric: metricKey, ...point });
 
-		const configured = service.isMetricConfigured(metricKey);
+		const configured = service.isMetricConfigured(metricKey, {
+			protocol: point.protocol ?? this.protocol,
+			sourceName: point.tags?.deviceName,
+		});
 		if (!configured) {
 			this.batchSkippedMetrics.add(metricKey);
 			return false;
@@ -192,7 +236,7 @@ export class AnomalyFeed {
 	 * either `fieldName` (reading-object/array dispatch) or `field` (direct-
 	 * numeric/generic-walk dispatch) — the bare metric name, as opposed to
 	 * `metricKey`'s full canonical `{endpointUuid}_{deviceIdentifier}_{field}`
-	 * form, since asset_metrics bindings are keyed on the bare name (see
+	 * form, since asset_point_bindings are keyed on the bare name (see
 	 * AssetDrawer.vue's metric-binding picker in iot-agent's admin).
 	 * Failures here must never affect anomaly dispatch — hence the try/catch.
 	 */
@@ -241,24 +285,39 @@ export class AnomalyFeed {
 	// Bare number payload — no device wrapper, falls back to endpoint identity.
 	private dispatchDirectNumeric(
 		value: number,
-		deviceName: string,
+		sourceName: string,
 		timestampMs: number,
 		prefix: string,
 	): void {
 		const fieldName = prefix || "value";
-		const metricKey = this.buildMetricKey(undefined, deviceName, fieldName);
-		const fallbackDeviceId = deviceName ? `endpoint:${deviceName}` : undefined;
+		const metricKey = this.buildMetricKey(undefined, sourceName, fieldName);
+		const fallbackDeviceId = sourceName ? `endpoint:${sourceName}` : undefined;
 
 		this.logger?.warn(
 			"No explicit deviceId in payload; using fallback identity",
 			{
-				device: deviceName,
+				source: sourceName,
 				protocol: this.protocol,
 				metricKey,
 				fallbackDeviceId,
 				reason: "direct_numeric_payload",
 			},
 		);
+
+		// Native batch path
+		if (this.useNativeBatch && fallbackDeviceId) {
+			this.batchCandidateMetrics.add(metricKey);
+			this.pendingReadings.push({
+				m: metricKey,
+				v: value,
+				ts: timestampMs,
+				did: fallbackDeviceId,
+				ds: '',
+				q: "GOOD",
+			});
+			this.dispatchToMaintenanceEnergy({ value, tags: { field: fieldName } });
+			return;
+		}
 
 		this.dispatchToAnomaly(metricKey, {
 			source: "endpoint",
@@ -270,8 +329,8 @@ export class AnomalyFeed {
 			quality: "GOOD",
 			deviceId: fallbackDeviceId,
 			tags: {
-				deviceName,
-				endpointId: deviceName,
+				deviceName: sourceName,
+				endpointId: sourceName,
 				field: fieldName,
 			},
 		});
@@ -287,10 +346,10 @@ export class AnomalyFeed {
 	// OPC-UA reading object: { deviceName, metric|name, value, ... }
 	private dispatchReadingObject(
 		data: any,
-		parentDeviceName: string,
+		parentSourceName: string,
 		timestampMs: number,
 	): void {
-		const readingDeviceName: string = this.resolveDisplayDeviceName(data, parentDeviceName);
+		const readingDeviceName: string = this.resolveDisplayDeviceName(data, parentSourceName);
 		const payloadDeviceUuid: string | undefined =
 			data.device_uuid || data.deviceUuid;
 		const fieldName: string = data.metric || data.name;
@@ -298,13 +357,7 @@ export class AnomalyFeed {
 		const quality: string = data.quality || "GOOD";
 
 		if (value === undefined) {
-			this.logger?.debug("Skipping non-numeric reading", {
-				source: parentDeviceName,
-				protocol: this.protocol,
-				deviceName: readingDeviceName,
-				field: fieldName,
-				rawType: typeof data.value,
-			});
+			
 			return;
 		}
 
@@ -313,13 +366,31 @@ export class AnomalyFeed {
 			this.logger?.warn(
 				"Skipping reading: no normalized point identity with a device key (point-name interceptor did not tag this reading, or found no device identity on it)",
 				{
-					device: parentDeviceName,
+					source: parentSourceName,
 					protocol: this.protocol,
 					fieldName,
 					deviceName: readingDeviceName,
 					reason: "reading_object_missing_point_identity",
 				},
 			);
+			return;
+		}
+
+		// Native batch path — push lightweight tuple, skip full DataPoint construction
+		if (this.useNativeBatch) {
+			this.batchCandidateMetrics.add(pointIdentity.normalizedName);
+			this.pendingReadings.push({
+				m: pointIdentity.normalizedName,
+				v: value,
+				ts: timestampMs,
+				did: pointIdentity.deviceKey,
+				ds: String(data.deviceState ?? data.state ?? data.status ?? ''),
+				q: quality === "GOOD" || quality === "Good" ? "GOOD" : "BAD",
+				w: data.writable || undefined,
+				unit: data.unit || undefined,
+				dn: readingDeviceName || undefined,
+			});
+			this.dispatchToMaintenanceEnergy({ value, tags: { fieldName } });
 			return;
 		}
 
@@ -338,7 +409,7 @@ export class AnomalyFeed {
 			deviceId: pointIdentity.deviceKey,
 			...(data.writable && { writable: true }),
 			tags: {
-				endpointId: parentDeviceName,
+				endpointId: parentSourceName,
 				...(payloadDeviceUuid && { deviceUuid: payloadDeviceUuid }),
 				deviceName: readingDeviceName,
 				fieldName,
@@ -349,16 +420,15 @@ export class AnomalyFeed {
 	// Modbus readings array: [{ deviceName, metric|registerName, value, ... }]
 	private dispatchReadingsArray(
 		readings: any[],
-		parentDeviceName: string,
+		parentSourceName: string,
 		timestampMs: number,
 	): void {
 		for (const reading of readings) {
 			if (typeof reading !== "object" || reading === null) continue;
 
-			const readingDeviceName: string = this.resolveDisplayDeviceName(reading, parentDeviceName);
+			const readingDeviceName: string = this.resolveDisplayDeviceName(reading, parentSourceName);
 			const payloadDeviceUuid: string | undefined =
 				reading.device_uuid || reading.deviceUuid;
-			// metric (standard) > registerName (Modbus) > name (legacy)
 			const fieldName: string | undefined =
 				reading.metric || reading.registerName || reading.name;
 			const value = this.toFiniteNumber(reading.value);
@@ -367,33 +437,40 @@ export class AnomalyFeed {
 			if (!fieldName) continue;
 
 			if (value === undefined) {
-				this.logger?.debug("Skipping non-numeric reading", {
-					source: parentDeviceName,
-					protocol: this.protocol,
-					deviceName: readingDeviceName,
-					field: fieldName,
-					rawType: typeof reading.value,
-				});
+				
 				continue;
 			}
 
-			// The interceptor tags every element of a readings[] array
-			// individually (src/points/interceptor.ts), so this reading
-			// carries its own pointIdentity the same as a single reading object
-			// does — see readPointIdentity()'s doc comment for what "missing"
-			// means here.
 			const pointIdentity = this.readPointIdentity(reading);
 			if (!pointIdentity) {
 				this.logger?.warn(
 					"Skipping reading: no normalized point identity with a device key (point-name interceptor did not tag this reading, or found no device identity on it)",
 					{
-						device: parentDeviceName,
+						source: parentSourceName,
 						protocol: this.protocol,
 						fieldName,
 						deviceName: readingDeviceName,
 						reason: "readings_array_missing_point_identity",
 					},
 				);
+				continue;
+			}
+
+			// Native batch path
+			if (this.useNativeBatch) {
+				this.batchCandidateMetrics.add(pointIdentity.normalizedName);
+				this.pendingReadings.push({
+					m: pointIdentity.normalizedName,
+					v: value,
+					ts: timestampMs,
+					did: pointIdentity.deviceKey,
+					ds: String(reading.deviceState ?? reading.state ?? reading.status ?? ''),
+					q: quality === "GOOD" || quality === "Good" ? "GOOD" : "BAD",
+					w: reading.writable || undefined,
+					unit: reading.unit || undefined,
+					dn: readingDeviceName || undefined,
+				});
+				this.dispatchToMaintenanceEnergy({ value, tags: { fieldName } });
 				continue;
 			}
 
@@ -412,7 +489,7 @@ export class AnomalyFeed {
 				deviceId: pointIdentity.deviceKey,
 				...(reading.writable && { writable: true }),
 				tags: {
-					endpointId: parentDeviceName,
+					endpointId: parentSourceName,
 					...(payloadDeviceUuid && { deviceUuid: payloadDeviceUuid }),
 					deviceName: readingDeviceName,
 					fieldName,
@@ -425,7 +502,7 @@ export class AnomalyFeed {
 	// Fast-paths (in order): bare number → OPC-UA object → Modbus array → generic walk.
 	private extractNumericFields(
 		data: any,
-		deviceName: string,
+		sourceName: string,
 		timestampMs: number,
 		prefix = "",
 		depth = 0,
@@ -433,7 +510,7 @@ export class AnomalyFeed {
 		if (depth > AnomalyFeed.MAX_RECURSION_DEPTH) return;
 
 		if (typeof data === "number") {
-			this.dispatchDirectNumeric(data, deviceName, timestampMs, prefix);
+			this.dispatchDirectNumeric(data, sourceName, timestampMs, prefix);
 			return;
 		}
 
@@ -449,12 +526,12 @@ export class AnomalyFeed {
 			(data.metric || data.name) &&
 			data.value !== undefined
 		) {
-			this.dispatchReadingObject(data, deviceName, timestampMs);
+			this.dispatchReadingObject(data, sourceName, timestampMs);
 			return;
 		}
 
 		if (Array.isArray(data) && prefix === "readings") {
-			this.dispatchReadingsArray(data, deviceName, timestampMs);
+			this.dispatchReadingsArray(data, sourceName, timestampMs);
 			return;
 		}
 
@@ -478,7 +555,7 @@ export class AnomalyFeed {
 					this.logger?.warn(
 						"Skipping reading: no real device identity on payload (neither deviceId nor device_uuid)",
 						{
-							device: deviceName,
+							source: sourceName,
 							protocol: this.protocol,
 							field: metricName,
 							reason: "nested_numeric_missing_device_id",
@@ -487,16 +564,27 @@ export class AnomalyFeed {
 					continue;
 				}
 
-				// No point-name interceptor coverage for arbitrary nested
-				// multi-field objects (it tags the containing reading once, not
-				// per nested key) — buildMetricKey() stays the naming scheme
-				// here, not a fallback, the only one that ever applied to this
-				// shape.
 				const metricKey = this.buildMetricKey(
 					payloadDeviceUuid,
-					deviceName,
+					sourceName,
 					metricName,
 				);
+
+				// Native batch path
+				if (this.useNativeBatch) {
+					this.batchCandidateMetrics.add(metricKey);
+					this.pendingReadings.push({
+						m: metricKey,
+						v: num,
+						ts: timestampMs,
+						did: effectiveDeviceId,
+						ds: String(rawState ?? ''),
+						q: "GOOD",
+						w: data.writable || undefined,
+					});
+					this.dispatchToMaintenanceEnergy({ value: num, tags: { field: metricName } });
+					continue;
+				}
 
 				this.dispatchToAnomaly(metricKey, {
 					source: "endpoint",
@@ -509,8 +597,8 @@ export class AnomalyFeed {
 					deviceId: effectiveDeviceId,
 					...(data.writable && { writable: true }),
 					tags: {
-						deviceName,
-						endpointId: deviceName,
+						deviceName: sourceName,
+						endpointId: sourceName,
 						...(payloadDeviceUuid && { deviceUuid: payloadDeviceUuid }),
 						field: metricName,
 					},
@@ -521,7 +609,7 @@ export class AnomalyFeed {
 			) {
 				this.extractNumericFields(
 					value,
-					deviceName,
+					sourceName,
 					timestampMs,
 					key,
 					depth + 1,

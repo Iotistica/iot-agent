@@ -207,14 +207,6 @@ export class ModbusDiscovery extends BaseDiscovery {
 			}
 		}
 
-		this.logger?.debugSync(`Modbus discovery complete: ${allDiscovered.length} devices across ${discoveryTargets.length} targets`, {
-			component: LogComponents.discovery + "] [" + this.protocol as any,
-			totalDevices: allDiscovered.length,
-			targetCount: discoveryTargets.length,
-			tcpCount: tcpConnections.length,
-			serialCount: serialConnections.length
-		});
-
 		return allDiscovered;
 	}
 

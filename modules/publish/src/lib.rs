@@ -6,6 +6,16 @@ pub use activity::*;
 pub use buffer::*;
 pub use formatter::*;
 
+#[napi::module_init]
+fn init() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .thread_name("iot-pub-rt")
+        .enable_all()
+        .build()
+        .expect("Failed to create iot-publish tokio runtime");
+    napi::bindgen_prelude::create_custom_tokio_runtime(rt);
+}
+
 #[cfg(unix)]
 pub(crate) fn set_thread_name(name: &str) {
     use libc::{prctl, PR_SET_NAME};

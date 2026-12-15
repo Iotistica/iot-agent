@@ -139,13 +139,9 @@ async function loadAssets() {
   }
 }
 
-// Metric field is populated from the selected asset's own metric bindings
-// (Assets page) rather than free text — a typo here means the rule silently
-// never fires, since the evaluator only resolves rule.metric via the asset's
-// asset_metrics bindings.
 const availableMetricOptions = computed(() => {
   const asset = assets.value.find((a) => a.uuid === form.value.asset_uuid)
-  const names = [...new Set((asset?.metrics ?? []).map((m) => m.metric))]
+  const names = [...new Set((asset?.point_bindings ?? []).map((b) => b.metric))]
   return names.map((name) => ({ value: name }))
 })
 
@@ -217,10 +213,6 @@ onMounted(loadAssets)
           </a-form-item>
         </a-col>
       </a-row>
-
-      <a-form-item label="Enabled" name="enabled">
-        <a-switch v-model:checked="form.enabled" />
-      </a-form-item>
 
       <a-divider orientation="left" style="font-size: 13px; color: var(--text-tertiary)">Rule config</a-divider>
 

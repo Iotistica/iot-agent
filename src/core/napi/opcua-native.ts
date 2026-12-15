@@ -8,6 +8,9 @@ interface SubscriberConfig {
 	password?: string;
 	applicationName?: string;
 	sessionTimeoutMs?: number;
+	sessionRetryLimit?: number;
+	sessionRetryIntervalMs?: number;
+	keepAliveIntervalMs?: number;
 	certificateTrustMode?: string;
 }
 

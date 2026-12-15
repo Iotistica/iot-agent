@@ -13,7 +13,7 @@ import { BACnetDiscovery } from '../plugins/bacnet/discovery';
 import type { ConfigManager } from '../core/config.js';
 import { DiscoveryOptionsBuilder } from './options.js';
 import { DiscoveryStore } from './db.js';
-import type { DiscoverySnapshot } from './device-candidates.js';
+import type { DiscoverySnapshot } from './devices/device-candidates.js';
 
 export type DiscoveryTrigger = 'first_boot' | 'manual' | 'scheduled' | 'config-change';
 export type DiscoveryProtocol = 'modbus' | 'opcua' | 'can' | 'snmp' | 'mqtt' | 'bacnet';
@@ -23,6 +23,7 @@ export interface DiscoveryOptions {
 	validate?: boolean;
 	forceRun?: boolean;
 	protocols?: Array<DiscoveryProtocol>;
+	endpointUuids?: string[];
 	failOnError?: boolean;
 	skipDbWrites?: boolean;
 	// Per-protocol option overrides — merged on top of ConfigManager defaults.
@@ -172,23 +173,6 @@ export class DiscoveryService extends EventEmitter {
 			return [];
 		}
 
-		if (trigger === 'first_boot') {
-			this.logger?.infoSync('Running device discovery scan with full validation', {
-				component: LogComponents.discovery,
-				traceId,
-				validate: effectiveValidate,
-				protocols: protocols || 'all'
-			});
-		} else {
-			this.logger?.debugSync('Starting discovery', {
-				component: LogComponents.discovery,
-				traceId,
-				trigger,
-				validate: effectiveValidate,
-				forceRun,
-				protocols: protocols || 'all'
-			});
-		}
 
 		const startTime = Date.now();
 
@@ -253,6 +237,9 @@ export class DiscoveryService extends EventEmitter {
 					continue;
 				}
 
+				if (options.endpointUuids && options.endpointUuids.length > 0 && pluginOptions) {
+					pluginOptions.endpointUuids = options.endpointUuids;
+				}
 				if (options.onProgress && pluginOptions) {
 					pluginOptions.onProgress = options.onProgress;
 				}
@@ -310,22 +297,8 @@ export class DiscoveryService extends EventEmitter {
 
 				allDiscovered.push(...discovered);
 
-				if (discovered.length > 0) {
-					this.logger?.infoSync(`${protocol.toUpperCase()} found ${discovered.length} device(s)`, {
-						component: LogComponents.discovery,
-						protocol,
-						traceId
-					});
-				}
-
 				if (effectiveValidate && discovered.length > 0) {
-					this.logger?.debugSync(`Validating ${discovered.length} ${protocol} devices`, {
-						component: LogComponents.discovery,
-						traceId,
-						protocol,
-						phase: 'validation'
-					});
-
+					
 					for (const device of discovered) {
 						try {
 							const validationData = await plugin.validate(device);
@@ -423,12 +396,22 @@ export class DiscoveryService extends EventEmitter {
 
 		const duration = Date.now() - startTime;
 
-		this.logger?.infoSync(`Discovery complete: ${allDiscovered.length} devices found in ${duration}ms`, {
-			component: LogComponents.discovery,
-			traceId,
-			validated: effectiveValidate,
-			protocols: selectedProtocols
-		});
+		const totalDataPoints = allDiscovered.reduce(
+			(total, device) => total + (device.dataPoints?.length ?? 0),
+			0
+		);
+
+		this.logger?.infoSync(
+			`Discovery complete: ${totalDataPoints} data points found in ${duration}ms`,
+			{
+				component: LogComponents.discovery,
+				traceId,
+				validated: effectiveValidate,
+				protocols: selectedProtocols,
+				deviceCount: allDiscovered.length,
+				dataPointCount: totalDataPoints
+			}
+		);
 
 		// Skip store.save() when paused — incremental batch saves have already
 		// persisted partial data to the endpoint (disabled). Enabling it and
@@ -472,6 +455,7 @@ export class DiscoveryService extends EventEmitter {
 			trigger,
 			validate: effectiveValidate,
 			deviceCount: allDiscovered.length,
+			dataPointCount: totalDataPoints,
 			savedCount: saveResults.saved,
 			skippedCount: saveResults.skipped,
 			prunedCount: saveResults.pruned,

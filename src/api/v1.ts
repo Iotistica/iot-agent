@@ -32,9 +32,10 @@ import { requireRole, parseCookie, SESSION_COOKIE } from './middleware/roles.js'
 import { AppMarketplaceModel } from '../db/models/app-marketplace.model.js';
 import type { MarketplaceImage } from '../containers/types.js';
 import { MarketplaceCategoriesModel } from '../db/models/marketplace-categories.model.js';
-import { DeviceCandidateStrategySchema } from '../discovery/device-candidates.js';
+import { DeviceCandidateStrategySchema } from '../discovery/devices/device-candidates.js';
 import { OPCUAConnectionSchema } from '../plugins/opcua/types.js';
 import { configuredPointsRouter } from './configured-points.js';
+import { assetPreviewRequestSchema, assetConfirmRequestSchema, previewAssets, confirmAssets } from '../discovery/assets/asset-preview.js';
 
 export const router = express.Router();
 router.use(configuredPointsRouter);
@@ -1069,15 +1070,12 @@ router.post('/v1/test/anomaly', requireRole('operator'), async (req: Request, re
 			injectedPoints.push(dataPoint);
 		}
 		
-		// Get current stats
 		const stats = anomalyService.getStats();
-		const alerts = anomalyService.getAlerts();
-		
+
 		return res.status(200).json({
 			message: `Injected ${count} test data point(s)`,
 			injectedPoints,
 			currentStats: stats,
-			recentAlerts: alerts.slice(0, 10)
 		});
 	} catch (error) {
 		next(error);
@@ -1096,8 +1094,8 @@ router.get('/v1/anomaly/points', async (req: Request, res: Response, next: NextF
 		if (!anomalyService) return handleDisabledAnomaly(res);
 
 		const metrics = await actions.getAvailableAnomalyMetrics();
-		const sourceDevices = typeof anomalyService?.getObservedDeviceNames === 'function'
-			? anomalyService.getObservedDeviceNames()
+		const sourceDevices = typeof anomalyService?.getObservedSourceNames === 'function'
+			? anomalyService.getObservedSourceNames()
 			: [];
 		return res.status(200).json({ metrics, sourceDevices });
 	} catch (error) {
@@ -1182,46 +1180,14 @@ router.get('/v1/logs', async (req: Request, res: Response, next: NextFunction) =
 	}
 });
 
-/**
- * GET /v1/anomaly/alerts
- * List in-memory anomaly alerts
- * Query: ?since=<unixMs>, ?severity=critical|warning|info, ?metric=<name>, ?limit=<n>
- */
-router.get('/v1/anomaly/alerts', (req: Request, res: Response, next: NextFunction) => {
-	try {
-		const anomalyService = actions.getAnomalyService();
-		if (!anomalyService) return handleDisabledAnomaly(res);
-
-		const since = req.query.since ? Number(req.query.since) : undefined;
-		const severity = req.query.severity as string | undefined;
-		const metric = req.query.metric as string | undefined;
-		const limit = req.query.limit ? Math.min(Number(req.query.limit), 500) : 200;
-
-		let alerts = anomalyService.getAlerts(since);
-		if (severity) alerts = alerts.filter((a: any) => a.severity === severity);
-		if (metric) alerts = alerts.filter((a: any) => a.metric === metric);
-		alerts = alerts.slice(0, limit);
-
-		return res.status(200).json({ alerts, total: alerts.length });
-	} catch (error) {
-		next(error);
-	}
+/** @deprecated Use GET /v1/anomaly-alerts (persisted pipeline) */
+router.get('/v1/anomaly/alerts', (req: Request, res: Response) => {
+	res.redirect(301, `/v1/anomaly-alerts${req.url.includes('?') ? req.url.slice(req.url.indexOf('?')) : ''}`);
 });
 
-/**
- * DELETE /v1/anomaly/alerts
- * Clear all in-memory anomaly alerts
- */
-router.delete('/v1/anomaly/alerts', requireRole('operator'), (req: Request, res: Response, next: NextFunction) => {
-	try {
-		const anomalyService = actions.getAnomalyService();
-		if (!anomalyService) return handleDisabledAnomaly(res);
-
-		anomalyService.clearAlerts();
-		return res.status(200).json({ cleared: true });
-	} catch (error) {
-		next(error);
-	}
+/** @deprecated In-memory alert queue removed — alerts are persisted via the alert pipeline */
+router.delete('/v1/anomaly/alerts', requireRole('operator'), (_req: Request, res: Response) => {
+	res.status(410).json({ error: 'In-memory alert queue removed. Alerts are now persisted via the alert pipeline. Use GET /v1/anomaly-alerts to query.' });
 });
 
 /**
@@ -1482,7 +1448,7 @@ router.post('/v1/simulation/stop-all', requireRole('operator'), async (req: Requ
 });
 
 /**
- * License endpoints. Activation is admin-only; status is readable.
+ * License activation is admin-only; signed-in users can reset an expired trial.
  */
 function licenseService() {
 	const svc = getLicenseService();
@@ -1505,6 +1471,14 @@ router.get('/v1/license', async (_req: Request, res: Response, next: NextFunctio
 router.post('/v1/license/trial', requireRole('admin'), async (_req: Request, res: Response, next: NextFunction) => {
 	try {
 		return res.status(200).json(await licenseService().activateTrial());
+	} catch (error) {
+		next(error);
+	}
+});
+
+router.post('/v1/license/trial/reset', requireRole('viewer'), async (_req: Request, res: Response, next: NextFunction) => {
+	try {
+		return res.status(200).json(await licenseService().resetTrial());
 	} catch (error) {
 		next(error);
 	}
@@ -2722,6 +2696,36 @@ router.delete('/v1/discovery-blocklist/:fingerprint', requireRole('operator'), a
  * GET /v1/assets
  * List all assets (with their metric bindings)
  */
+router.post('/v1/assets/identify/preview', requireRole('operator'), async (req: Request, res: Response, next: NextFunction) => {
+	try {
+		const parsed = assetPreviewRequestSchema.safeParse(req.body);
+		if (!parsed.success) return res.status(400).json({ error: 'Invalid asset preview request' });
+		return res.status(200).json(await previewAssets(parsed.data));
+	} catch (error) {
+		if (error instanceof Error && 'statusCode' in error &&
+			(error.statusCode === 400 || error.statusCode === 404 || error.statusCode === 409)) {
+			return res.status(error.statusCode).json({ error: error.message });
+		}
+		next(error);
+	}
+});
+
+router.post('/v1/assets/identify/confirm', requireRole('operator'), async (req: Request, res: Response, next: NextFunction) => {
+	try {
+		const parsed = assetConfirmRequestSchema.safeParse(req.body);
+		if (!parsed.success) return res.status(400).json({ error: 'Invalid asset confirmation request' });
+		const assets = await confirmAssets(parsed.data);
+		actions.reloadAssetIdentityCache();
+		return res.status(201).json({ assets });
+	} catch (error) {
+		if (error instanceof Error && 'statusCode' in error &&
+			(error.statusCode === 400 || error.statusCode === 404 || error.statusCode === 409)) {
+			return res.status(error.statusCode).json({ error: error.message });
+		}
+		next(error);
+	}
+});
+
 router.get('/v1/assets', async (_req: Request, res: Response, next: NextFunction) => {
 	try {
 		const assets = await actions.listAssets();
@@ -2787,43 +2791,158 @@ router.delete('/v1/assets/:uuid', requireRole('operator'), async (req: Request, 
 });
 
 /**
- * POST /v1/assets/:uuid/metrics
- * Bind a device/endpoint metric to an asset
+ * POST /v1/assets/:uuid/points
+ * Bind points to an asset by their point catalog keys
  */
-router.post('/v1/assets/:uuid/metrics', requireRole('operator'), async (req: Request, res: Response, next: NextFunction) => {
+router.post('/v1/assets/:uuid/points', requireRole('operator'), async (req: Request, res: Response, next: NextFunction) => {
 	try {
-		const binding = await actions.addAssetMetric(req.params.uuid, req.body);
-		return res.status(201).json({ binding });
+		const { pointKeys } = req.body;
+		if (!Array.isArray(pointKeys) || pointKeys.length === 0) {
+			return res.status(400).json({ error: 'pointKeys array is required' });
+		}
+		if (pointKeys.length > 200) {
+			return res.status(400).json({ error: 'Too many point keys (max 200)' });
+		}
+		const bindings = await actions.addAssetPointBindings(req.params.uuid, pointKeys);
+		return res.status(201).json({ bindings });
 	} catch (error: any) {
 		if (error?.statusCode === 404) return res.status(404).json({ error: error.message });
 		next(error);
 	}
 });
 
-/**
- * DELETE /v1/assets/:uuid/metrics/:bindingId
- * Remove a metric binding from an asset
- */
-router.delete('/v1/assets/:uuid/metrics/:bindingId', requireRole('operator'), async (req: Request, res: Response, next: NextFunction) => {
+router.delete('/v1/assets/:uuid/points/:bindingId', requireRole('operator'), async (req: Request, res: Response, next: NextFunction) => {
 	try {
-		await actions.removeAssetMetric(req.params.uuid, parseInt(req.params.bindingId, 10));
+		await actions.removeAssetPointBinding(req.params.uuid, parseInt(req.params.bindingId, 10));
+		res.json({ deleted: true });
+	} catch (error) {
+		next(error);
+	}
+});
+
+// ── Equipment types ─────────────────────────────────────────────────────────
+
+router.get('/v1/equipment-types', async (_req: Request, res: Response, next: NextFunction) => {
+	try {
+		const { EquipmentTypeModel } = await import('../db/models/equipment-type.model.js');
+		return res.json({ equipmentTypes: EquipmentTypeModel.getAll() });
+	} catch (error) {
+		next(error);
+	}
+});
+
+router.post('/v1/equipment-types', requireRole('operator'), async (req: Request, res: Response, next: NextFunction) => {
+	try {
+		const { name, description } = req.body;
+		if (!name || typeof name !== 'string' || !name.trim() || name.trim().length > 100) {
+			return res.status(400).json({ error: 'name is required (1-100 chars)' });
+		}
+		const { EquipmentTypeModel } = await import('../db/models/equipment-type.model.js');
+		if (EquipmentTypeModel.getByName(name.trim())) {
+			return res.status(409).json({ error: `Equipment type '${name.trim()}' already exists` });
+		}
+		const equipmentType = EquipmentTypeModel.create({ name, description });
+		return res.status(201).json({ equipmentType });
+	} catch (error) {
+		next(error);
+	}
+});
+
+router.patch('/v1/equipment-types/:id', requireRole('operator'), async (req: Request, res: Response, next: NextFunction) => {
+	try {
+		const id = Number(req.params.id);
+		if (!Number.isFinite(id)) return res.status(400).json({ error: 'Invalid id' });
+		const { EquipmentTypeModel } = await import('../db/models/equipment-type.model.js');
+		if (req.body.name) {
+			const existing = EquipmentTypeModel.getByName(req.body.name.trim());
+			if (existing && existing.id !== id) {
+				return res.status(409).json({ error: `Equipment type '${req.body.name.trim()}' already exists` });
+			}
+		}
+		const updated = EquipmentTypeModel.update(id, req.body);
+		if (!updated) return res.status(404).json({ error: 'Equipment type not found' });
+		return res.json({ equipmentType: updated });
+	} catch (error) {
+		next(error);
+	}
+});
+
+router.delete('/v1/equipment-types/:id', requireRole('operator'), async (req: Request, res: Response, next: NextFunction) => {
+	try {
+		const id = Number(req.params.id);
+		if (!Number.isFinite(id)) return res.status(400).json({ error: 'Invalid id' });
+		const { EquipmentTypeModel } = await import('../db/models/equipment-type.model.js');
+		if (!EquipmentTypeModel.delete(id)) {
+			return res.status(404).json({ error: 'Equipment type not found' });
+		}
 		return res.status(204).send();
-	} catch (error: any) {
-		if (error?.statusCode === 404) return res.status(404).json({ error: error.message });
+	} catch (error) {
+		next(error);
+	}
+});
+
+// ── Asset templates ──────────────────────────────────────────────────────────
+
+router.get('/v1/asset-templates', async (_req: Request, res: Response, next: NextFunction) => {
+	try {
+		const { AssetTemplateModel } = await import('../db/models/asset-template.model.js');
+		return res.json({ templates: AssetTemplateModel.getAll() });
+	} catch (error) {
+		next(error);
+	}
+});
+
+router.post('/v1/asset-templates', requireRole('operator'), async (req: Request, res: Response, next: NextFunction) => {
+	try {
+		const { template_id, asset_type, signals, priority, enabled } = req.body;
+		if (!template_id || typeof template_id !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(template_id) || template_id.length > 50) {
+			return res.status(400).json({ error: 'template_id must be a kebab-case slug (1-50 chars)' });
+		}
+		if (!asset_type || typeof asset_type !== 'string' || asset_type.length > 100) {
+			return res.status(400).json({ error: 'asset_type is required (1-100 chars)' });
+		}
+		if (!signals?.required?.length || !Array.isArray(signals.required)) {
+			return res.status(400).json({ error: 'signals.required must be a non-empty array' });
+		}
+		const { AssetTemplateModel } = await import('../db/models/asset-template.model.js');
+		if (AssetTemplateModel.getByTemplateId(template_id)) {
+			return res.status(409).json({ error: `Template '${template_id}' already exists` });
+		}
+		const template = AssetTemplateModel.create({ template_id, asset_type, signals, priority, enabled });
+		return res.status(201).json({ template });
+	} catch (error) {
+		next(error);
+	}
+});
+
+router.patch('/v1/asset-templates/:templateId', requireRole('operator'), async (req: Request, res: Response, next: NextFunction) => {
+	try {
+		const { AssetTemplateModel } = await import('../db/models/asset-template.model.js');
+		const updated = AssetTemplateModel.update(req.params.templateId, req.body);
+		if (!updated) return res.status(404).json({ error: 'Template not found' });
+		return res.json({ template: updated });
+	} catch (error) {
+		next(error);
+	}
+});
+
+router.delete('/v1/asset-templates/:templateId', requireRole('operator'), async (req: Request, res: Response, next: NextFunction) => {
+	try {
+		const { AssetTemplateModel } = await import('../db/models/asset-template.model.js');
+		if (!AssetTemplateModel.delete(req.params.templateId)) {
+			return res.status(404).json({ error: 'Template not found' });
+		}
+		return res.status(204).send();
+	} catch (error) {
 		next(error);
 	}
 });
 
 /**
- * Preventive maintenance / energy recommendations — Pro-only feature.
- * Every route below 503s if the agent lacks an active Pro license, same
- * gating as the /v1/anomaly/* routes.
+ * Preventive maintenance / energy recommendations.
  */
 
 router.get('/v1/maintenance/rules', async (_req: Request, res: Response, next: NextFunction) => {
-	if (!actions.getMaintenanceEnergyService()) {
-		return res.status(503).json({ error: 'Preventive maintenance requires Iotistica Pro' });
-	}
 	try {
 		const rules = await actions.listMaintenanceRules();
 		return res.status(200).json({ rules });
@@ -2833,9 +2952,6 @@ router.get('/v1/maintenance/rules', async (_req: Request, res: Response, next: N
 });
 
 router.post('/v1/maintenance/rules', requireRole('operator'), async (req: Request, res: Response, next: NextFunction) => {
-	if (!actions.getMaintenanceEnergyService()) {
-		return res.status(503).json({ error: 'Preventive maintenance requires Iotistica Pro' });
-	}
 	try {
 		const rule = await actions.createMaintenanceRule(req.body);
 		return res.status(201).json({ rule });
@@ -2846,9 +2962,6 @@ router.post('/v1/maintenance/rules', requireRole('operator'), async (req: Reques
 });
 
 router.patch('/v1/maintenance/rules/:id', requireRole('operator'), async (req: Request, res: Response, next: NextFunction) => {
-	if (!actions.getMaintenanceEnergyService()) {
-		return res.status(503).json({ error: 'Preventive maintenance requires Iotistica Pro' });
-	}
 	try {
 		const rule = await actions.updateMaintenanceRule(parseInt(req.params.id, 10), req.body);
 		return res.status(200).json({ rule });
@@ -2859,9 +2972,6 @@ router.patch('/v1/maintenance/rules/:id', requireRole('operator'), async (req: R
 });
 
 router.delete('/v1/maintenance/rules/:id', requireRole('operator'), async (req: Request, res: Response, next: NextFunction) => {
-	if (!actions.getMaintenanceEnergyService()) {
-		return res.status(503).json({ error: 'Preventive maintenance requires Iotistica Pro' });
-	}
 	try {
 		await actions.deleteMaintenanceRule(parseInt(req.params.id, 10));
 		return res.status(204).send();
@@ -2872,9 +2982,6 @@ router.delete('/v1/maintenance/rules/:id', requireRole('operator'), async (req: 
 });
 
 router.get('/v1/maintenance/recommendations', async (_req: Request, res: Response, next: NextFunction) => {
-	if (!actions.getMaintenanceEnergyService()) {
-		return res.status(503).json({ error: 'Preventive maintenance requires Iotistica Pro' });
-	}
 	try {
 		const recommendations = await actions.listMaintenanceRecommendations();
 		return res.status(200).json({ recommendations });
@@ -2884,9 +2991,6 @@ router.get('/v1/maintenance/recommendations', async (_req: Request, res: Respons
 });
 
 router.patch('/v1/maintenance/recommendations/:id', requireRole('operator'), async (req: Request, res: Response, next: NextFunction) => {
-	if (!actions.getMaintenanceEnergyService()) {
-		return res.status(503).json({ error: 'Preventive maintenance requires Iotistica Pro' });
-	}
 	try {
 		const recommendation = await actions.updateMaintenanceRecommendationStatus(parseInt(req.params.id, 10), req.body?.status);
 		return res.status(200).json({ recommendation });
@@ -2897,9 +3001,6 @@ router.patch('/v1/maintenance/recommendations/:id', requireRole('operator'), asy
 });
 
 router.get('/v1/energy/rules', async (_req: Request, res: Response, next: NextFunction) => {
-	if (!actions.getMaintenanceEnergyService()) {
-		return res.status(503).json({ error: 'Energy recommendations require Iotistica Pro' });
-	}
 	try {
 		const rules = await actions.listEnergyRules();
 		return res.status(200).json({ rules });
@@ -2909,9 +3010,6 @@ router.get('/v1/energy/rules', async (_req: Request, res: Response, next: NextFu
 });
 
 router.post('/v1/energy/rules', requireRole('operator'), async (req: Request, res: Response, next: NextFunction) => {
-	if (!actions.getMaintenanceEnergyService()) {
-		return res.status(503).json({ error: 'Energy recommendations require Iotistica Pro' });
-	}
 	try {
 		const rule = await actions.createEnergyRule(req.body);
 		return res.status(201).json({ rule });
@@ -2922,9 +3020,6 @@ router.post('/v1/energy/rules', requireRole('operator'), async (req: Request, re
 });
 
 router.patch('/v1/energy/rules/:id', requireRole('operator'), async (req: Request, res: Response, next: NextFunction) => {
-	if (!actions.getMaintenanceEnergyService()) {
-		return res.status(503).json({ error: 'Energy recommendations require Iotistica Pro' });
-	}
 	try {
 		const rule = await actions.updateEnergyRule(parseInt(req.params.id, 10), req.body);
 		return res.status(200).json({ rule });
@@ -2935,9 +3030,6 @@ router.patch('/v1/energy/rules/:id', requireRole('operator'), async (req: Reques
 });
 
 router.delete('/v1/energy/rules/:id', requireRole('operator'), async (req: Request, res: Response, next: NextFunction) => {
-	if (!actions.getMaintenanceEnergyService()) {
-		return res.status(503).json({ error: 'Energy recommendations require Iotistica Pro' });
-	}
 	try {
 		await actions.deleteEnergyRule(parseInt(req.params.id, 10));
 		return res.status(204).send();
@@ -2948,9 +3040,6 @@ router.delete('/v1/energy/rules/:id', requireRole('operator'), async (req: Reque
 });
 
 router.get('/v1/energy/recommendations', async (_req: Request, res: Response, next: NextFunction) => {
-	if (!actions.getMaintenanceEnergyService()) {
-		return res.status(503).json({ error: 'Energy recommendations require Iotistica Pro' });
-	}
 	try {
 		const recommendations = await actions.listEnergyRecommendations();
 		return res.status(200).json({ recommendations });
@@ -2960,9 +3049,6 @@ router.get('/v1/energy/recommendations', async (_req: Request, res: Response, ne
 });
 
 router.patch('/v1/energy/recommendations/:id', requireRole('operator'), async (req: Request, res: Response, next: NextFunction) => {
-	if (!actions.getMaintenanceEnergyService()) {
-		return res.status(503).json({ error: 'Energy recommendations require Iotistica Pro' });
-	}
 	try {
 		const recommendation = await actions.updateEnergyRecommendationStatus(parseInt(req.params.id, 10), req.body?.status);
 		return res.status(200).json({ recommendation });
@@ -2981,9 +3067,6 @@ router.patch('/v1/energy/recommendations/:id', requireRole('operator'), async (r
  * for both modules, own row each (see recommendation_publish_settings).
  */
 router.get('/v1/maintenance/publish-settings', async (_req: Request, res: Response, next: NextFunction) => {
-	if (!actions.getMaintenanceEnergyService()) {
-		return res.status(503).json({ error: 'Preventive maintenance requires Iotistica Pro' });
-	}
 	try {
 		const settings = await actions.getRecommendationPublishSettings('maintenance');
 		return res.status(200).json({ settings });
@@ -2993,9 +3076,6 @@ router.get('/v1/maintenance/publish-settings', async (_req: Request, res: Respon
 });
 
 router.patch('/v1/maintenance/publish-settings', requireRole('operator'), async (req: Request, res: Response, next: NextFunction) => {
-	if (!actions.getMaintenanceEnergyService()) {
-		return res.status(503).json({ error: 'Preventive maintenance requires Iotistica Pro' });
-	}
 	try {
 		const settings = await actions.updateRecommendationPublishSettings('maintenance', req.body);
 		return res.status(200).json({ settings });
@@ -3005,9 +3085,6 @@ router.patch('/v1/maintenance/publish-settings', requireRole('operator'), async 
 });
 
 router.get('/v1/energy/publish-settings', async (_req: Request, res: Response, next: NextFunction) => {
-	if (!actions.getMaintenanceEnergyService()) {
-		return res.status(503).json({ error: 'Energy recommendations require Iotistica Pro' });
-	}
 	try {
 		const settings = await actions.getRecommendationPublishSettings('energy');
 		return res.status(200).json({ settings });
@@ -3017,9 +3094,6 @@ router.get('/v1/energy/publish-settings', async (_req: Request, res: Response, n
 });
 
 router.patch('/v1/energy/publish-settings', requireRole('operator'), async (req: Request, res: Response, next: NextFunction) => {
-	if (!actions.getMaintenanceEnergyService()) {
-		return res.status(503).json({ error: 'Energy recommendations require Iotistica Pro' });
-	}
 	try {
 		const settings = await actions.updateRecommendationPublishSettings('energy', req.body);
 		return res.status(200).json({ settings });
@@ -3188,20 +3262,18 @@ router.delete('/v1/protocol-outputs/:protocol', requireRole('operator'), async (
 
 /**
  * GET /v1/schema-drift/baselines
- * Flattens every protocol pipe's persisted per-device schema drift state into
- * one row per field — established baseline fields plus fields still
- * accumulating toward promotion — for the admin UI's Schema Drift grid.
- * Query: ?q=<search text across protocol/device/field>
+ * Returns one row per field per endpoint — established baseline fields plus
+ * fields still accumulating toward promotion — for the admin UI's Schema Drift grid.
+ * Query: ?q=<search text across protocol/field>
  */
 router.get('/v1/schema-drift/baselines', async (req: Request, res: Response, next: NextFunction) => {
 	try {
 		const { SchemaDriftModel } = await import('../db/models/schema-drift.model.js');
-		const { prettifyDriftDeviceId, cleanProtocolPipeName } = await import('../db/models/drift-labels.js');
+		const { cleanProtocolPipeName } = await import('../db/models/drift-labels.js');
 		const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : undefined;
 
 		const rows: Array<{
 			protocol: string;
-			device?: string;
 			field: string;
 			status: 'baseline' | 'pending';
 			dominantType?: string;
@@ -3212,76 +3284,41 @@ router.get('/v1/schema-drift/baselines', async (req: Request, res: Response, nex
 		}> = [];
 
 		for (const state of SchemaDriftModel.getAllBaselines()) {
-			// Rows saved before the per-device baseline model (SchemaDriftDetector's
-			// restorePersistedBaseline() migrates these in memory, but the row on
-			// disk stays in the old flat shape — no `devices` map — until that
-			// source's detector next persists a fresh baseline). Skip rather than
-			// crash on Object.entries(undefined).
-			if (!state.devices) {
-				continue;
-			}
-
-			// __default__ only ever means "no device identity" today when it's the
-			// *only* bucket (a genuinely single-device source — Modbus, OPC-UA, a
-			// lone BACnet device). Once real per-device buckets exist alongside it,
-			// __default__ is a frozen leftover from before device identity resolved
-			// correctly for this source — every message now lands in a real device
-			// bucket, so it never grows again. Surfacing hundreds of stale,
-			// cross-device-mixed fields under a blank "Device" column next to
-			// current per-device rows is misleading, so drop it once it's vestigial.
-			const deviceIds = Object.keys(state.devices);
-			const hasRealDevices = deviceIds.some((id) => id !== '__default__');
-
 			const protocol = cleanProtocolPipeName(state.endpointName);
 
-			for (const [deviceId, ds] of Object.entries(state.devices)) {
-				if (deviceId === '__default__' && hasRealDevices) {
-					continue;
-				}
-				const device = deviceId === '__default__' ? undefined : prettifyDriftDeviceId(deviceId);
+			for (const field of state.baselineFields ?? []) {
+				const freq = state.baselineTypeFreq?.[field];
+				const dominantType = freq
+					? Object.entries(freq.counts).sort((a, b) => b[1] - a[1])[0]?.[0]
+					: undefined;
 
-				for (const field of ds.baselineFields) {
-					const freq = ds.baselineTypeFreq?.[field];
-					const dominantType = freq
-						? Object.entries(freq.counts).sort((a, b) => b[1] - a[1])[0]?.[0]
-						: undefined;
+				rows.push({
+					protocol,
+					field,
+					status: 'baseline',
+					dominantType,
+					missingStreak: state.missingStreakByField?.[field] ?? 0,
+					updatedAt: state.updatedAt ?? '',
+				});
+			}
 
-					rows.push({
-						protocol,
-						device,
-						field: field,
-						status: 'baseline',
-						dominantType,
-						missingStreak: ds.missingStreakByField?.[field] ?? 0,
-						updatedAt: state.updatedAt ?? '',
-					});
-				}
+			for (const [field, stableBatches] of Object.entries(state.newFieldCounts ?? {})) {
+				const firstSeen = state.newFieldFirstSeen?.[field];
+				const elapsedMs = firstSeen != null ? Date.now() - firstSeen : undefined;
 
-				for (const [field, stableBatches] of Object.entries(ds.newFieldCounts ?? {})) {
-					// newFieldFirstSeen is a wall-clock timestamp (ms since epoch),
-					// not a batch index — see SchemaDriftDetector's
-					// adaptivePromotionMinElapsedMs. elapsedMs is "how long this
-					// candidate has been tracked," shown alongside stableBatches
-					// ("how many times it's actually been observed") — promotion
-					// requires both to clear their respective thresholds.
-					const firstSeen = ds.newFieldFirstSeen?.[field];
-					const elapsedMs = firstSeen != null ? Date.now() - firstSeen : undefined;
-
-					rows.push({
-						protocol,
-						device,
-						field: field,
-						status: 'pending',
-						stableBatches,
-						elapsedMs,
-						updatedAt: state.updatedAt ?? '',
-					});
-				}
+				rows.push({
+					protocol,
+					field,
+					status: 'pending',
+					stableBatches,
+					elapsedMs,
+					updatedAt: state.updatedAt ?? '',
+				});
 			}
 		}
 
 		const filtered = q
-			? rows.filter((r) => `${r.protocol} ${r.device ?? ''} ${r.field}`.toLowerCase().includes(q))
+			? rows.filter((r) => `${r.protocol} ${r.field}`.toLowerCase().includes(q))
 			: rows;
 
 		res.json({ baselines: filtered, total: filtered.length });
@@ -3604,6 +3641,85 @@ router.get('/v1/units/custom-aliases', async (_req: Request, res: Response, next
 	try {
 		const { CustomUnitAliasesModel } = await import('../db/models/index.js');
 		return res.status(200).json(CustomUnitAliasesModel.getAll());
+	} catch (error) {
+		next(error);
+	}
+});
+
+/**
+ * GET /v1/units/conversions
+ * Global unit conversion rules (Settings > Units tab).
+ */
+router.get('/v1/units/conversions', async (_req: Request, res: Response, next: NextFunction) => {
+	try {
+		const { UnitConversionRulesModel } = await import('../db/models/index.js');
+		return res.status(200).json(UnitConversionRulesModel.getAll());
+	} catch (error) {
+		next(error);
+	}
+});
+
+/**
+ * POST /v1/units/conversions
+ * Create or update a global unit conversion rule.
+ */
+router.post('/v1/units/conversions', requireRole('operator'), async (req: Request, res: Response, next: NextFunction) => {
+	try {
+		const { source_unit, target_unit, source_system } = req.body as {
+			source_unit?: string;
+			target_unit?: string;
+			source_system?: string | null;
+		};
+
+		if (typeof source_unit !== 'string' || !source_unit.trim()) {
+			return res.status(400).json({ error: 'source_unit is required' });
+		}
+		if (typeof target_unit !== 'string' || !target_unit.trim()) {
+			return res.status(400).json({ error: 'target_unit is required' });
+		}
+		if (source_unit.trim() === target_unit.trim()) {
+			return res.status(400).json({ error: 'source_unit and target_unit must be different' });
+		}
+
+		const { UnitDefinitionsModel, UnitConversionRulesModel } = await import('../db/models/index.js');
+		const { getUnitCatalog } = await import('../units/catalog.js');
+
+		const srcDef = UnitDefinitionsModel.getByCanonicalUnit(source_unit.trim());
+		const tgtDef = UnitDefinitionsModel.getByCanonicalUnit(target_unit.trim());
+		if (!srcDef) return res.status(400).json({ error: `Unknown canonical unit "${source_unit}"` });
+		if (!tgtDef) return res.status(400).json({ error: `Unknown canonical unit "${target_unit}"` });
+		if (srcDef.base_unit !== tgtDef.base_unit) {
+			return res.status(400).json({ error: `Cannot convert "${source_unit}" (${srcDef.quantity}) to "${target_unit}" (${tgtDef.quantity}) — incompatible quantities` });
+		}
+
+		const record = UnitConversionRulesModel.upsert({
+			source_unit: source_unit.trim(),
+			target_unit: target_unit.trim(),
+			source_system: source_system?.trim() || null,
+		});
+
+		getUnitCatalog().reload();
+		return res.status(201).json(record);
+	} catch (error) {
+		next(error);
+	}
+});
+
+/**
+ * DELETE /v1/units/conversions/:id
+ * Remove a global unit conversion rule.
+ */
+router.delete('/v1/units/conversions/:id', requireRole('operator'), async (req: Request, res: Response, next: NextFunction) => {
+	try {
+		const id = parseInt(req.params.id, 10);
+		if (isNaN(id)) return res.status(400).json({ error: 'Invalid id' });
+
+		const { UnitConversionRulesModel } = await import('../db/models/index.js');
+		const { getUnitCatalog } = await import('../units/catalog.js');
+
+		UnitConversionRulesModel.deleteById(id);
+		getUnitCatalog().reload();
+		return res.status(200).json({ ok: true });
 	} catch (error) {
 		next(error);
 	}
@@ -4172,12 +4288,28 @@ router.get('/v1/pipeline/points', (req: Request, res: Response) => {
 
 	if (limit !== undefined || offset !== undefined || search || protocol || sourceUuid || quality || sort) {
 		const result = activityMonitor.getLatestPointsPaginated({ limit, offset, search, protocol, sourceUuid, quality, sort, order });
+		if (!(globalThis as any).__sourceTimestampPaginatedLogged && result.points.length > 0) {
+			(globalThis as any).__sourceTimestampPaginatedLogged = true;
+			const s = result.points[0];
+			console.log('[sourceTimestamp-debug] API paginated point:', JSON.stringify({
+				sourceTimestamp: s.sourceTimestamp, timestamp: s.timestamp,
+				metric: s.metric, keys: Object.keys(s),
+			}));
+		}
 		const etag = `"${result.revision}"`;
 		if (req.headers['if-none-match'] === etag) return res.status(304).end();
 		res.set('ETag', etag);
 		return res.json(result);
 	}
 	const points = activityMonitor.getLatestPoints();
+	if (!(globalThis as any).__sourceTimestampApiLogged && points.length > 0) {
+		(globalThis as any).__sourceTimestampApiLogged = true;
+		const s = points[0];
+		console.log('[sourceTimestamp-debug] API points sample:', JSON.stringify({
+			sourceTimestamp: s.sourceTimestamp, timestamp: s.timestamp,
+			metric: s.metric, keys: Object.keys(s),
+		}));
+	}
 	const revision = activityMonitor.getPointsRevision();
 	const etag = `"${revision}"`;
 	if (req.headers['if-none-match'] === etag) return res.status(304).end();

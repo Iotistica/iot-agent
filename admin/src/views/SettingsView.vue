@@ -7,6 +7,7 @@ import {
   SaveOutlined, ReloadOutlined, LinkOutlined, CheckCircleOutlined, EditOutlined,
   QuestionCircleOutlined, ExclamationCircleOutlined,
   CopyOutlined, CheckOutlined, PoweroffOutlined,
+  DeleteOutlined, PlusOutlined,
 } from '@ant-design/icons-vue'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import { useAuth } from '@/composables/useAuth'
@@ -15,7 +16,7 @@ import { client as apiClient } from '@/api/client'
 import { dockerConfigApi } from '@/api/containers'
 import type { DockerConfig } from '@/api/containers'
 import type { AgentSettings, AnomalyConfig, Destination } from '@/types'
-import { dashboardApi, type CanonicalUnit, type CustomUnitAlias } from '@/api/dashboard'
+import { dashboardApi, type CanonicalUnit, type CustomUnitAlias, type UnitConversionRule } from '@/api/dashboard'
 import { anomalyApi, type DriftOptions, type DriftAlertType } from '@/api/anomaly'
 import { destinationsApi } from '@/api/destinations'
 import { licenseApi } from '@/api/license'
@@ -41,7 +42,7 @@ const settings = ref<AgentSettings>({})
 // Deep clone for "discard changes" reset
 let lastSaved: AgentSettings = {}
 
-onMounted(() => { load(); loadDockerConfig(); loadCustomAliases(); loadAlertConfig(); loadAlertDrift(); loadLicense(); checkForUpdate() })
+onMounted(() => { load(); loadDockerConfig(); loadCustomAliases(); loadConversionRules(); loadAlertConfig(); loadAlertDrift(); loadLicense(); checkForUpdate() })
 
 async function load() {
   loading.value = true
@@ -284,6 +285,79 @@ async function submitEditAlias() {
   }
 }
 
+// ── Units: global unit conversion rules ────────────────────────────────────
+const conversionRules = ref<UnitConversionRule[]>([])
+const conversionRulesLoading = ref(false)
+const conversionRuleColumns: TableColumnType<UnitConversionRule>[] = [
+  { title: 'From', dataIndex: 'source_unit', key: 'source_unit', ellipsis: true },
+  { title: 'To', dataIndex: 'target_unit', key: 'target_unit', ellipsis: true },
+  { title: 'Protocol / Source System', key: 'source_system', width: 180 },
+  { title: 'Actions', key: 'actions', width: 90 },
+]
+
+async function loadConversionRules() {
+  conversionRulesLoading.value = true
+  try {
+    conversionRules.value = await dashboardApi.getUnitConversions()
+  } catch (e: any) {
+    message.error(e?.message ?? 'Failed to load conversion rules')
+  } finally {
+    conversionRulesLoading.value = false
+  }
+}
+
+const addConversionOpen = ref(false)
+const addConversionFrom = ref<string | undefined>(undefined)
+const addConversionTo = ref<string | undefined>(undefined)
+const addConversionSourceSystem = ref<string | undefined>(undefined)
+const addConversionSaving = ref(false)
+
+const compatibleTargetUnits = computed(() => {
+  if (!addConversionFrom.value) return canonicalUnitOptions.value
+  const src = canonicalUnits.value.find((u) => u.canonical_unit === addConversionFrom.value)
+  if (!src) return canonicalUnitOptions.value
+  return canonicalUnits.value
+    .filter((u) => u.quantity === src.quantity && u.canonical_unit !== src.canonical_unit)
+    .map((u) => ({ value: u.canonical_unit, label: u.symbol ? `${u.canonical_unit} (${u.symbol})` : u.canonical_unit }))
+})
+
+function openAddConversion() {
+  ensureCanonicalUnitsLoaded()
+  addConversionFrom.value = undefined
+  addConversionTo.value = undefined
+  addConversionSourceSystem.value = undefined
+  addConversionOpen.value = true
+}
+
+async function submitAddConversion() {
+  if (!addConversionFrom.value || !addConversionTo.value) return
+  addConversionSaving.value = true
+  try {
+    await dashboardApi.createUnitConversion({
+      source_unit: addConversionFrom.value,
+      target_unit: addConversionTo.value,
+      source_system: addConversionSourceSystem.value || null,
+    })
+    message.success(`Conversion: ${addConversionFrom.value} → ${addConversionTo.value}`)
+    addConversionOpen.value = false
+    await loadConversionRules()
+  } catch (err: any) {
+    message.error(err?.message ?? 'Failed to add conversion rule')
+  } finally {
+    addConversionSaving.value = false
+  }
+}
+
+async function deleteConversionRule(rule: UnitConversionRule) {
+  try {
+    await dashboardApi.deleteUnitConversion(rule.id)
+    message.success(`Removed conversion: ${rule.source_unit} → ${rule.target_unit}`)
+    await loadConversionRules()
+  } catch (err: any) {
+    message.error(err?.message ?? 'Failed to delete conversion rule')
+  }
+}
+
 function setLogging<K extends keyof NonNullable<AgentSettings['logging']>>(
   key: K,
   val: NonNullable<AgentSettings['logging']>[K],
@@ -472,6 +546,16 @@ async function activatePaid() {
     message.success('License activated')
   } catch (e: unknown) {
     message.error((e as any)?.response?.data?.message ?? (e as any)?.message ?? 'License activation failed')
+  } finally { licenseActivating.value = false }
+}
+
+async function resetTrial() {
+  licenseActivating.value = true
+  try {
+    licenseStatus.value = await licenseApi.resetTrial()
+    message.success('Trial reset for 7 days')
+  } catch (e: unknown) {
+    message.error((e as any)?.response?.data?.message ?? (e as any)?.message ?? 'Trial reset failed')
   } finally { licenseActivating.value = false }
 }
 
@@ -1316,6 +1400,78 @@ watch(activeTab, (tab) => {
             </template>
           </a-table>
           </a-card>
+
+          <a-card class="settings-card" size="small" style="margin-top: 16px">
+            <template #title>
+              <span>Unit conversions</span>
+              <a-button size="small" style="float: right" @click="openAddConversion">
+                <template #icon><PlusOutlined /></template>
+                Add conversion
+              </a-button>
+            </template>
+            <p style="margin: 0 0 12px; font-size: 13px; color: var(--text-secondary)">
+              Global rules that convert numeric values between canonical units. Applied
+              to all incoming readings before any subscription — protocol-agnostic.
+            </p>
+            <a-table
+              :columns="conversionRuleColumns"
+              :data-source="conversionRules"
+              :loading="conversionRulesLoading"
+              :pagination="{ pageSize: 20, size: 'small' }"
+              row-key="id"
+              size="small"
+            >
+              <template #bodyCell="{ column, record }">
+                <template v-if="column.key === 'source_system'">
+                  <span style="font-size: 13px; color: var(--text-secondary)">{{ record.source_system ?? '— (global)' }}</span>
+                </template>
+                <template v-else-if="column.key === 'actions'">
+                  <a-popconfirm
+                    :title="`Remove ${record.source_unit} → ${record.target_unit}?`"
+                    @confirm="deleteConversionRule(record)"
+                  >
+                    <a-button size="small" danger>
+                      <template #icon><DeleteOutlined /></template>
+                    </a-button>
+                  </a-popconfirm>
+                </template>
+              </template>
+              <template #emptyText>
+                <div style="padding: 32px 0; text-align: center; color: var(--text-tertiary)">
+                  No unit conversion rules configured. Add one to automatically convert readings
+                  (e.g. celsius → fahrenheit) across all protocols and subscriptions.
+                </div>
+              </template>
+            </a-table>
+          </a-card>
+
+          <a-modal v-model:open="addConversionOpen" title="Add unit conversion" :confirm-loading="addConversionSaving" @ok="submitAddConversion">
+            <a-form layout="vertical" style="margin-top: 16px">
+              <a-form-item label="From (source unit)">
+                <a-select
+                  v-model:value="addConversionFrom"
+                  show-search
+                  :options="canonicalUnitOptions"
+                  placeholder="Select source unit"
+                  :filter-option="(input: string, option: any) => option.label.toLowerCase().includes(input.toLowerCase())"
+                  @change="addConversionTo = undefined"
+                />
+              </a-form-item>
+              <a-form-item label="To (target unit)">
+                <a-select
+                  v-model:value="addConversionTo"
+                  show-search
+                  :options="compatibleTargetUnits"
+                  placeholder="Select target unit"
+                  :filter-option="(input: string, option: any) => option.label.toLowerCase().includes(input.toLowerCase())"
+                  :disabled="!addConversionFrom"
+                />
+              </a-form-item>
+              <a-form-item label="Protocol / Source System (optional)">
+                <a-input v-model:value="addConversionSourceSystem" placeholder="e.g. mqtt, opcua — leave blank for global" />
+              </a-form-item>
+            </a-form>
+          </a-modal>
         </a-tab-pane>
 
         <!-- ══ ALERTS ════════════════════════════════════════════════════════ -->
@@ -1549,12 +1705,6 @@ watch(activeTab, (tab) => {
           <a-spin :spinning="licenseLoading">
             <a-card size="small" class="settings-card">
               <template #title>License Status</template>
-              <template #extra>
-                <a-button size="small" @click="loadLicense">
-                  <template #icon><ReloadOutlined /></template>
-                  Refresh
-                </a-button>
-              </template>
 
               <a-descriptions v-if="licenseStatus" :column="1" size="small" bordered>
                 <a-descriptions-item label="Status">
@@ -1583,6 +1733,13 @@ watch(activeTab, (tab) => {
               <div v-if="!licenseStatus" style="color: var(--text-tertiary); text-align: center; padding: 24px">
                 Unable to load license status.
               </div>
+              <a-popconfirm
+                v-if="licenseStatus?.state === 'trial_expired'"
+                title="Reset the trial for another 7 days?"
+                @confirm="resetTrial"
+              >
+                <a-button style="margin-top: 12px" :loading="licenseActivating">Reset trial</a-button>
+              </a-popconfirm>
             </a-card>
 
             <a-card v-if="licenseStatus && hasRole('admin') && licenseStatus.state !== 'paid'" size="small" class="settings-card" style="margin-top: 16px">

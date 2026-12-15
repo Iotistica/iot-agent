@@ -1,6 +1,6 @@
 import { PointNameMappingsModel } from '../db/models/index.js';
 import type { PointNameMappingRecord } from '../db/models/index.js';
-import { computeProvisionalPointId, computeShortHash, naturalKey } from './identity.js';
+import { computeProvisionalPointId, computeShortHash, naturalKey, scopeRawName, unscopeRawName } from './identity.js';
 import { buildNormalizedPointName} from './normalize-name.js';
 import { CURRENT_POINT_NAME_RULES_VERSION } from './types.js';
 import type { Logger, PointIdentity } from './types.js';
@@ -132,12 +132,16 @@ class PointNameCatalog {
 		endpointName: string;
 		deviceKey: string;
 		rawName: string;
+		rawSourceName?: string;
 		rawDeviceName?: string;
 		sourceAddress?: string;
+		/** Equipment scope that keeps same-named points under a shared device key distinct. */
+		scope?: string;
 	}): PointIdentity {
 		this.ensureLoaded();
 		const sourceSystem = normalizeSourceSystem(params.sourceSystem);
-		const { endpointName, deviceKey, rawName, rawDeviceName, sourceAddress } = params;
+		const { endpointName, deviceKey, rawSourceName, rawDeviceName, sourceAddress } = params;
+		const rawName = scopeRawName(params.scope, params.rawName);
 		const key = naturalKey(sourceSystem, endpointName, deviceKey, rawName);
 
 		const existing = this.byNaturalKey.get(key);
@@ -154,6 +158,7 @@ class PointNameCatalog {
 				endpointName,
 				deviceKey,
 				rawName,
+				rawSourceName,
 				rawDeviceName,
 			);
 
@@ -170,9 +175,9 @@ class PointNameCatalog {
 		return this.toPointIdentity(mapping, rawDeviceName, sourceAddress);
 	}
 
-	private computeNew(sourceSystem: string | null, endpointName: string, deviceKey: string, rawName: string, rawDeviceName?: string): InternalMapping {
+	private computeNew(sourceSystem: string | null, endpointName: string, deviceKey: string, rawName: string, rawSourceName?: string, rawDeviceName?: string): InternalMapping {
 
-		const base = buildNormalizedPointName(rawDeviceName, rawName);
+		const base = buildNormalizedPointName(rawSourceName, rawDeviceName, unscopeRawName(rawName));
 		const method: 'algorithmic' | 'unresolved' = base.length > 0 ? 'algorithmic' : 'unresolved';
 
 		if (method === 'algorithmic') this.metrics.algorithmicCount++;
@@ -222,7 +227,7 @@ class PointNameCatalog {
 		return {
 			provisionalPointId: mapping.provisionalPointId,
 			normalizedName: mapping.normalizedName,
-			rawName: mapping.rawName,
+			rawName: unscopeRawName(mapping.rawName),
 			deviceKey: mapping.deviceKey,
 			endpointName: mapping.endpointName,
 			...(rawDeviceName && { rawDeviceName }),

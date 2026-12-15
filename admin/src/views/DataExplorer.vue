@@ -5,6 +5,8 @@ import { Modal } from 'ant-design-vue'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import { pipelineApi, connectStatsWebSocket, type ActivityEvent, type ExplorerHealth, type PointStats } from '@/api/pipeline'
 import { datasetsApi, type MlDataset } from '@/api/ml-datasets'
+import { sourcesApi } from '@/api/sources'
+import type { Endpoint } from '@/types'
 import { protocolColor, protocolLabel } from '@/utils/protocol'
 import { BarChartOutlined, LineChartOutlined, WifiOutlined, WarningOutlined, ClockCircleOutlined, SaveOutlined, CloseOutlined, DatabaseOutlined, CopyOutlined, EditOutlined, DeleteOutlined, DownloadOutlined, ReloadOutlined, PushpinOutlined, PushpinFilled, InfoCircleOutlined } from '@ant-design/icons-vue'
 import CreateDatasetDrawer from '@/components/CreateDatasetDrawer.vue'
@@ -72,10 +74,27 @@ function startRefreshTimer() {
 }
 function manualRefresh() {
   flushWsData()
+  void loadFilterSources()
   if (activeTab.value === 'configured') configuredRevision.value++
   else poll()
 }
 const configuredCount = ref({ count: 0, total: 0, loading: true, error: '' })
+const filterSources = ref<Array<Pick<Endpoint, 'uuid' | 'name' | 'protocol'>>>([])
+const filterSourcesError = ref('')
+let loadingFilterSources = false
+async function loadFilterSources() {
+  if (loadingFilterSources) return
+  loadingFilterSources = true
+  try {
+    filterSources.value = await sourcesApi.getAll(undefined, { summary: true })
+    filterSourcesError.value = ''
+  } catch (error) {
+    console.error('[DataExplorer] Unable to load source filter options:', error)
+    filterSourcesError.value = 'Unable to load all source filter options. Use Refresh to retry.'
+  } finally {
+    loadingFilterSources = false
+  }
+}
 const wsConfiguredTotal = ref<number | null>(null)
 const configuredTotalLabel = computed(() => {
   if (configuredCount.value.error) return '!'
@@ -122,6 +141,7 @@ const refreshing = ref(false)
 const now = ref(Date.now())
 const UNKNOWN_SOURCE = '__unknown__'
 let busy = false
+let filterRefreshPending = false
 let viewsLoaded = false
 const pointStats = ref<PointStats | null>(null)
 const serverTotal = ref(0)
@@ -176,6 +196,10 @@ function isStale(iso: string) {
   const t = new Date(iso).getTime()
   return Number.isFinite(t) && now.value - t > 300000
 }
+function badSourceQuality(point: PointRow) { return point.quality === 'BAD' }
+function badDataQuality(point: PointRow) { return point.dqStatus?.toLowerCase() === 'bad' }
+function degradedDataQuality(point: PointRow) { return point.dqStatus?.toLowerCase() === 'degraded' }
+function badAnyQuality(point: PointRow) { return badSourceQuality(point) || badDataQuality(point) }
 // Events are a bounded recent sample, not a historical database or a full point inventory.
 // Subscription snapshots can also contain readings absent from the recent sample.
 const points = computed<PointRow[]>(() => dataExplorerPoints(latestReadings.value, []))
@@ -220,26 +244,26 @@ watch([points, pinnedKeys], () => {
   }
   debouncedPersistPinned()
 })
-watch([protocolFilter, sourceFilter, qualityFilter], () => {
+function refreshFilteredPoints() {
   pointsEtag = undefined
-  if (!busy) poll()
-})
+  if (busy) filterRefreshPending = true
+  else void poll()
+}
+watch([protocolFilter, sourceFilter, qualityFilter], refreshFilteredPoints)
 watch(search, () => {
   clearTimeout(searchDebounceTimer)
-  searchDebounceTimer = setTimeout(() => {
-    pointsEtag = undefined
-    if (!busy) poll()
-  }, 300)
+  searchDebounceTimer = setTimeout(refreshFilteredPoints, 300)
 })
 const sourceOptions = computed(() => {
-  const options = new Map<string, string>()
+  const options = new Map(filterSources.value.map(source => [source.uuid, source.name]))
   for (const point of points.value) {
-    options.set(point.sourceEndpointUuid ?? point.endpointName, point.endpointName)
+    const key = point.sourceEndpointUuid ?? point.endpointName
+    if (!options.has(key)) options.set(key, point.endpointName)
   }
   return [...options].sort((a, b) => a[1].localeCompare(b[1]))
     .map(([value, label]) => ({ value, label }))
 })
-const protocolOptions = computed(() => [...new Set(points.value.map(p => p.protocol))].sort()
+const protocolOptions = computed(() => [...new Set([...filterSources.value.map(source => source.protocol), ...points.value.map(p => p.protocol)])].sort()
   .map(v => ({ value: v, label: protocolLabel(v) })))
 function columnSort(a: PointRow, b: PointRow): number {
   const field = tableSortField.value
@@ -278,8 +302,11 @@ const pointsMatchingFilters = computed(() => {
     if (srcUuid !== undefined && (p.sourceEndpointUuid ?? p.endpointName) !== srcUuid) return false
     if (qual) {
       if (qual === 'STALE' && !isStale(p.timestamp)) return false
-      if (qual === 'BAD' && p.quality !== 'BAD') return false
-      if (qual === 'GOOD' && (p.quality === 'BAD' || isStale(p.timestamp))) return false
+      if (qual === 'BAD_SOURCE' && !badSourceQuality(p)) return false
+      if (qual === 'BAD_DATA' && !badDataQuality(p)) return false
+      if (qual === 'BAD_ANY' && !badAnyQuality(p)) return false
+      if (qual === 'DEGRADED_DATA' && !degradedDataQuality(p)) return false
+      if (qual === 'GOOD' && (badAnyQuality(p) || isStale(p.timestamp))) return false
     }
     return true
   })
@@ -486,14 +513,13 @@ const deliveryRate = computed(() => {
   return Math.min(100, Math.round((totalPublished / effectiveIncoming) * 100))
 })
 const qualityCounts = computed(() => {
-  if (pointStats.value) return { bad: pointStats.value.bad, stale: pointStats.value.stale, recent: pointStats.value.recentIn5m }
-  let bad = 0, stale = 0, recent = 0
+  if (pointStats.value) return { bad: pointStats.value.badAny, stale: pointStats.value.stale, recent: pointStats.value.recentIn5m }
+  let stale = 0, recent = 0
   for (const p of points.value) {
-    if (p.quality === 'BAD') bad++
     if (isStale(p.timestamp)) stale++
     if (Number.isFinite(p._ts) && now.value - p._ts! <= 300000) recent++
   }
-  return { bad, stale, recent }
+  return { bad: undefined, stale, recent }
 })
 function sortOrderFor(key: string) { return tableSortField.value === key ? tableSortOrder.value : null }
 const columns = computed<TableColumnType<PointRow>[]>(() => {
@@ -505,7 +531,7 @@ const columns = computed<TableColumnType<PointRow>[]>(() => {
     { title: 'Point', key: 'point', width: 320, ellipsis: true, sorter: true, sortOrder: sortOrderFor('point') },
     { title: 'Latest Value', key: 'value', width: 135, sorter: true, sortOrder: sortOrderFor('value') },
     { title: 'Unit', key: 'unit', width: 115, ellipsis: true },
-    { title: 'Quality', key: 'quality', width: 105 },
+    { title: 'Quality', key: 'quality', width: 155 },
     { title: 'Updated', key: 'updated', width: 110, sorter: true, sortOrder: sortOrderFor('updated') },
     { title: 'Destination', dataIndex: 'destinationName', key: 'destinationName', width: 150, ellipsis: true },
     { title: '', key: 'action', width: 125 },
@@ -540,8 +566,7 @@ function onTableChange(_pagination: unknown, _filters: unknown, sorter: { field?
   const key = sorter.columnKey as string || sorter.field as string || null
   tableSortField.value = sorter.order ? key : null
   tableSortOrder.value = sorter.order ?? null
-  pointsEtag = undefined
-  if (!busy) poll()
+  refreshFilteredPoints()
 }
 async function traceRequest<T>(name: string, request: () => Promise<T>): Promise<T> {
   const started = performance.now()
@@ -596,7 +621,7 @@ async function poll() {
       })).catch(() => null) : Promise.resolve(null),
       pointStats.value ? Promise.resolve(null) : pipelineApi.getPointStats(statsEtag).catch(() => null),
     ])
-    if (pageResult) {
+    if (pageResult && !filterRefreshPending) {
       latestReadings.value = pageResult.points
       serverTotal.value = pageResult.total
       pointsEtag = `"${pageResult.revision}"`
@@ -615,6 +640,11 @@ async function poll() {
     loading.value = false
     busy = false
     refreshing.value = false
+    if (filterRefreshPending) {
+      filterRefreshPending = false
+      pointsEtag = undefined
+      void poll()
+    }
   }
 }
 function openPointDrawer(row: PointRow) { selected.value = row; drawerOpen.value = true }
@@ -624,6 +654,7 @@ watch(points, () => {
   if (selected.value) selected.value = points.value.find(p => p.key === selected.value?.key) || selected.value
 })
 onMounted(async () => {
+  void loadFilterSources()
   let savedTabs: string | null = null
   try { savedTabs = localStorage.getItem('iot-explorer-tabs') } catch {}
   try {
@@ -692,6 +723,7 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer); if (nowTimer)
         </p>
       </div>
       <a-alert v-if="error"  type="warning" show-icon :message="error" style="margin-bottom: 14px" />
+      <a-alert v-if="filterSourcesError" type="warning" show-icon :message="filterSourcesError" style="margin-bottom: 14px" />
       <a-alert v-if="configuredCount.error && activeTab !== 'configured'" type="warning" show-icon :message="configuredCount.error" style="margin-bottom: 14px" />
       <div class="refresh-bar">
         <span v-if="lastSync" class="refresh-sync">Last sync {{ lastSync }}</span>
@@ -707,7 +739,7 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer); if (nowTimer)
         <a-card size="small" class="metric-card" data-testid="stat-observed-points"><div class="metric-inner"><span class="metric-icon icon-points"><BarChartOutlined /></span><a-statistic :value="livePointCount"><template #title><span class="metric-title">Observed points<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Points with a reading currently available in Data Explorer. This is not a lifetime count or a complete history." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Observed points"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></div></a-card>
         <a-card size="small" class="metric-card" data-testid="stat-source-points"><div class="metric-inner" :title="configuredCount.error || undefined"><span class="metric-icon icon-points"><DatabaseOutlined /></span><a-statistic :value="configuredTotalLabel"><template #title><span class="metric-title">Discovered points<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Measurement points found on connected equipment, whether or not their data is being collected." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Discovered points"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></div></a-card>
         <a-card size="small" class="metric-card" data-testid="stat-subscriptions"><div class="metric-inner"><span class="metric-icon icon-subscriptions"><WifiOutlined /></span><a-statistic :value="pointStats?.subscriptions ?? 0"><template #title><span class="metric-title">Active subscriptions<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Data collection subscriptions represented in the current activity snapshot. This is not the number of native OPC UA subscriptions." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Active subscriptions"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></div></a-card>
-        <a-card size="small" class="metric-card"><div class="metric-inner"><span class="metric-icon icon-quality"><WarningOutlined /></span><a-statistic :value="qualityCounts.bad"><template #title><span class="metric-title">Bad quality points<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Points whose latest reading is marked bad. A sensor fault or communication problem may cause this." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Bad quality points"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></div></a-card>
+        <a-card size="small" class="metric-card"><div class="metric-inner"><span class="metric-icon icon-quality"><WarningOutlined /></span><a-statistic :value="qualityCounts.bad ?? 'N/A'"><template #title><span class="metric-title">Bad quality points<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Observed points with bad source quality, bad data quality, or both. Each point is counted once." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Bad quality points"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></div></a-card>
         <a-card size="small" class="metric-card"><div class="metric-inner"><span class="metric-icon icon-stale"><ClockCircleOutlined /></span><a-statistic :value="qualityCounts.stale"><template #title><span class="metric-title">Idle points<a-tooltip placement="top" :trigger="['hover', 'focus', 'click']" title="Points with no new reading in the last five minutes. Equipment that is off, a valve that hasn't moved, or a setpoint that hasn't changed will appear here. This is normal and does not indicate data loss." :overlay-style="{ maxWidth: '320px' }"><button type="button" class="metric-help" aria-label="Help: Idle points"><InfoCircleOutlined /></button></a-tooltip></span></template></a-statistic></div></a-card>
       </div>
       <div class="stats">
@@ -732,8 +764,11 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer); if (nowTimer)
             :options="['Assigned', 'Pending', 'Unresolvable'].map(value => ({ value, label: value }))" />
           <a-select v-else v-model:value="qualityFilter" data-testid="data-quality-filter" placeholder="All states" allow-clear class="filter">
             <a-select-option value="GOOD">Good / current</a-select-option>
-            <a-select-option value="BAD">Bad quality</a-select-option>
-            <a-select-option value="STALE">No update in 60s</a-select-option>
+            <a-select-option value="BAD_ANY">Any bad quality</a-select-option>
+            <a-select-option value="BAD_SOURCE">Bad source quality</a-select-option>
+            <a-select-option value="BAD_DATA">Bad data quality</a-select-option>
+            <a-select-option value="DEGRADED_DATA">Degraded data quality</a-select-option>
+            <a-select-option value="STALE">No update in 5 min</a-select-option>
           </a-select>
           <a-button data-testid="data-clear-filters" @click="resetFilters">Clear</a-button>
           <div class="filters-actions">
@@ -809,7 +844,7 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer); if (nowTimer)
         </template>
 
         <!-- Points table -->
-        <a-table v-else-if="activeTab !== 'configured'" :columns="columns" :data-source="filteredPoints" :loading="loading" row-key="key" :customRow="(record: PointRow) => ({ onClick: () => openPointDrawer(record), style: 'cursor: pointer' })" size="small" :pagination="{ pageSize, showSizeChanger: true, pageSizeOptions: ['20', '50', '100'], onShowSizeChange: (_: number, size: number) => { pageSize = size } }" :scroll="{ x: activeTab === 'all' ? 1390 : 1570 }" table-layout="fixed" @change="onTableChange">
+        <a-table v-else-if="activeTab !== 'configured'" :columns="columns" :data-source="filteredPoints" :loading="loading || refreshing" row-key="key" :customRow="(record: PointRow) => ({ onClick: () => openPointDrawer(record), style: 'cursor: pointer' })" size="small" :pagination="{ pageSize, showSizeChanger: true, pageSizeOptions: ['20', '50', '100'], onShowSizeChange: (_: number, size: number) => { pageSize = size } }" :scroll="{ x: activeTab === 'all' ? 1390 : 1570 }" table-layout="fixed" @change="onTableChange">
           <template #bodyCell="{ column, record }">
             <template v-if="column.key === 'protocol'"><a-tag :color="protocolColor(record.protocol)">{{ protocolLabel(record.protocol) }}</a-tag></template>
             <template v-else-if="column.key === 'source'">{{ sourceName(record) }}</template>
@@ -817,7 +852,7 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer); if (nowTimer)
             <template v-else-if="column.key === 'point'"><div class="point-primary" data-testid="point-name" :title="pointName(record)">{{ pointName(record) }}</div></template>
             <template v-else-if="column.key === 'value'"><a-tag v-if="record.quality === 'BAD' && record.value == null" color="red">No Value</a-tag><span v-else>{{ valueText(record.value) }}</span></template>
             <template v-else-if="column.key === 'unit'">{{ record.unit || '—' }}</template>
-            <template v-else-if="column.key === 'quality'"><a-tag v-if="record.quality === 'BAD'" color="red">BAD</a-tag><a-tag v-else-if="isStale(record.timestamp)" color="orange">STALE</a-tag><a-tag v-else color="green">{{ record.quality || 'CURRENT' }}</a-tag></template>
+            <template v-else-if="column.key === 'quality'"><template v-if="badAnyQuality(record) || degradedDataQuality(record)"><a-tag v-if="badSourceQuality(record)" color="red">Source BAD</a-tag><a-tag v-if="badDataQuality(record)" color="red">Data BAD</a-tag><a-tag v-if="degradedDataQuality(record)" color="orange">Data DEGRADED</a-tag></template><a-tag v-else-if="isStale(record.timestamp)" color="orange">STALE</a-tag><a-tag v-else color="green">{{ record.quality || 'CURRENT' }}</a-tag></template>
             <template v-else-if="column.key === 'updated'"><span :class="isStale(record.timestamp) ? 'age stale' : 'age'"><i class="status-dot"></i>{{ age(record.timestamp) }}</span></template>
             <template v-else-if="column.key === 'action'"><a-button type="link" size="small" title="History" aria-label="History" style="color:#722ed1" @click.stop="openHistory(record)"><template #icon><LineChartOutlined /></template></a-button><a-button type="text" size="small" :title="favoritesSet.has(favKey(record)) ? 'Remove from Favorites' : 'Add to Favorites'" :aria-label="favoritesSet.has(favKey(record)) ? 'Remove from Favorites' : 'Add to Favorites'" @click.stop="toggleFavorite(favKey(record))"><span :class="favoritesSet.has(favKey(record)) ? 'star active' : 'star'">{{ favoritesSet.has(favKey(record)) ? '★' : '☆' }}</span></a-button><a-button type="text" size="small" :title="pinnedSet.has(record.key) ? 'Unpin — remove this point from the Live grid when it is no longer updating' : 'Pin — keep this point in the Live grid across refreshes'" :aria-label="pinnedSet.has(record.key) ? 'Unpin point' : 'Pin point'" :class="{ 'pin-active': pinnedSet.has(record.key) }" @click.stop="togglePin(record)"><template #icon><PushpinFilled v-if="pinnedSet.has(record.key)" /><PushpinOutlined v-else /></template></a-button></template>
           </template>
@@ -891,7 +926,7 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer); if (nowTimer)
 .age.stale .status-dot { background: #ed9a38; }
 .stats :deep(.ant-card) { border-radius: 9px; border-color: var(--border-color-card); background: var(--bg-subtle); }
 .stats :deep(.ant-card-body) { padding: 17px 18px; }
-.browser-card { border-radius: 9px; }
+.browser-card { border-radius: 9px; min-height: 520px; }
 .browser-card :deep(.ant-table-thead > tr > th) { background: var(--bg-table-header); font-size: 12px; font-weight: 650; }
 .browser-card :deep(.ant-table-tbody > tr:hover > td) { background: var(--bg-table-hover); }
 @media (max-width: 900px) { .heading { align-items: flex-start; flex-direction: column; } }

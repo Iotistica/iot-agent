@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { transact } from '../db/sqlite.js';
+import { transact } from '../../db/sqlite.js';
 import {
 	confirmDeviceResolution,
 	previewDeviceResolution,

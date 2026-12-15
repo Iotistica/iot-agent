@@ -290,7 +290,8 @@ export class EndpointModel {
 				return await this.updateByFingerprint(device.fingerprint, device) as Endpoint;
 			}
 			if (existing.uuid) {
-				return await this.updateByUuid(existing.uuid, device) as Endpoint;
+				const row = this.updateEndpointRow('uuid', existing.uuid, device);
+				return (row === null ? null : this.parseRow(row)) as Endpoint;
 			}
 			return await this.update(existing.name, device) as Endpoint;
 		} else {
@@ -303,8 +304,8 @@ export class EndpointModel {
    * Update endpoint (by name - legacy method)
    */
 	static async update(name: string, updates: Partial<Endpoint>): Promise<Endpoint | null> {
-		const id = this.updateEndpointRow('name', name, updates);
-		return id === null ? null : await this.getById(id);
+		const row = this.updateEndpointRow('name', name, updates);
+		return row === null ? null : this.parseRow(row);
 	}
 
 	/**
@@ -316,8 +317,8 @@ export class EndpointModel {
 			console.warn('[WARN] updateByUuid called with undefined/empty uuid');
 			return null;
 		}
-		const id = this.updateEndpointRow('uuid', uuid, updates);
-		return id === null ? null : await this.getById(id);
+		const row = this.updateEndpointRow('uuid', uuid, updates);
+		return row === null ? null : this.parseRow(row, false);
 	}
 
 	/**
@@ -325,28 +326,27 @@ export class EndpointModel {
    * Uses fingerprint for lookup, preserves UUID and other stable fields
    */
 	static async updateByFingerprint(fingerprint: string, updates: Partial<Endpoint>): Promise<Endpoint | null> {
-		const id = this.updateEndpointRow('fingerprint', fingerprint, updates);
-		return id === null ? null : await this.getById(id);
+		const row = this.updateEndpointRow('fingerprint', fingerprint, updates);
+		return row === null ? null : this.parseRow(row);
 	}
 
 	private static updateEndpointRow(
 		lookupColumn: 'name' | 'uuid' | 'fingerprint',
 		lookupValue: string,
 		updates: Partial<Endpoint>,
-	): number | null {
+	): EndpointRow | null {
 		const db = this.getDb();
 		const now = new Date().toISOString();
 		const updateData = { ...this.serializeEndpoint(updates), updated_at: now };
 		const columns = Object.keys(updateData);
 		const values = Object.values(updateData);
-		let updatedId: number | null = null;
+		let updatedRow: EndpointRow | null = null;
 
 		transact(db, () => {
 			const existing = db
 				.prepare(`SELECT id, enabled, protocol FROM ${this.table} WHERE "${lookupColumn}" = ? LIMIT 1`)
 				.get(lookupValue) as { id: number; enabled: number | boolean; protocol: string } | undefined;
 			if (!existing) return;
-			updatedId = existing.id;
 			if (updates.protocol !== undefined && updates.protocol !== existing.protocol && updates.data_points === undefined) {
 				throw new Error('Protocol changes require an explicit data_points replacement');
 			}
@@ -360,8 +360,11 @@ export class EndpointModel {
 				db.prepare('UPDATE devices SET enabled = ?, updated_at = ? WHERE endpoint_id = ?')
 					.run(updates.enabled ? 1 : 0, now, existing.id);
 			}
+			updatedRow = db
+				.prepare(`SELECT ${this.columns} FROM ${this.table} WHERE id = ? LIMIT 1`)
+				.get(existing.id) as unknown as EndpointRow | undefined ?? null;
 		});
-		return updatedId;
+		return updatedRow;
 	}
 
 	/**

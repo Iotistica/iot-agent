@@ -174,13 +174,13 @@ export interface ProtocolAdapterDevice {
 	id: string;
 	uuid?: string;
 	fingerprint?: string;
+	groupName?: string;
 	name: string;
 	protocol: string;
 	connectionString: string;
 	pollInterval: number;
 	enabled: boolean;
 	metadata?: Record<string, any>;
-	dataPoints?: any[];
 }
 
 export interface IotisticaPublishingConfig {
@@ -211,6 +211,13 @@ export interface ConfigStep {
 	protocol?: string;
 }
 
+export interface EndpointChange {
+	name: string;
+	uuid?: string;
+	protocol: string;
+	action: 'added' | 'modified' | 'removed';
+}
+
 export interface ConfigReconciliationResult {
 	success: boolean;
 	devicesRegistered: number;
@@ -223,4 +230,6 @@ export interface ConfigReconciliationResult {
 	timestamp: Date;
 	/** Protocols touched by this reconciliation's steps — lets listeners scope reloads instead of reloading every protocol. */
 	changedProtocols: string[];
+	/** Per-endpoint change details — lets listeners do targeted per-endpoint live reload instead of full protocol reload. */
+	changedEndpoints: EndpointChange[];
 }

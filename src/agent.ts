@@ -67,6 +67,7 @@ export default class Agent {
 	private discoveryService?: DiscoveryService; // Protocol discovery (Modbus, OPC-UA, CAN, etc.)
 	private configManager!: ConfigManager; // Configuration manager (centralized config access)
 	private sharedHttpClient?: HttpClient; // Shared HTTP client for connection pooling
+	private _alertBus?: { submit: (event: any) => void; start: () => void; stop: () => void };
 
 	// System settings (config-driven with env var defaults)
 	// Note: All settings now accessed via configManager getters (intervals, endpoints, ports, etc.)
@@ -132,6 +133,7 @@ export default class Agent {
 			maintenanceEnergyService: this.maintenanceEnergyService,
 			simulationOrchestrator: this.simulationOrchestrator,
 			discoveryService: this.discoveryService,
+			eventBus: this._alertBus as any,
 		};
 
 		const initStartedAt = Date.now();
@@ -635,6 +637,10 @@ export default class Agent {
 
 	public getCloudSync(): CloudSync | undefined {
 		return this.cloudSync;
+	}
+
+	public setAlertBus(bus: { submit: (event: any) => void; start: () => void; stop: () => void }): void {
+		this._alertBus = bus;
 	}
 
 	/** Returns true when device data is routed to an external cloud (IoT Hub, AWS, GCP) instead of Iotistica. */

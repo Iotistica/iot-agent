@@ -92,6 +92,19 @@ docker exec agent-1 iotctl services restart myapp-web-1
 docker exec agent-1 iotctl services logs myapp-api-2 -f
 ```
 
+### Identifying assets
+
+On the Assets page, select **Discover Assets** and a saved source. Load its
+configured points, choose a point-name pattern or a manual group, and preview
+the candidates before creating them. Template classification is optional and
+suggests a type rather than proving equipment identity.
+
+Only unambiguous OPC UA and Modbus device/metric bindings are saved. Other
+protocols and points without sufficient evidence remain visible as unresolved.
+Existing names or metric bindings block duplicate creation. This preview uses
+configured points, not a complete scan of the source; it does not change
+device identification or automatically reconcile later changes.
+
 ### Anomaly Detection (Edge AI)
 
 Real-time anomaly detection monitors device metrics using multiple ML algorithms running **locally on the device** (no cloud dependency):
@@ -922,6 +935,9 @@ if (isAuthError(error)) { /* refresh credentials */ }
 ### Dynamic Configuration Updates
 
 The agent supports **hot-reloading** of configuration from cloud target state without requiring a restart. Configuration changes are detected during the poll cycle and applied immediately via event-driven handlers.
+
+Target and current state contain source configuration; configured points are stored separately.
+Existing snapshots are loaded as stored.
 
 #### Supported Dynamic Updates
 

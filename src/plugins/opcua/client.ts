@@ -20,6 +20,7 @@ import {
 	Variant,
 } from 'node-opcua-client';
 import { ProtocolAlarmModel } from '../../db/models/protocol-alarm.model.js';
+import { submitProtocolAlarm } from '../../alerts/sources/protocol-alarm.js';
 import {
 	type IProtocolClient,
 	type Logger,
@@ -212,6 +213,14 @@ implements IProtocolClient<ReadValueIdOptions[], DataValue[]>
 						condition_id: alarm.conditionId.toString(),
 						event_type: alarm.eventType.toString(),
 						device_name: this.device.name,
+						message,
+						severity,
+					});
+					submitProtocolAlarm({
+						protocol: 'opcua',
+						conditionId: alarm.conditionId.toString(),
+						eventType: alarm.eventType.toString(),
+						deviceName: this.device.name,
 						message,
 						severity,
 					});

@@ -1,5 +1,6 @@
 import type {
 	DriftType,
+	LegacyDeviceBaselineState,
 	Logger,
 	PersistedBaselineState,
 	PersistedDeviceDriftState,
@@ -37,12 +38,11 @@ function matchGlob(pattern: string, value: string): boolean {
 	return re.test(value);
 }
 
-function resolveRules(rules: DriftRule[], fieldName: string, deviceId: string, endpointName: string): DriftRule[] {
+function resolveRules(rules: DriftRule[], fieldName: string, endpointName: string): DriftRule[] {
 	const matched: DriftRule[] = [];
 	for (const rule of rules) {
 		if (!rule.enabled) continue;
 		if (rule.fieldPattern && !matchGlob(rule.fieldPattern, fieldName)) continue;
-		if (rule.devicePattern && !matchGlob(rule.devicePattern, deviceId)) continue;
 		if (rule.endpointPattern && !matchGlob(rule.endpointPattern, endpointName)) continue;
 		matched.push(rule);
 	}
@@ -117,8 +117,6 @@ type DriftDetectorOptions = {
 	 */
 	adaptiveRetireMs: number;
 	maxTrackedFields: number;
-	/** Maximum distinct devices tracked per endpoint (bounds memory on a shared/multiplexed endpoint). */
-	maxTrackedDevices: number;
 	maxTraversalDepth: number;
 	maxFieldsPerBatch: number;
 	/** Maximum candidates per side when searching for rename pairs. */
@@ -163,19 +161,9 @@ type DriftDetectorOptions = {
 	bulkChangeMinFields: number;
 };
 
-/**
- * A single device's field set + observed value types, extracted from one
- * observation window. An endpoint that multiplexes many devices (e.g. a
- * shared BACnet pipe polling 500 devices) produces one bucket per device
- * instead of one flat set for the whole endpoint — see resolveDeviceId().
- */
-type DeviceSchema = {
+type ExtractedSchema = {
 	fields: Set<string>;
 	typesByField: Map<string, Set<ValueType>>;
-};
-
-type ExtractedSchema = {
-	byDevice: Map<string, DeviceSchema>;
 };
 
 type TypeDrift = {
@@ -184,16 +172,7 @@ type TypeDrift = {
 	observedTypes: ValueType[];
 };
 
-/**
- * All per-device drift-tracking state. An endpoint that only ever sees one
- * device (Modbus, OPC-UA, a single BACnet device) has exactly one entry here,
- * keyed by DEFAULT_DEVICE_KEY, and behaves identically to the pre-refactor
- * single-baseline model. An endpoint multiplexing many devices gets one of
- * these per device, so a device's own schema is only ever compared against
- * its own history — never diffed against, or confused with, another device's
- * fields just because they happened to land in the same observation window.
- */
-type DeviceDriftState = {
+type DriftState = {
 	totalBatches: number;
 	warmupSeen: number;
 	baseline: Set<string> | undefined;
@@ -221,7 +200,6 @@ const DEFAULT_OPTIONS: DriftDetectorOptions = {
 	adaptiveRetireBatches: 250,
 	adaptiveRetireMs: 24 * 60 * 60 * 1000,
 	maxTrackedFields: 1000,
-	maxTrackedDevices: 2000,
 	maxTraversalDepth: 5,
 	maxFieldsPerBatch: 500,
 	maxRenameCandidates: 20,
@@ -252,12 +230,6 @@ const RESERVED_GENERIC_KEYS = new Set<string>([
 	"protocol",
 ]);
 
-/**
- * Bucket for messages with no resolvable device identity — single-device
- * endpoints (Modbus, OPC-UA, a lone BACnet device) will only ever populate
- * this bucket, so they behave exactly as the old flat-baseline model did.
- */
-const DEFAULT_DEVICE_KEY = "__default__";
 
 function toFieldName(input: unknown): string | undefined {
 	if (typeof input !== "string") {
@@ -284,33 +256,6 @@ function normalizeFieldName(value: string): string {
 // self-referential trailing suffix, e.g. "ahu_1_ahu1" -> "ahu_1". See that
 // module for the full rationale.
 export { collapseRedundantSuffix, normalizeDeviceId } from "./device-identity";
-import { normalizeDeviceId } from "./device-identity";
-
-/**
- * Resolves which device a message belongs to, mirroring the same field
- * preference order PublishManager.readExternalNodeCandidate() uses to name
- * the source in Recent Activity/Data Flow — so "the device a reading came
- * from" means the same thing everywhere in the pipeline. Returns undefined
- * for messages with no device identity of their own (single-device
- * endpoints, or a malformed/partial reading), which fall back to
- * DEFAULT_DEVICE_KEY.
- */
-export function resolveDeviceId(record: Record<string, unknown>): string | undefined {
-	const value = record.deviceName
-		?? record.device_name
-		?? record.resolvedDisplayName
-		?? record.resolved_display_name
-		?? record.sourceDeviceName
-		?? record.source_device_name
-		?? null;
-
-	if (typeof value !== "string") {
-		return undefined;
-	}
-
-	const trimmed = value.trim();
-	return trimmed.length > 0 ? normalizeDeviceId(trimmed) : undefined;
-}
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -433,8 +378,6 @@ function sampleArray<T>(arr: T[], maxSize: number): T[] {
  */
 export interface DriftAlertEvent {
 	endpointName: string;
-	/** Undefined for single-device endpoints (the default bucket has no device label). */
-	device?: string;
 	driftType: DriftType;
 	severity: DriftSeverity;
 	/** Present for new-field/missing-field/type-drift; absent for rename-candidate. */
@@ -452,9 +395,8 @@ export class SchemaDriftDetector {
 	private readonly logger?: Logger;
 	private readonly store: SchemaDriftStore;
 
-	/** How many observation windows this detector has processed, across all devices — for logging only. */
 	private totalWindows = 0;
-	private readonly deviceStates = new Map<string, DeviceDriftState>();
+	private state: DriftState;
 	private driftAlertHandler?: (event: DriftAlertEvent) => void;
 	private rules: DriftRule[] = [];
 
@@ -468,6 +410,7 @@ export class SchemaDriftDetector {
 		this.logger = logger;
 		this.options = { ...DEFAULT_OPTIONS, ...(options || {}) };
 		this.store = store;
+		this.state = this.createState();
 		this.restorePersistedBaseline();
 	}
 
@@ -475,11 +418,11 @@ export class SchemaDriftDetector {
 		this.rules = rules;
 	}
 
-	private resolveFieldRules(fieldName: string, deviceId: string): DriftRule[] {
-		return resolveRules(this.rules, fieldName, deviceId, this.endpointName);
+	private resolveFieldRules(fieldName: string): DriftRule[] {
+		return resolveRules(this.rules, fieldName, this.endpointName);
 	}
 
-	private createDeviceState(): DeviceDriftState {
+	private createState(): DriftState {
 		return {
 			totalBatches: 0,
 			warmupSeen: 0,
@@ -498,130 +441,173 @@ export class SchemaDriftDetector {
 	}
 
 	private restorePersistedBaseline(): void {
-		const persisted = this.store.loadBaseline(this.endpointName);
-		if (!persisted) {
+		const raw = this.store.loadBaseline(this.endpointName);
+		if (!raw) {
 			return;
 		}
 
-		// Pre-refactor rows persisted one flat baseline per endpoint (no `devices`
-		// map) — fold that straight into DEFAULT_DEVICE_KEY so single-device
-		// endpoints (where the flat model was already correct) keep their learned
-		// baseline across the upgrade instead of relearning from scratch. For a
-		// multiplexed endpoint the old flat baseline mixed multiple devices'
-		// fields together and was already wrong, so it just becomes a vestigial
-		// default-bucket entry that stops being touched once real per-device
-		// buckets take over.
-		const legacy = persisted as unknown as PersistedBaselineState & {
-			baselineFields?: string[];
-			baselineTypeFreq?: Record<string, { counts: Record<string, number>; total: number }>;
-			missingStreakByField?: Record<string, number>;
-			totalBatches?: number;
-			warmupSeen?: number;
-			tombstones?: Record<string, number>;
-			newFieldCounts?: Record<string, number>;
-			newFieldFirstSeen?: Record<string, number>;
-			newFieldTypeFreq?: Record<string, { counts: Record<string, number>; total: number }>;
-			newFieldLastSeen?: Record<string, number>;
-		};
+		// Three legacy shapes to handle:
+		// 1. Current flat format: baselineFields directly on the object
+		// 2. Device-era format: { devices: Record<string, PersistedDeviceDriftState> }
+		// 3. Very old flat format: same fields as current but loaded via old code path
+		const asAny = raw as unknown as Record<string, unknown>;
 
-		const deviceEntries: Record<string, PersistedDeviceDriftState> = persisted.devices
-			?? (legacy.baselineFields ? {
-				[DEFAULT_DEVICE_KEY]: {
-					baselineFields: legacy.baselineFields,
-					baselineTypeFreq: legacy.baselineTypeFreq ?? {},
-					missingStreakByField: legacy.missingStreakByField ?? {},
-					totalBatches: legacy.totalBatches ?? 0,
-					warmupSeen: legacy.warmupSeen ?? 0,
-					tombstones: legacy.tombstones,
-					newFieldCounts: legacy.newFieldCounts,
-					newFieldFirstSeen: legacy.newFieldFirstSeen,
-					newFieldTypeFreq: legacy.newFieldTypeFreq,
-					newFieldLastSeen: legacy.newFieldLastSeen,
-				},
-			} : {});
+		if (Array.isArray(asAny.baselineFields)) {
+			this.hydrateState(raw as unknown as PersistedDeviceDriftState);
+			return;
+		}
 
-		for (const [deviceId, ds] of Object.entries(deviceEntries)) {
-			const state = this.createDeviceState();
-			state.baseline = new Set(ds.baselineFields);
-			state.totalBatches = ds.totalBatches;
-			state.warmupSeen = ds.warmupSeen;
-
-			for (const [field, freq] of Object.entries(ds.baselineTypeFreq)) {
-				state.baselineTypeFreq.set(field, {
-					counts: this.toValueTypeCountMap(freq.counts),
-					total: freq.total,
-				});
-			}
-
-			for (const [field, streak] of Object.entries(ds.missingStreakByField)) {
-				state.missingStreakByField.set(field, streak);
-			}
-
-			for (const [field, batch] of Object.entries(ds.tombstones ?? {})) {
-				state.tombstones.set(field, batch);
-			}
-
-			for (const [field, count] of Object.entries(ds.newFieldCounts ?? {})) {
-				state.newFieldCounts.set(field, count);
-			}
-
-			for (const [field, firstSeen] of Object.entries(ds.newFieldFirstSeen ?? {})) {
-				state.newFieldFirstSeen.set(field, firstSeen);
-			}
-
-			for (const [field, freq] of Object.entries(ds.newFieldTypeFreq ?? {})) {
-				state.newFieldTypeFreq.set(field, {
-					counts: this.toValueTypeCountMap(freq.counts),
-					total: freq.total,
-				});
-			}
-
-			// Older persisted state predates newFieldLastSeen — fall back to firstSeen
-			// (usually long ago for genuinely-stale candidates), so they become
-			// immediately eligible for the eviction sweep instead of being treated as
-			// freshly observed just because this field didn't exist in older saves.
-			const lastSeenPersisted = ds.newFieldLastSeen ?? {};
-			for (const field of state.newFieldCounts.keys()) {
-				state.newFieldLastSeen.set(field, lastSeenPersisted[field] ?? state.newFieldFirstSeen.get(field) ?? 0);
-			}
-
-			this.deviceStates.set(deviceId, state);
+		const legacy = asAny as unknown as LegacyDeviceBaselineState;
+		if (legacy.devices && typeof legacy.devices === 'object') {
+			const deviceStates = Object.values(legacy.devices);
+			if (deviceStates.length === 0) return;
+			const merged = this.mergeDeviceStates(deviceStates);
+			this.hydrateState(merged);
+			return;
 		}
 	}
 
-	private persistBaselineState(): void {
-		const devices: Record<string, PersistedDeviceDriftState> = {};
+	private hydrateState(ds: PersistedDeviceDriftState): void {
+		this.state.baseline = new Set(ds.baselineFields);
+		this.state.totalBatches = ds.totalBatches;
+		this.state.warmupSeen = ds.warmupSeen;
 
-		for (const [deviceId, state] of this.deviceStates) {
-			if (!state.baseline) {
-				continue;
-			}
-
-			devices[deviceId] = {
-				baselineFields: Array.from(state.baseline),
-				baselineTypeFreq: this.serializeTypeFrequencies(state.baselineTypeFreq),
-				missingStreakByField: Object.fromEntries(state.missingStreakByField),
-				totalBatches: state.totalBatches,
-				warmupSeen: state.warmupSeen,
-				tombstones: Object.fromEntries(state.tombstones),
-				newFieldCounts: Object.fromEntries(state.newFieldCounts),
-				newFieldFirstSeen: Object.fromEntries(state.newFieldFirstSeen),
-				newFieldTypeFreq: this.serializeTypeFrequencies(state.newFieldTypeFreq),
-				newFieldLastSeen: Object.fromEntries(state.newFieldLastSeen),
-			};
+		for (const [field, freq] of Object.entries(ds.baselineTypeFreq)) {
+			this.state.baselineTypeFreq.set(field, {
+				counts: this.toValueTypeCountMap(freq.counts),
+				total: freq.total,
+			});
 		}
 
-		if (Object.keys(devices).length === 0) {
+		for (const [field, streak] of Object.entries(ds.missingStreakByField)) {
+			this.state.missingStreakByField.set(field, streak);
+		}
+
+		for (const [field, batch] of Object.entries(ds.tombstones ?? {})) {
+			this.state.tombstones.set(field, batch);
+		}
+
+		for (const [field, count] of Object.entries(ds.newFieldCounts ?? {})) {
+			this.state.newFieldCounts.set(field, count);
+		}
+
+		for (const [field, firstSeen] of Object.entries(ds.newFieldFirstSeen ?? {})) {
+			this.state.newFieldFirstSeen.set(field, firstSeen);
+		}
+
+		for (const [field, freq] of Object.entries(ds.newFieldTypeFreq ?? {})) {
+			this.state.newFieldTypeFreq.set(field, {
+				counts: this.toValueTypeCountMap(freq.counts),
+				total: freq.total,
+			});
+		}
+
+		const lastSeenPersisted = ds.newFieldLastSeen ?? {};
+		for (const field of this.state.newFieldCounts.keys()) {
+			this.state.newFieldLastSeen.set(field, lastSeenPersisted[field] ?? this.state.newFieldFirstSeen.get(field) ?? 0);
+		}
+	}
+
+	private mergeDeviceStates(devices: PersistedDeviceDriftState[]): PersistedDeviceDriftState {
+		const baselineFields = new Set<string>();
+		const baselineTypeFreq: Record<string, { counts: Record<string, number>; total: number }> = {};
+		const missingStreakByField: Record<string, number> = {};
+		let totalBatches = 0;
+		let warmupSeen = 0;
+		const tombstones: Record<string, number> = {};
+		const newFieldCounts: Record<string, number> = {};
+		const newFieldFirstSeen: Record<string, number> = {};
+		const newFieldTypeFreq: Record<string, { counts: Record<string, number>; total: number }> = {};
+		const newFieldLastSeen: Record<string, number> = {};
+
+		for (const ds of devices) {
+			for (const f of ds.baselineFields) baselineFields.add(f);
+			totalBatches = Math.max(totalBatches, ds.totalBatches);
+			warmupSeen = Math.max(warmupSeen, ds.warmupSeen);
+
+			for (const [field, freq] of Object.entries(ds.baselineTypeFreq)) {
+				if (!baselineTypeFreq[field]) {
+					baselineTypeFreq[field] = { counts: { ...freq.counts }, total: freq.total };
+				} else {
+					for (const [type, count] of Object.entries(freq.counts)) {
+						baselineTypeFreq[field].counts[type] = (baselineTypeFreq[field].counts[type] ?? 0) + count;
+					}
+					baselineTypeFreq[field].total += freq.total;
+				}
+			}
+
+			for (const [field, streak] of Object.entries(ds.missingStreakByField)) {
+				missingStreakByField[field] = Math.min(missingStreakByField[field] ?? Infinity, streak);
+			}
+
+			for (const [field, batch] of Object.entries(ds.tombstones ?? {})) {
+				tombstones[field] = Math.max(tombstones[field] ?? 0, batch);
+			}
+
+			for (const [field, count] of Object.entries(ds.newFieldCounts ?? {})) {
+				newFieldCounts[field] = Math.max(newFieldCounts[field] ?? 0, count);
+			}
+			for (const [field, ts] of Object.entries(ds.newFieldFirstSeen ?? {})) {
+				newFieldFirstSeen[field] = Math.min(newFieldFirstSeen[field] ?? Infinity, ts);
+			}
+			for (const [field, ts] of Object.entries(ds.newFieldLastSeen ?? {})) {
+				newFieldLastSeen[field] = Math.max(newFieldLastSeen[field] ?? 0, ts);
+			}
+			for (const [field, freq] of Object.entries(ds.newFieldTypeFreq ?? {})) {
+				if (!newFieldTypeFreq[field]) {
+					newFieldTypeFreq[field] = { counts: { ...freq.counts }, total: freq.total };
+				} else {
+					for (const [type, count] of Object.entries(freq.counts)) {
+						newFieldTypeFreq[field].counts[type] = (newFieldTypeFreq[field].counts[type] ?? 0) + count;
+					}
+					newFieldTypeFreq[field].total += freq.total;
+				}
+			}
+		}
+
+		// Clean up Infinity placeholders from Math.min
+		for (const [field, streak] of Object.entries(missingStreakByField)) {
+			if (streak === Infinity) missingStreakByField[field] = 0;
+		}
+		for (const [field, ts] of Object.entries(newFieldFirstSeen)) {
+			if (ts === Infinity) newFieldFirstSeen[field] = 0;
+		}
+
+		return {
+			baselineFields: Array.from(baselineFields),
+			baselineTypeFreq,
+			missingStreakByField,
+			totalBatches,
+			warmupSeen,
+			tombstones,
+			newFieldCounts,
+			newFieldFirstSeen,
+			newFieldTypeFreq,
+			newFieldLastSeen,
+		};
+	}
+
+	private persistBaselineState(): void {
+		if (!this.state.baseline) {
 			return;
 		}
 
-		const state: PersistedBaselineState = {
+		const persisted: PersistedBaselineState = {
 			endpointName: this.endpointName,
-			devices,
+			baselineFields: Array.from(this.state.baseline),
+			baselineTypeFreq: this.serializeTypeFrequencies(this.state.baselineTypeFreq),
+			missingStreakByField: Object.fromEntries(this.state.missingStreakByField),
+			totalBatches: this.state.totalBatches,
+			warmupSeen: this.state.warmupSeen,
+			tombstones: Object.fromEntries(this.state.tombstones),
+			newFieldCounts: Object.fromEntries(this.state.newFieldCounts),
+			newFieldFirstSeen: Object.fromEntries(this.state.newFieldFirstSeen),
+			newFieldTypeFreq: this.serializeTypeFrequencies(this.state.newFieldTypeFreq),
+			newFieldLastSeen: Object.fromEntries(this.state.newFieldLastSeen),
 		};
 
 		try {
-			this.store.saveBaseline(state);
+			this.store.saveBaseline(persisted);
 		} catch (error) {
 			this.logger?.error(
 				`Failed to persist schema baseline for endpoint '${this.endpointName}'`,
@@ -660,22 +646,9 @@ export class SchemaDriftDetector {
 		this.driftAlertHandler = handler;
 	}
 
-	/**
-	 * Drops all in-memory per-device drift state (baseline, warmup progress,
-	 * pending new-field tracking, tombstones — everything). Used by the admin
-	 * UI's Schema Drift "Reset" action alongside deleting the persisted row
-	 * (see SchemaDriftModel.clearAllBaselines()) — deleting only the DB row
-	 * without this would be pointless, since this detector would just
-	 * re-persist its still-populated in-memory state on the next observe()
-	 * call, undoing the deletion. Every device starts over from warmup.
-	 */
 	clearBaselines(): void {
-		const clearedDevices = this.deviceStates.size;
-		this.deviceStates.clear();
-		this.logger?.info(`Cleared all in-memory schema-drift state for ${this.endpointName}`, {
-			endpointName: this.endpointName,
-			clearedDevices,
-		});
+		this.state = this.createState();
+		this.logger?.info(`Cleared in-memory schema-drift state for endpoint '${this.endpointName}'`);
 	}
 
 	/**
@@ -700,28 +673,13 @@ export class SchemaDriftDetector {
 	 * pre-establishes known-legitimate fields, it doesn't disable drift
 	 * detection for genuinely new ones.
 	 */
-	declareDeviceSchema(deviceId: string, fields: string[]): void {
-		// TEMPORARY diagnostic — see issue #17 follow-up investigation.
-	
-
+	declareSchema(fields: string[]): void {
 		if (!this.options.enabled || fields.length === 0) {
 			return;
 		}
 
-		const normalizedDeviceId = normalizeDeviceId(deviceId);
-		// TEMPORARY diagnostic — see issue #17 follow-up investigation.
-		this.logger?.debug(`[SCHEMA_DECLARE_DIAG] normalized deviceId "${deviceId}" -> "${normalizedDeviceId}", existing state=${this.deviceStates.has(normalizedDeviceId)}, trackedDevices=${this.deviceStates.size}/${this.options.maxTrackedDevices}`);
-		let state = this.deviceStates.get(normalizedDeviceId);
-		if (!state) {
-			if (this.deviceStates.size >= this.options.maxTrackedDevices) {
-				return;
-			}
-			state = this.createDeviceState();
-			this.deviceStates.set(normalizedDeviceId, state);
-		}
-
-		if (!state.baseline) {
-			state.baseline = new Set<string>();
+		if (!this.state.baseline) {
+			this.state.baseline = new Set<string>();
 		}
 
 		let declaredCount = 0;
@@ -733,52 +691,34 @@ export class SchemaDriftDetector {
 			}
 			const key = `reading:${normalized}`;
 
-			if (!state.baseline.has(key)) {
-				state.baseline.add(key);
+			if (!this.state.baseline.has(key)) {
+				this.state.baseline.add(key);
 				declaredCount++;
 			}
 
-			// This device just (re)confirmed `key` is still configured --
-			// whatever missing-streak accumulated before this (re)connect
-			// predates the new connection attempt and must not count against
-			// it. Without this, a field mid-streak when the device dropped
-			// resumes counting from where it left off on reconnect instead of
-			// starting the new connection's observation window clean -- which
-			// is how a field can cross consecutiveMissingThreshold within
-			// seconds of reconnecting rather than needing a genuine gap in the
-			// new connection.
-			if (state.missingStreakByField.delete(key)) {
+			if (this.state.missingStreakByField.delete(key)) {
 				resetAnyMissingStreak = true;
 			}
 
-			// Known-legitimate regardless of observed presence — clear any
-			// pending/tombstone tracking so it doesn't also sit in "pending"
-			// or get evicted for staleness later.
-			state.newFieldCounts.delete(key);
-			state.newFieldFirstSeen.delete(key);
-			state.newFieldLastSeen.delete(key);
-			state.newFieldTypeFreq.delete(key);
-			state.tombstones.delete(key);
+			this.state.newFieldCounts.delete(key);
+			this.state.newFieldFirstSeen.delete(key);
+			this.state.newFieldLastSeen.delete(key);
+			this.state.newFieldTypeFreq.delete(key);
+			this.state.tombstones.delete(key);
 		}
-
 
 		if (declaredCount === 0 && !resetAnyMissingStreak) {
 			return;
 		}
 
 		if (declaredCount > 0) {
-			this.logger?.info(`Declared ${declaredCount} configured field(s) for ${this.logSubject(normalizedDeviceId)}`, {
+			this.logger?.info(`Declared ${declaredCount} configured field(s) for endpoint '${this.endpointName}'`, {
 				endpointName: this.endpointName,
-				device: this.deviceLabel(normalizedDeviceId),
 				declaredCount,
-				totalBaselineFields: state.baseline.size,
+				totalBaselineFields: this.state.baseline.size,
 			});
 		}
 
-		// Persisted even when declaredCount is 0 (a pure reconnect re-declare)
-		// so the missing-streak reset above survives a crash shortly after --
-		// otherwise restorePersistedBaseline() would reload the stale
-		// pre-reconnect streak from disk and undo the fix for that case.
 		this.persistBaselineState();
 	}
 
@@ -800,21 +740,8 @@ export class SchemaDriftDetector {
 		return result;
 	}
 
-	/** Only meaningful for logging — the device label to attach, or omit for the default bucket. */
-	private deviceLabel(deviceId: string): string | undefined {
-		return deviceId === DEFAULT_DEVICE_KEY ? undefined : deviceId;
-	}
-
-	/**
-	 * Human-readable subject for log messages. A message that only ever says
-	 * "endpoint 'bacnet-pipe'" reads as fleet-wide even when the JSON context
-	 * carries a `device` field — including the device directly in the message
-	 * text makes the scope obvious from a skim, not just a JSON field.
-	 */
-	private logSubject(deviceId: string): string {
-		const device = this.deviceLabel(deviceId);
-		return  `device '${device}'`
-		
+	private logSubject(): string {
+		return `endpoint '${this.endpointName}'`;
 	}
 
 	observe(messages: unknown[]): void {
@@ -822,64 +749,40 @@ export class SchemaDriftDetector {
 			return;
 		}
 
-		const extracted = this.extractSchema(messages);
-		if (extracted.byDevice.size === 0) {
+		const schema = this.extractSchema(messages);
+		if (schema.fields.size === 0) {
 			return;
 		}
 
 		this.totalWindows += 1;
+		this.state.totalBatches += 1;
 
-		for (const [deviceId, schema] of extracted.byDevice) {
-			if (schema.fields.size === 0) {
-				continue;
-			}
-
-			this.observeDevice(deviceId, schema);
-		}
-	}
-
-	private observeDevice(deviceId: string, schema: DeviceSchema): void {
-		let state = this.deviceStates.get(deviceId);
-		if (!state) {
-			if (this.deviceStates.size >= this.options.maxTrackedDevices) {
-				// Bounded — a runaway number of distinct device identities (e.g. a
-				// misbehaving upstream generating unique names per message) can't
-				// grow this endpoint's tracked state without limit.
-				return;
-			}
-
-			state = this.createDeviceState();
-			this.deviceStates.set(deviceId, state);
-		}
-
-		state.totalBatches += 1;
-
-		if (!state.baseline) {
-			this.learnBaselineForDevice(deviceId, state, schema);
+		if (!this.state.baseline) {
+			this.learnBaseline(schema);
 			return;
 		}
 
 		const interval = Math.max(1, this.options.checkIntervalBatches);
-		if (interval > 1 && state.totalBatches % interval !== 0) {
+		if (interval > 1 && this.state.totalBatches % interval !== 0) {
 			return;
 		}
 
-		this.detectDriftForDevice(deviceId, state, schema);
+		this.detectDrift(schema);
 	}
 
-	private learnBaselineForDevice(deviceId: string, state: DeviceDriftState, schema: DeviceSchema): void {
-		state.warmupSeen += 1;
+	private learnBaseline(schema: ExtractedSchema): void {
+		this.state.warmupSeen += 1;
 
 		for (const field of schema.fields) {
-			this.incrementCount(state.warmupFieldCounts, field);
+			this.incrementCount(this.state.warmupFieldCounts, field);
 			this.recordTypeFrequency(
-				state.warmupTypeFreq,
+				this.state.warmupTypeFreq,
 				field,
 				schema.typesByField.get(field) ?? new Set<ValueType>(),
 			);
 		}
 
-		if (state.warmupSeen < this.options.warmupBatches) {
+		if (this.state.warmupSeen < this.options.warmupBatches) {
 			return;
 		}
 
@@ -891,7 +794,7 @@ export class SchemaDriftDetector {
 		);
 		const baseline = new Set<string>();
 
-		for (const [field, count] of state.warmupFieldCounts.entries()) {
+		for (const [field, count] of this.state.warmupFieldCounts.entries()) {
 			if (count < requiredPresence) {
 				continue;
 			}
@@ -901,22 +804,21 @@ export class SchemaDriftDetector {
 			}
 
 			baseline.add(field);
-			const freq = state.warmupTypeFreq.get(field);
+			const freq = this.state.warmupTypeFreq.get(field);
 			if (freq) {
-				state.baselineTypeFreq.set(field, {
+				this.state.baselineTypeFreq.set(field, {
 					counts: new Map(freq.counts),
 					total: freq.total,
 				});
 			}
 		}
 
-		state.baseline = baseline;
+		this.state.baseline = baseline;
 		this.logger?.info(
-			`Schema baseline learned for ${this.logSubject(deviceId)}`,
+			`Schema baseline learned for ${this.logSubject()}`,
 			{
 				endpointName: this.endpointName,
-				device: this.deviceLabel(deviceId),
-				warmupBatches: state.warmupSeen,
+				warmupBatches: this.state.warmupSeen,
 				baselineFieldCount: baseline.size,
 				sampleBaselineFields: sampleArray(
 					Array.from(baseline),
@@ -928,13 +830,13 @@ export class SchemaDriftDetector {
 		this.persistBaselineState();
 	}
 
-	private detectDriftForDevice(deviceId: string, state: DeviceDriftState, schema: DeviceSchema): void {
-		const baseline = state.baseline;
+	private detectDrift(schema: ExtractedSchema): void {
+		const baseline = this.state.baseline;
 		if (!baseline) {
 			return;
 		}
 
-		this.evictStaleNewFieldCandidates(deviceId, state);
+		this.evictStaleNewFieldCandidates();
 
 		const newFields: string[] = [];
 		const missingFields: string[] = [];
@@ -943,12 +845,12 @@ export class SchemaDriftDetector {
 
 		for (const field of schema.fields) {
 			if (!baseline.has(field)) {
-				this.handleNewField(deviceId, state, field, schema, newFields);
+				this.handleNewField(field, schema, newFields);
 				continue;
 			}
 
-			state.missingStreakByField.set(field, 0);
-			if (this.checkTypeDrift(deviceId, state, field, schema, typeDrifts)) {
+			this.state.missingStreakByField.set(field, 0);
+			if (this.checkTypeDrift(field, schema, typeDrifts)) {
 				typeJustLearned = true;
 			}
 		}
@@ -958,15 +860,9 @@ export class SchemaDriftDetector {
 				continue;
 			}
 
-			this.handleMissingField(deviceId, state, expected, baseline, missingFields);
+			this.handleMissingField(expected, missingFields);
 		}
 
-		// A field whose type just became known for the first time (e.g. one of
-		// declareDeviceSchema()'s config-seeded fields, which starts with no
-		// observed values at all) isn't itself "new/missing/drifted" — so
-		// without this, a stable device would never re-persist after its
-		// initial declare, and the Type column would stay blank forever for
-		// fields that never happen to drift. See GitHub issue #21.
 		if (typeJustLearned) {
 			this.persistBaselineState();
 		}
@@ -979,30 +875,16 @@ export class SchemaDriftDetector {
 			return;
 		}
 
-		// Bulk-change guard: when most of a device's baseline goes missing at
-		// once (a naming-convention fix, a register-map edit, any legitimate
-		// mass rename), don't report N individual critical "missing-field"
-		// incidents — they're all explained by the same one-time schema
-		// migration, not N unrelated real failures. Adopt the new schema as
-		// baseline immediately and emit one informational log line instead.
-		// Deliberately independent of the streak/cooldown machinery below
-		// (those exist to debounce ordinary one-off flicker, not a
-		// synchronized mass change) and of detectRenameCandidate() (which
-		// only ever finds a single best pair and never suppresses the
-		// per-field alerts for it anyway — this guard makes that gap moot
-		// for the case that actually matters).
 		const missingRatio = baseline.size > 0 ? missingFields.length / baseline.size : 0;
 		const isBulkChange =
 			missingFields.length >= this.options.bulkChangeMinFields &&
 			missingRatio >= this.options.bulkChangeRatio;
 
 		if (isBulkChange) {
-			const deviceLabel = this.deviceLabel(deviceId);
 			this.logger?.warn(
-				`Bulk schema change detected for ${this.logSubject(deviceId)} — baseline auto-updated, no incidents raised`,
+				`Bulk schema change detected for ${this.logSubject()} — baseline auto-updated, no incidents raised`,
 				{
 					endpointName: this.endpointName,
-					device: deviceLabel,
 					previousBaselineFieldCount: baseline.size,
 					observedFieldCount: schema.fields.size,
 					missingFieldCount: missingFields.length,
@@ -1010,49 +892,28 @@ export class SchemaDriftDetector {
 				},
 			);
 
-			state.baseline = new Set(schema.fields);
-			state.missingStreakByField.clear();
-			state.newFieldCounts.clear();
-			state.newFieldFirstSeen.clear();
-			state.newFieldTypeFreq.clear();
-			state.newFieldLastSeen.clear();
-			state.tombstones.clear();
+			this.state.baseline = new Set(schema.fields);
+			this.state.missingStreakByField.clear();
+			this.state.newFieldCounts.clear();
+			this.state.newFieldFirstSeen.clear();
+			this.state.newFieldTypeFreq.clear();
+			this.state.newFieldLastSeen.clear();
+			this.state.tombstones.clear();
 			this.persistBaselineState();
 			return;
 		}
 
-		// New-field occurrence counts/timestamps (newFieldCounts etc., bumped
-		// just above inside handleNewField — unconditionally, regardless of
-		// cooldown) were previously only persisted at the moment a field
-		// actually promotes — every increment in between was purely
-		// in-memory. On a restart (the exact thing that happened repeatedly
-		// this session), that in-progress count is lost and the field starts
-		// counting from zero again, so a field that reports every few
-		// minutes can — across enough restarts — never accumulate enough
-		// occurrences to promote, no matter how reliably it actually
-		// reports. Persist here too, not just on promotion, so restarts no
-		// longer erase progress.
-		//
-		// Deliberately keyed on the raw `newFields` (every field
-		// handleNewField() actually ran for this batch) and placed BEFORE
-		// the cooldown filtering/early-return below — a field's own
-		// 30-minute alertCooldownMs empties it out of reportableNew on most
-		// batches after its first appearance, which used to mean this whole
-		// function returned early and never reached a persist call at all,
-		// even though handleNewField() above had just bumped its counters.
-		// A restart can land just as easily inside that cooldown window as
-		// outside it.
 		if (newFields.length > 0) {
 			this.persistBaselineState();
 		}
 
-		const reportableNew = this.filterByCooldown(state, newFields, "new");
-		const reportableMissing = this.filterByCooldown(state, missingFields, "missing");
+		const reportableNew = this.filterByCooldown(newFields, "new");
+		const reportableMissing = this.filterByCooldown(missingFields, "missing");
 		const reportableTypeDrifts = typeDrifts.filter((d) =>
-			this.isPastCooldown(state, `type:${d.field}`),
+			this.isPastCooldown(`type:${d.field}`),
 		);
 		for (const d of reportableTypeDrifts) {
-			this.touchCooldown(state, `type:${d.field}`);
+			this.touchCooldown(`type:${d.field}`);
 		}
 
 		if (
@@ -1068,25 +929,20 @@ export class SchemaDriftDetector {
 				? "critical"
 				: "warning";
 
-		// Scoped to this device's own missing/new fields — a "rename" can never be
-		// suggested across two different devices just because their field names
-		// happen to look similar (e.g. every VAV has its own "zone_setpoint").
 		const renameCandidate = this.detectRenameCandidate(
 			reportableMissing,
 			reportableNew,
 		);
 		const s = this.options.logSampleSize;
-		const deviceLabel = this.deviceLabel(deviceId);
 
 		this.logger?.warn(
-			`Schema drift detected for ${this.logSubject(deviceId)}`,
+			`Schema drift detected for ${this.logSubject()}`,
 			{
 				endpointName: this.endpointName,
-				device: deviceLabel,
 				severity,
 				baselineFieldCount: baseline.size,
 				observedFieldCount: schema.fields.size,
-				deviceBatchesSeen: state.totalBatches,
+				batchesSeen: this.state.totalBatches,
 				additiveFieldCount: reportableNew.length,
 				sampleAdditiveFields: sampleArray(reportableNew, s),
 				breakingFieldCount: reportableMissing.length,
@@ -1115,20 +971,18 @@ export class SchemaDriftDetector {
 		};
 
 		for (const field of reportableNew) {
-			const rules = this.resolveFieldRules(field, deviceId);
+			const rules = this.resolveFieldRules(field);
 			const severity = resolveSeverity('new-field', 'warning', rules);
 			this.persistDriftEvent({
 				endpointName: this.endpointName,
 				driftType: 'new-field',
 				fieldName: field,
 				severity,
-				details: deviceLabel ? { deviceId: deviceLabel } : undefined,
 			});
 			if (isSuppressed('new-field', rules)) continue;
 			if (shouldAlert('new-field', rules)) {
 				this.driftAlertHandler?.({
 					endpointName: this.endpointName,
-					device: deviceLabel,
 					driftType: 'new-field',
 					severity,
 					fieldName: field,
@@ -1137,20 +991,18 @@ export class SchemaDriftDetector {
 		}
 
 		for (const field of reportableMissing) {
-			const rules = this.resolveFieldRules(field, deviceId);
+			const rules = this.resolveFieldRules(field);
 			const severity = resolveSeverity('missing-field', 'critical', rules);
 			this.persistDriftEvent({
 				endpointName: this.endpointName,
 				driftType: 'missing-field',
 				fieldName: field,
 				severity,
-				details: deviceLabel ? { deviceId: deviceLabel } : undefined,
 			});
 			if (isSuppressed('missing-field', rules)) continue;
 			if (shouldAlert('missing-field', rules)) {
 				this.driftAlertHandler?.({
 					endpointName: this.endpointName,
-					device: deviceLabel,
 					driftType: 'missing-field',
 					severity,
 					fieldName: field,
@@ -1159,7 +1011,7 @@ export class SchemaDriftDetector {
 		}
 
 		for (const drift of reportableTypeDrifts) {
-			const rules = this.resolveFieldRules(drift.field, deviceId);
+			const rules = this.resolveFieldRules(drift.field);
 			const severity = resolveSeverity('type-drift', 'critical', rules);
 			this.persistDriftEvent({
 				endpointName: this.endpointName,
@@ -1168,13 +1020,11 @@ export class SchemaDriftDetector {
 				severity,
 				expectedType: drift.dominantExpectedType,
 				observedTypes: drift.observedTypes,
-				details: deviceLabel ? { deviceId: deviceLabel } : undefined,
 			});
 			if (isSuppressed('type-drift', rules)) continue;
 			if (shouldAlert('type-drift', rules)) {
 				this.driftAlertHandler?.({
 					endpointName: this.endpointName,
-					device: deviceLabel,
 					driftType: 'type-drift',
 					severity,
 					fieldName: drift.field,
@@ -1185,7 +1035,7 @@ export class SchemaDriftDetector {
 		}
 
 		if (renameCandidate) {
-			const rules = this.resolveFieldRules(renameCandidate.from, deviceId);
+			const rules = this.resolveFieldRules(renameCandidate.from);
 			const severity = resolveSeverity('rename-candidate', 'warning', rules);
 			this.persistDriftEvent({
 				endpointName: this.endpointName,
@@ -1194,12 +1044,10 @@ export class SchemaDriftDetector {
 				renameCandidateFrom: renameCandidate.from,
 				renameCandidateTo: renameCandidate.to,
 				renameSimilarity: renameCandidate.similarity,
-				details: deviceLabel ? { deviceId: deviceLabel } : undefined,
 			});
 			if (!isSuppressed('rename-candidate', rules) && shouldAlert('rename-candidate', rules)) {
 				this.driftAlertHandler?.({
 					endpointName: this.endpointName,
-					device: deviceLabel,
 					driftType: 'rename-candidate',
 					severity,
 					renameCandidateFrom: renameCandidate.from,
@@ -1210,26 +1058,10 @@ export class SchemaDriftDetector {
 		}
 	}
 
-	/**
-	 * Evict new-field candidates that haven't been observed in over
-	 * adaptiveRetireMs. Without this, a candidate whose device was later
-	 * removed (or that only ever appeared during a brief rotation window)
-	 * sits in newFieldCounts/newFieldFirstSeen/newFieldTypeFreq forever — once
-	 * enough of these accumulate to fill maxTrackedFields, brand-new genuinely
-	 * live fields can never even start being tracked (canTrackInMap rejects
-	 * anything not already present), so they report as additive drift on every
-	 * batch with no way to ever self-heal. Mirrors how stale baseline fields are
-	 * already retired via missingStreakByField + adaptiveRetireBatches — kept
-	 * as wall-clock time here rather than that mechanism's batch count, same
-	 * reasoning as adaptivePromotionMinElapsedMs: a candidate that reports
-	 * every few minutes must not be evicted (and so lose all accumulated
-	 * promotion progress) just because many unrelated batches passed between
-	 * appearances.
-	 */
-	private evictStaleNewFieldCandidates(deviceId: string, state: DeviceDriftState): void {
+	private evictStaleNewFieldCandidates(): void {
 		const now = Date.now();
 		const staleFields: string[] = [];
-		for (const [field, lastSeen] of state.newFieldLastSeen) {
+		for (const [field, lastSeen] of this.state.newFieldLastSeen) {
 			if (now - lastSeen > this.options.adaptiveRetireMs) {
 				staleFields.push(field);
 			}
@@ -1240,17 +1072,16 @@ export class SchemaDriftDetector {
 		}
 
 		for (const field of staleFields) {
-			state.newFieldCounts.delete(field);
-			state.newFieldFirstSeen.delete(field);
-			state.newFieldTypeFreq.delete(field);
-			state.newFieldLastSeen.delete(field);
+			this.state.newFieldCounts.delete(field);
+			this.state.newFieldFirstSeen.delete(field);
+			this.state.newFieldTypeFreq.delete(field);
+			this.state.newFieldLastSeen.delete(field);
 		}
 
 		this.logger?.debug(
-			`Evicted ${staleFields.length} stale new-field candidate(s) for ${this.logSubject(deviceId)}`,
+			`Evicted ${staleFields.length} stale new-field candidate(s) for ${this.logSubject()}`,
 			{
 				endpointName: this.endpointName,
-				device: this.deviceLabel(deviceId),
 				evictedCount: staleFields.length,
 				sampleEvicted: sampleArray(staleFields, this.options.logSampleSize),
 			},
@@ -1260,99 +1091,84 @@ export class SchemaDriftDetector {
 	}
 
 	private handleNewField(
-		deviceId: string,
-		state: DeviceDriftState,
 		field: string,
-		schema: DeviceSchema,
+		schema: ExtractedSchema,
 		newFields: string[],
 	): void {
+		if (!this.canTrackInMap(this.state.newFieldCounts, field)) {
+			return;
+		}
+
 		newFields.push(field);
 
-		// Resurrection: field was previously retired — log and clear the tombstone.
-		const retiredAt = state.tombstones.get(field);
+		const retiredAt = this.state.tombstones.get(field);
 		if (retiredAt !== undefined) {
-			state.tombstones.delete(field);
+			this.state.tombstones.delete(field);
 			this.logger?.info(
-				`Field reappeared for ${this.logSubject(deviceId)}`,
+				`Field reappeared for ${this.logSubject()}`,
 				{
 					endpointName: this.endpointName,
-					device: this.deviceLabel(deviceId),
 					field,
 					retiredAtBatch: retiredAt,
-					reappearedAtBatch: state.totalBatches,
+					reappearedAtBatch: this.state.totalBatches,
 				},
 			);
 		}
 
-		// Wall-clock timestamps, not state.totalBatches — see
-		// adaptivePromotionMinElapsedMs's doc comment for why a batch-index
-		// window doesn't work once an endpoint's batch rate (e.g. an OPC-UA
-		// subscription firing per-node) is decoupled from how often any one
-		// field actually reports.
 		const now = Date.now();
-		if (!state.newFieldFirstSeen.has(field)) {
-			state.newFieldFirstSeen.set(field, now);
+		if (!this.state.newFieldFirstSeen.has(field)) {
+			this.state.newFieldFirstSeen.set(field, now);
 		}
-		if (this.canTrackInMap(state.newFieldLastSeen, field)) {
-			state.newFieldLastSeen.set(field, now);
+		if (this.canTrackInMap(this.state.newFieldLastSeen, field)) {
+			this.state.newFieldLastSeen.set(field, now);
 		}
 
-		this.incrementCount(state.newFieldCounts, field);
+		this.incrementCount(this.state.newFieldCounts, field);
 		this.recordTypeFrequency(
-			state.newFieldTypeFreq,
+			this.state.newFieldTypeFreq,
 			field,
 			schema.typesByField.get(field) ?? new Set<ValueType>(),
 		);
 
-		const stableCount = state.newFieldCounts.get(field) ?? 0;
-		const firstSeen = state.newFieldFirstSeen.get(field) ?? now;
+		const stableCount = this.state.newFieldCounts.get(field) ?? 0;
+		const firstSeen = this.state.newFieldFirstSeen.get(field) ?? now;
 		const elapsedMs = now - firstSeen;
 
-		const fieldRules = this.resolveFieldRules(field, deviceId);
+		const fieldRules = this.resolveFieldRules(field);
 		const promoBatches = fieldRules[0]?.adaptivePromotionBatches ?? this.options.adaptivePromotionBatches;
 		const promoElapsed = fieldRules[0]?.adaptivePromotionMinElapsedMs ?? this.options.adaptivePromotionMinElapsedMs;
 
+		const effectiveLimit = Math.max(this.options.maxTrackedFields, this.state.baseline!.size + 100);
 		const shouldPromote =
 			stableCount >= promoBatches &&
 			elapsedMs >= promoElapsed &&
-			state.baseline!.size < this.options.maxTrackedFields;
+			this.state.baseline!.size < effectiveLimit;
 
 		if (!shouldPromote) {
 			return;
 		}
 
-		state.baseline!.add(field);
-		state.missingStreakByField.set(field, 0);
-		state.newFieldCounts.delete(field);
-		state.newFieldFirstSeen.delete(field);
-		state.newFieldLastSeen.delete(field);
+		this.state.baseline!.add(field);
+		this.state.missingStreakByField.set(field, 0);
+		this.state.newFieldCounts.delete(field);
+		this.state.newFieldFirstSeen.delete(field);
+		this.state.newFieldLastSeen.delete(field);
 
-		const freq = state.newFieldTypeFreq.get(field);
+		const freq = this.state.newFieldTypeFreq.get(field);
 		if (freq) {
-			state.baselineTypeFreq.set(field, {
+			this.state.baselineTypeFreq.set(field, {
 				counts: new Map(freq.counts),
 				total: freq.total,
 			});
-			state.newFieldTypeFreq.delete(field);
+			this.state.newFieldTypeFreq.delete(field);
 		}
-
 
 		this.persistBaselineState();
 	}
 
-	// Returns true the first time a baseline field's type becomes known (no
-	// prior freq entry) — declareDeviceSchema() seeds `baseline` from
-	// configured field *names* with no observed values, so baselineTypeFreq
-	// starts empty for every field it declares. The caller (detectDriftForDevice)
-	// uses this to force a persist even when nothing else changed, since a
-	// stable/non-drifting device otherwise never re-persists after its initial
-	// declare — leaving the Schema Drift grid's Type column permanently blank
-	// for fields that never happen to drift. See GitHub issue #21.
 	private checkTypeDrift(
-		deviceId: string,
-		state: DeviceDriftState,
 		field: string,
-		schema: DeviceSchema,
+		schema: ExtractedSchema,
 		typeDrifts: TypeDrift[],
 	): boolean {
 		const observedTypes = schema.typesByField.get(field);
@@ -1360,20 +1176,20 @@ export class SchemaDriftDetector {
 			return false;
 		}
 
-		const freq = state.baselineTypeFreq.get(field);
+		const freq = this.state.baselineTypeFreq.get(field);
 		if (!freq) {
-			this.recordTypeFrequency(state.baselineTypeFreq, field, observedTypes);
+			this.recordTypeFrequency(this.state.baselineTypeFreq, field, observedTypes);
 			return true;
 		}
 
 		const expectedTypes = this.getDominantExpectedTypes(freq);
-		this.recordTypeFrequency(state.baselineTypeFreq, field, observedTypes);
+		this.recordTypeFrequency(this.state.baselineTypeFreq, field, observedTypes);
 
 		if (expectedTypes.size === 0) {
 			return false;
 		}
 
-		const fieldRules = this.resolveFieldRules(field, deviceId);
+		const fieldRules = this.resolveFieldRules(field);
 		const allowed = fieldRules[0]?.allowedTypes;
 
 		const unexpectedTypes = Array.from(observedTypes).filter((t) => {
@@ -1399,16 +1215,14 @@ export class SchemaDriftDetector {
 	}
 
 	private handleMissingField(
-		deviceId: string,
-		state: DeviceDriftState,
 		expected: string,
-		baseline: Set<string>,
 		missingFields: string[],
 	): void {
-		const streak = (state.missingStreakByField.get(expected) ?? 0) + 1;
-		state.missingStreakByField.set(expected, streak);
+		const baseline = this.state.baseline!;
+		const streak = (this.state.missingStreakByField.get(expected) ?? 0) + 1;
+		this.state.missingStreakByField.set(expected, streak);
 
-		const fieldRules = this.resolveFieldRules(expected, deviceId);
+		const fieldRules = this.resolveFieldRules(expected);
 		const missingThreshold = fieldRules[0]?.consecutiveMissingThreshold ?? this.options.consecutiveMissingThreshold;
 
 		if (streak >= missingThreshold) {
@@ -1422,21 +1236,20 @@ export class SchemaDriftDetector {
 
 		if (streak >= retireBatches) {
 			baseline.delete(expected);
-			state.missingStreakByField.delete(expected);
-			state.baselineTypeFreq.delete(expected);
+			this.state.missingStreakByField.delete(expected);
+			this.state.baselineTypeFreq.delete(expected);
 
-			if (this.canTrackInMap(state.tombstones, expected)) {
-				state.tombstones.set(expected, state.totalBatches);
+			if (this.canTrackInMap(this.state.tombstones, expected)) {
+				this.state.tombstones.set(expected, this.state.totalBatches);
 			}
 
 			this.logger?.info(
-				`Retired stale field from schema baseline for ${this.logSubject(deviceId)}`,
+				`Retired stale field from schema baseline for ${this.logSubject()}`,
 				{
 					endpointName: this.endpointName,
-					device: this.deviceLabel(deviceId),
 					field: expected,
 					missingStreak: streak,
-					retiredAtBatch: state.totalBatches,
+					retiredAtBatch: this.state.totalBatches,
 				},
 			);
 
@@ -1484,56 +1297,38 @@ export class SchemaDriftDetector {
 	}
 
 	private extractSchema(messages: unknown[]): ExtractedSchema {
-		const byDevice = new Map<string, DeviceSchema>();
+		const result: ExtractedSchema = { fields: new Set(), typesByField: new Map() };
 		const visited = new WeakSet<object>();
 
-		const getBucket = (deviceId: string): DeviceSchema | undefined => {
-			let bucket = byDevice.get(deviceId);
-			if (!bucket) {
-				if (byDevice.size >= this.options.maxTrackedDevices) {
-					return undefined;
-				}
-				bucket = { fields: new Set(), typesByField: new Map() };
-				byDevice.set(deviceId, bucket);
-			}
-			return bucket;
-		};
-
-		const addField = (bucket: DeviceSchema, field: string, value: unknown): void => {
-			if (bucket.fields.size >= this.options.maxFieldsPerBatch) {
+		const addField = (field: string, value: unknown): void => {
+			if (result.fields.size >= this.options.maxFieldsPerBatch) {
 				return;
 			}
 
-			if (!bucket.fields.has(field) && bucket.fields.size >= this.options.maxTrackedFields) {
+			if (!result.fields.has(field) && result.fields.size >= this.options.maxTrackedFields) {
 				return;
 			}
 
-			bucket.fields.add(field);
+			result.fields.add(field);
 
-			// null means "no reading yet" — don't let it define the expected type
 			if (value === null || value === undefined) {
 				return;
 			}
 
-			if (!this.canTrackInMap(bucket.typesByField, field)) {
+			if (!this.canTrackInMap(result.typesByField, field)) {
 				return;
 			}
 
-			let types = bucket.typesByField.get(field);
+			let types = result.typesByField.get(field);
 			if (!types) {
 				types = new Set<ValueType>();
-				bucket.typesByField.set(field, types);
+				result.typesByField.set(field, types);
 			}
 
 			types.add(valueTypeOf(value));
 		};
 
-		// inheritedDeviceId is what to use if THIS value has no device identity of
-		// its own — a plain array (e.g. a whole poll-cycle batch of per-device
-		// reading objects serialized as one socket frame) carries no identity at
-		// its own level, so its entries must each be checked individually rather
-		// than the array's caller assuming one identity for everything inside it.
-		const traverse = (value: unknown, prefix: string, depth: number, inheritedDeviceId: string): void => {
+		const traverse = (value: unknown, prefix: string, depth: number): void => {
 			if (depth > this.options.maxTraversalDepth) {
 				return;
 			}
@@ -1550,11 +1345,8 @@ export class SchemaDriftDetector {
 
 				visited.add(arrayRef);
 
-				// Array entries are traversed under the same prefix, intentionally collapsing
-				// positional structure. Each entry resolves its own device identity below —
-				// they are NOT assumed to all belong to whatever inheritedDeviceId came in.
 				for (const entry of value) {
-					traverse(entry, prefix, depth + 1, inheritedDeviceId);
+					traverse(entry, prefix, depth + 1);
 				}
 
 				return;
@@ -1572,12 +1364,7 @@ export class SchemaDriftDetector {
 
 			visited.add(objectRef);
 
-			// This object's own device identity takes precedence over whatever was
-			// inherited from an ancestor — e.g. a per-device reading nested inside an
-			// endpoint-level wrapper is still its own device, not the wrapper's.
-			const deviceId = resolveDeviceId(record) ?? inheritedDeviceId;
-			const bucket = getBucket(deviceId);
-			if (!bucket || bucket.fields.size >= this.options.maxFieldsPerBatch) {
+			if (result.fields.size >= this.options.maxFieldsPerBatch) {
 				return;
 			}
 
@@ -1603,13 +1390,7 @@ export class SchemaDriftDetector {
 						continue;
 					}
 
-					// A reading can carry its own more-specific device identity than its
-					// parent wrapper — prefer that, falling back to the wrapper's.
-					const rrDeviceId = resolveDeviceId(rr) ?? deviceId;
-					const rrBucket = getBucket(rrDeviceId);
-					if (rrBucket) {
-						addField(rrBucket, `reading:${normalized}`, rr.value);
-					}
+					addField(`reading:${normalized}`, rr.value);
 				}
 			}
 
@@ -1622,7 +1403,7 @@ export class SchemaDriftDetector {
 				handledKeys.add("value");
 				const normalized = normalizeFieldName(directFieldRaw);
 				if (normalized) {
-					addField(bucket, `reading:${normalized}`, record.value);
+					addField(`reading:${normalized}`, record.value);
 				}
 			}
 
@@ -1643,23 +1424,23 @@ export class SchemaDriftDetector {
 					const scopedKey = prefix
 						? `${prefix}.${normalizedKey}`
 						: normalizedKey;
-					addField(bucket, `key:${scopedKey}`, rawValue);
+					addField(`key:${scopedKey}`, rawValue);
 				}
 
 				if (typeof rawValue === "object" && rawValue !== null) {
 					const nextPrefix = prefix
 						? `${prefix}.${normalizedKey}`
 						: normalizedKey;
-					traverse(rawValue, nextPrefix, depth + 1, deviceId);
+					traverse(rawValue, nextPrefix, depth + 1);
 				}
 			}
 		};
 
 		for (const message of messages) {
-			traverse(message, "", 0, DEFAULT_DEVICE_KEY);
+			traverse(message, "", 0);
 		}
 
-		return { byDevice };
+		return result;
 	}
 
 	private canTrackInMap<V>(map: Map<string, V>, field: string): boolean {
@@ -1700,11 +1481,6 @@ export class SchemaDriftDetector {
 		freq.total += 1;
 	}
 
-	/**
-	 * Returns the set of ValueTypes whose frequency ratio meets or exceeds
-	 * minTypeDominanceRatio. A type must be consistently present to be considered
-	 * "expected", preventing unlimited widening from occasional bad payloads.
-	 */
 	private getDominantExpectedTypes(freq: TypeFrequency): Set<ValueType> {
 		const expected = new Set<ValueType>();
 		for (const [type, count] of freq.counts) {
@@ -1726,30 +1502,30 @@ export class SchemaDriftDetector {
 		return best?.type;
 	}
 
-	private isPastCooldown(state: DeviceDriftState, signature: string): boolean {
+	private isPastCooldown(signature: string): boolean {
 		return (
-			Date.now() - (state.lastAlertAtBySignature.get(signature) ?? 0) >=
+			Date.now() - (this.state.lastAlertAtBySignature.get(signature) ?? 0) >=
 			this.options.alertCooldownMs
 		);
 	}
 
-	private touchCooldown(state: DeviceDriftState, signature: string): void {
-		if (!this.canTrackInMap(state.lastAlertAtBySignature, signature)) {
+	private touchCooldown(signature: string): void {
+		if (!this.canTrackInMap(this.state.lastAlertAtBySignature, signature)) {
 			return;
 		}
 
-		state.lastAlertAtBySignature.set(signature, Date.now());
+		this.state.lastAlertAtBySignature.set(signature, Date.now());
 	}
 
-	private filterByCooldown(state: DeviceDriftState, fields: string[], prefix: string): string[] {
+	private filterByCooldown(fields: string[], prefix: string): string[] {
 		const allowed: string[] = [];
 		for (const field of fields) {
 			const sig = `${prefix}:${field}`;
-			if (!this.isPastCooldown(state, sig)) {
+			if (!this.isPastCooldown(sig)) {
 				continue;
 			}
 
-			this.touchCooldown(state, sig);
+			this.touchCooldown(sig);
 			allowed.push(field);
 		}
 

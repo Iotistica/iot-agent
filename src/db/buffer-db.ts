@@ -65,7 +65,8 @@ export function initBufferDatabase(logger?: AgentLogger): void {
 				is_critical    INTEGER NOT NULL DEFAULT 0,
 				status         VARCHAR(20) NOT NULL DEFAULT 'queued',
 				lock_id        VARCHAR(64),
-				locked_at      DATETIME
+				locked_at      DATETIME,
+				destination_id INTEGER
 			);
 
 			CREATE TABLE IF NOT EXISTS message_buffer_metadata (
@@ -94,6 +95,8 @@ export function initBufferDatabase(logger?: AgentLogger): void {
 			CREATE INDEX IF NOT EXISTS message_buffer_endpoint_name_created_at_index ON message_buffer (endpoint_name, created_at);
 			CREATE INDEX IF NOT EXISTS message_buffer_is_critical_index ON message_buffer (is_critical);
 			CREATE INDEX IF NOT EXISTS message_buffer_msg_id_index ON message_buffer (msg_id);
+			CREATE INDEX IF NOT EXISTS idx_message_buffer_destination_id ON message_buffer (destination_id);
+			CREATE INDEX IF NOT EXISTS idx_message_buffer_dest_status ON message_buffer (destination_id, status, next_retry_at, created_at);
 		`);
 
 		step = 'quick_check';

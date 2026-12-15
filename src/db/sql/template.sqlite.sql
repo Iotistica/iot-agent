@@ -149,7 +149,8 @@ CREATE TABLE IF NOT EXISTS message_buffer (
 	is_critical    INTEGER NOT NULL DEFAULT 0,
 	status         VARCHAR(20) NOT NULL DEFAULT 'queued',
 	lock_id        VARCHAR(64),
-	locked_at      DATETIME
+	locked_at      DATETIME,
+	destination_id INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS message_buffer_metadata (
@@ -560,6 +561,17 @@ CREATE TABLE IF NOT EXISTS custom_unit_aliases (
 	FOREIGN KEY (canonical_unit) REFERENCES unit_definitions(canonical_unit)
 );
 
+CREATE TABLE IF NOT EXISTS unit_conversion_rules (
+	id             INTEGER PRIMARY KEY AUTOINCREMENT,
+	source_unit    TEXT NOT NULL,
+	target_unit    TEXT NOT NULL,
+	source_system  TEXT,
+	created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+	UNIQUE (source_unit, source_system),
+	FOREIGN KEY (source_unit) REFERENCES unit_definitions(canonical_unit),
+	FOREIGN KEY (target_unit) REFERENCES unit_definitions(canonical_unit)
+);
+
 -- ═══════════════════════════════════════════════════════════════════════════════
 -- Assets, Maintenance & Energy
 -- ═══════════════════════════════════════════════════════════════════════════════
@@ -581,14 +593,17 @@ CREATE TABLE IF NOT EXISTS assets (
 	updated_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
-CREATE TABLE IF NOT EXISTS asset_metrics (
-	id            INTEGER PRIMARY KEY AUTOINCREMENT,
-	asset_id      INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
-	device_uuid   TEXT NOT NULL,
-	endpoint_uuid TEXT,
-	metric        TEXT NOT NULL,
-	created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-	updated_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+CREATE TABLE IF NOT EXISTS asset_point_bindings (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+	point_uuid TEXT NOT NULL UNIQUE,
+	endpoint_uuid TEXT NOT NULL,
+	device_uuid TEXT,
+	metric TEXT NOT NULL,
+	provisional_point_id TEXT,
+	created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+	FOREIGN KEY (point_uuid, endpoint_uuid)
+		REFERENCES point_identity (point_uuid, endpoint_uuid) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS maintenance_rules (
@@ -907,6 +922,8 @@ CREATE INDEX IF NOT EXISTS message_buffer_created_at_index ON message_buffer (cr
 CREATE INDEX IF NOT EXISTS message_buffer_endpoint_name_created_at_index ON message_buffer (endpoint_name, created_at);
 CREATE INDEX IF NOT EXISTS message_buffer_is_critical_index ON message_buffer (is_critical);
 CREATE INDEX IF NOT EXISTS message_buffer_msg_id_index ON message_buffer (msg_id);
+CREATE INDEX IF NOT EXISTS idx_message_buffer_destination_id ON message_buffer (destination_id);
+CREATE INDEX IF NOT EXISTS idx_message_buffer_dest_status ON message_buffer (destination_id, status, next_retry_at, created_at);
 
 -- offline_queue
 CREATE INDEX IF NOT EXISTS offline_queue_queuename_createdat_index ON offline_queue (queueName, createdAt);
@@ -983,8 +1000,7 @@ CREATE INDEX IF NOT EXISTS idx_custom_unit_aliases_alias ON custom_unit_aliases 
 
 -- assets & maintenance/energy
 CREATE INDEX IF NOT EXISTS idx_assets_criticality ON assets (criticality);
-CREATE INDEX IF NOT EXISTS idx_asset_metrics_asset_id ON asset_metrics (asset_id);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_asset_metrics_unique ON asset_metrics (asset_id, device_uuid, metric);
+CREATE INDEX IF NOT EXISTS idx_asset_point_bindings_asset_id ON asset_point_bindings (asset_id);
 CREATE INDEX IF NOT EXISTS idx_maintenance_rules_asset_id ON maintenance_rules (asset_id);
 CREATE INDEX IF NOT EXISTS idx_maintenance_rules_enabled ON maintenance_rules (enabled);
 CREATE INDEX IF NOT EXISTS idx_maintenance_rec_status ON maintenance_recommendations (status);

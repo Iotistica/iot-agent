@@ -1084,6 +1084,7 @@ export class OPCUAAdapter extends BaseProtocolAdapter  {
 			monitoredItem: unknown;
 			monitoredItemRef: unknown;
 			matchesOperation: boolean;
+			sourceTimestamp?: string;
 		}>();
 		const coalesceMs = Math.max(connection.publishingInterval || 1000, 200);
 		const BACKPRESSURE_WARN_THRESHOLD = 50_000;
@@ -1112,6 +1113,7 @@ export class OPCUAAdapter extends BaseProtocolAdapter  {
 			monitoredItem: unknown;
 			monitoredItemRef: unknown;
 			matchesOperation: boolean;
+			sourceTimestamp?: string;
 		};
 		let pendingEntries: CoalescedEntry[] = [];
 		let pendingOffset = 0;
@@ -1141,7 +1143,7 @@ export class OPCUAAdapter extends BaseProtocolAdapter  {
 				const resolvedDisplayName = this.resolvedNodeDisplayNames.get(entry.dp.nodeId) ?? this.resolvedDeviceNames.get(owningDeviceName);
 
 				const dataPoint: DeviceDataPoint = {
-					timestamp: new Date().toISOString(),
+					timestamp: entry.sourceTimestamp || new Date().toISOString(),
 					deviceName: owningDeviceName,
 					deviceId: this.buildStableNodeDeviceId(owningDevice, entry.dp),
 					metric: entry.dp.name,
@@ -1405,6 +1407,9 @@ export class OPCUAAdapter extends BaseProtocolAdapter  {
 				this.perfInc('changedNotifications');
 				this.perfMonitor.recordReceived(deviceName, 1);
 				const rawValue = dataValue.value?.value;
+				const srcTs = dataValue.sourceTimestamp instanceof Date && !isNaN(dataValue.sourceTimestamp.getTime())
+					? dataValue.sourceTimestamp.toISOString()
+					: undefined;
 				coalescingBuffer.set(dp.nodeId, {
 					value: (rawValue === undefined ? null : rawValue) as number | boolean | string | null,
 					isGood: dataValue.statusCode?.isGood?.() ?? false,
@@ -1413,6 +1418,7 @@ export class OPCUAAdapter extends BaseProtocolAdapter  {
 					monitoredItem: _monitoredItem,
 					monitoredItemRef: group.monitoredItems[index],
 					matchesOperation: itemMatches[index],
+					sourceTimestamp: srcTs,
 				});
 			});
 
@@ -2730,8 +2736,11 @@ export class OPCUAAdapter extends BaseProtocolAdapter  {
 				}
 			}
 
+			const sourceTs = dataValue.sourceTimestamp instanceof Date && !isNaN(dataValue.sourceTimestamp.getTime())
+				? dataValue.sourceTimestamp.toISOString()
+				: undefined;
 			results.push({
-				timestamp,
+				timestamp: sourceTs || timestamp,
 				deviceName,
 				deviceId: this.buildStableNodeDeviceId(device, dp),
 				metric: dp.name,

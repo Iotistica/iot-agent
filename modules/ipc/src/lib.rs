@@ -12,6 +12,16 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[napi::module_init]
+fn init() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .thread_name("iot-ipc-rt")
+        .enable_all()
+        .build()
+        .expect("Failed to create iot-ipc tokio runtime");
+    create_custom_tokio_runtime(rt);
+}
+
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(unix)]

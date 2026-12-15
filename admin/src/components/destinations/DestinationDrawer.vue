@@ -167,6 +167,20 @@ async function submit() {
   }
 }
 
+const showBufferConfig = computed(() => form.value.type !== 'iotistica' && form.value.type !== 'noop')
+
+const bufferConfig = computed({
+  get: () => (form.value.config_json?.buffer ?? {}) as Record<string, unknown>,
+  set: (val: Record<string, unknown>) => {
+    form.value.config_json = { ...form.value.config_json, buffer: val }
+  },
+})
+
+function setBuffer(key: string, value: unknown) {
+  const current = (form.value.config_json?.buffer ?? {}) as Record<string, unknown>
+  form.value.config_json = { ...form.value.config_json, buffer: { ...current, [key]: value } }
+}
+
 function close() {
   emit('update:open', false)
 }
@@ -224,6 +238,81 @@ function close() {
         @update:model-value="form.config_json = $event"
       />
 
+      <template v-if="showBufferConfig">
+        <a-divider orientation="left" orientation-margin="0">Offline Buffer</a-divider>
+
+        <a-form-item>
+          <template #label>
+            Buffer enabled
+            <a-tooltip title="Disable when the broker handles its own offline queuing (e.g. EMQX persistent sessions, HiveMQ queues)">
+              <QuestionCircleOutlined style="margin-left: 4px; color: var(--text-muted)" />
+            </a-tooltip>
+          </template>
+          <a-switch
+            :checked="(bufferConfig.enabled as boolean) !== false"
+            @change="setBuffer('enabled', $event)"
+          />
+        </a-form-item>
+
+        <template v-if="(bufferConfig.enabled as boolean) !== false">
+          <a-form-item label="Max buffered records">
+            <a-input-number
+              :value="(bufferConfig.maxBufferRecords as number) ?? 50000"
+              :min="100"
+              :max="500000"
+              :step="1000"
+              style="width: 100%"
+              @update:value="setBuffer('maxBufferRecords', $event)"
+            />
+            <div style="color: var(--text-muted); font-size: 12px; margin-top: 4px">Hard cap on records stored offline (default: 50 000)</div>
+          </a-form-item>
+
+          <a-form-item label="Max buffer size (MB)">
+            <a-input-number
+              :value="(bufferConfig.maxBufferMb as number) ?? 50"
+              :min="1"
+              :max="500"
+              style="width: 100%"
+              @update:value="setBuffer('maxBufferMb', $event)"
+            />
+            <div style="color: var(--text-muted); font-size: 12px; margin-top: 4px">Hard cap on total buffered data size (default: 50 MB)</div>
+          </a-form-item>
+
+          <a-form-item label="Data retention (hours)">
+            <a-input-number
+              :value="(bufferConfig.ttlHours as number) ?? 72"
+              :min="1"
+              :max="720"
+              style="width: 100%"
+              @update:value="setBuffer('ttlHours', $event)"
+            />
+            <div style="color: var(--text-muted); font-size: 12px; margin-top: 4px">How long buffered records are kept before expiry (default: 72h)</div>
+          </a-form-item>
+
+          <a-form-item label="Max retries">
+            <a-input-number
+              :value="(bufferConfig.maxRetries as number) ?? 3"
+              :min="1"
+              :max="10"
+              style="width: 100%"
+              @update:value="setBuffer('maxRetries', $event)"
+            />
+            <div style="color: var(--text-muted); font-size: 12px; margin-top: 4px">Per-message retry attempts before dropping (default: 3)</div>
+          </a-form-item>
+
+          <a-form-item label="Flush batch size">
+            <a-input-number
+              :value="(bufferConfig.flushBatchSize as number) ?? 100"
+              :min="10"
+              :max="1000"
+              :step="10"
+              style="width: 100%"
+              @update:value="setBuffer('flushBatchSize', $event)"
+            />
+            <div style="color: var(--text-muted); font-size: 12px; margin-top: 4px">Records sent per flush cycle on reconnect (default: 100)</div>
+          </a-form-item>
+        </template>
+      </template>
 
       <a-form-item v-if="form.type === 'mqtt'" name="use_for_commands">
         <template #label>

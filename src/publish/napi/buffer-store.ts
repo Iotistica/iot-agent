@@ -15,6 +15,8 @@ export interface NativeBufferStoreInstance {
 	canAcceptMessage(payloadBytes: number): Promise<string>;
 	clear(): Promise<void>;
 	getByEndpoint(endpointName: string, limit: number): Promise<string>;
+	deleteByDestination(destinationId: number): Promise<number>;
+	getStatsByDestination(destinationId: number): Promise<string>;
 	walCheckpoint(): Promise<void>;
 	shutdown(): Promise<void>;
 	incrementDropped(amount?: number): Promise<void>;

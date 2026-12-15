@@ -70,6 +70,12 @@ export const OPCUAConnectionSchema = z.object({
   
 	/** Keep-alive interval in milliseconds */
 	keepAliveInterval: z.number().int().positive().default(5000),
+
+	/** Maximum reconnection attempts before giving up (-1 for unlimited) */
+	sessionRetryLimit: z.number().int().min(-1).default(3),
+
+	/** Delay between reconnection attempts in milliseconds */
+	sessionRetryInterval: z.number().int().positive().default(10000),
   
 	/**
 	 * Enable subscription mode (real-time streaming instead of polling).

@@ -2,6 +2,7 @@ import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import { requireRole } from './middleware/roles.js';
 import { PointNameMappingsModel } from '../db/models/point-name.model.js';
+import { unscopeRawName } from '../points/identity.js';
 
 export const pointCatalogRouter = express.Router();
 
@@ -24,7 +25,7 @@ pointCatalogRouter.get(
 				sourceSystem: r.source_system ?? null,
 				endpointName: r.endpoint_name,
 				deviceKey: r.device_key,
-				rawName: r.raw_name,
+				rawName: unscopeRawName(r.raw_name),
 				normalizedName: r.normalized_name,
 				pointKey: JSON.stringify([r.source_system ?? '', r.endpoint_name, r.normalized_name]),
 			}));
@@ -63,7 +64,7 @@ pointCatalogRouter.get(
 				sourceSystem: r.source_system ?? null,
 				endpointName: r.endpoint_name,
 				deviceKey: r.device_key,
-				rawName: r.raw_name,
+				rawName: unscopeRawName(r.raw_name),
 				normalizedName: r.normalized_name,
 				pointKey: JSON.stringify([r.source_system ?? '', r.endpoint_name, r.normalized_name]),
 			}));

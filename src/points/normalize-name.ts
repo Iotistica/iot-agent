@@ -40,63 +40,40 @@ export function normalizePointName(rawName: string): string {
 }
 
 /**
- * Builds the canonical point name using:
+ * Builds the canonical dot-delimited point name:
  *
- *   <normalized_device_name>_<normalized_point_name>
+ *   source.device.point   (device identified)
+ *   source.point           (no device)
  *
- * The device prefix is omitted only when the COMPLETE normalized device name
- * is already present at the beginning of the normalized point name.
- *
- * Partial shared-token matching is intentionally not used.
+ * Dots delimit segments; underscores remain within each segment.
+ * Adjacent identical segments are deduplicated.
  *
  * Examples:
  *
- * device = "AHU-Test"
- * point  = "Zone Temp"
- * result = "ahu_test_zone_temp"
+ * source = "opcua_simulator_11", device = "ahu_1", point = "zone_temp"
+ * result = "opcua_simulator_11.ahu_1.zone_temp"
  *
- * device = "AHU-Test"
- * point  = "AHU-Test Zone Temp"
- * result = "ahu_test_zone_temp"
+ * source = "opcua_simulator_11", device = undefined, point = "zone_temp"
+ * result = "opcua_simulator_11.zone_temp"
  *
- * device = "AHU-Test"
- * point  = "AHU Zone Temp"
- * result = "ahu_test_ahu_zone_temp"
+ * source = undefined, device = "AHU-Test", point = "Zone Temp"
+ * result = "ahu_test.zone_temp"
  */
 export function buildNormalizedPointName(
+	rawSourceName: string | undefined,
 	rawDeviceName: string | undefined,
 	rawPointName: string,
 ): string {
-	const devicePart = rawDeviceName
-		? normalizePointName(rawDeviceName)
-		: '';
-
+	const sourcePart = rawSourceName ? normalizePointName(rawSourceName) : '';
+	const devicePart = rawDeviceName ? normalizePointName(rawDeviceName) : '';
 	const pointPart = normalizePointName(rawPointName);
 
-	if (!devicePart && !pointPart) {
+	if (!pointPart && !devicePart && !sourcePart) {
 		return '';
 	}
 
-	if (!devicePart) {
-		return pointPart.slice(0, MAX_NORMALIZED_NAME_LENGTH);
-	}
+	const parts = [sourcePart, devicePart, pointPart].filter(Boolean);
+	const deduped = parts.filter((p, i) => i === 0 || p !== parts[i - 1]);
 
-	if (!pointPart) {
-		return devicePart.slice(0, MAX_NORMALIZED_NAME_LENGTH);
-	}
-
-	// Avoid duplicating the device name only when the full normalized
-	// device name is already present as a token-delimited prefix.
-	if (
-		pointPart === devicePart ||
-		pointPart.startsWith(`${devicePart}_`)
-	) {
-		return pointPart.slice(0, MAX_NORMALIZED_NAME_LENGTH);
-	}
-
-	const combined = `${devicePart}_${pointPart}`;
-
-	return combined
-		.slice(0, MAX_NORMALIZED_NAME_LENGTH)
-		.replace(TRIM_UNDERSCORES, '');
+	return deduped.join('.').slice(0, MAX_NORMALIZED_NAME_LENGTH);
 }

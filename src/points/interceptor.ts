@@ -1,4 +1,5 @@
 import { getPointNameCatalog, type PointNameCatalog } from './catalog.js';
+import { normalizePointName } from './normalize-name.js';
 import type { Logger, PointIdentity } from './types.js';
 
 interface ProtocolMessage extends Record<string, unknown> {
@@ -44,7 +45,8 @@ export function createPointNameNormalizationInterceptor(opts: { logger?: Logger;
 
 		if (!seenEndpoints.has(endpointName)) {
 			seenEndpoints.add(endpointName);
-			opts.logger?.debug(`[point-norm] first batch from endpoint=${endpointName} messages=${messages.length}`);
+			const sample = (Array.isArray((messages[0] as any)?.readings) ? (messages[0] as any).readings[0] : messages[0]) as Record<string, unknown> | undefined;
+			opts.logger?.debug(`[point-norm] first batch from endpoint=${endpointName} messages=${messages.length} sample: normalizationDeviceName=${String(sample?.normalizationDeviceName)} sourceEndpointName=${String(sample?.sourceEndpointName)} deviceName=${String(sample?.deviceName)} metric=${String(sample?.metric)}`);
 		}
 
 		for (const message of messages) {
@@ -100,30 +102,53 @@ function attachIdentity(reading: ProtocolMessage, endpointNameHint: string, cata
 	// at all, not preferred over the standardized value when both exist.
 	const deviceKeyRaw = reading.device_uuid ?? reading.endpoint_uuid ?? reading.deviceId;
 	const deviceKey = typeof deviceKeyRaw === 'string' ? deviceKeyRaw : '';
+	const rawSourceName =
+	typeof reading.sourceEndpointName === 'string' && reading.sourceEndpointName.trim().length > 0
+		? reading.sourceEndpointName.trim()
+		: (typeof reading.deviceName === 'string' && reading.deviceName.trim().length > 0
+			? reading.deviceName.trim()
+			: undefined);
+
 	const rawDeviceNameCandidate =
 	reading.normalizationDeviceName ??
 	reading.resolvedDisplayName ??
-	reading.rawDeviceName ??
-	reading.deviceName;
+	reading.rawDeviceName;
 
-	const rawDeviceName =
+	const rawDeviceNameRaw =
 	typeof rawDeviceNameCandidate === 'string' &&
 	rawDeviceNameCandidate.trim().length > 0
 		? rawDeviceNameCandidate.trim()
 		: undefined;
-	// Never fabricated — only carried through if a reading already has it (no
-	// adapter attaches this in Phase 1, plan §1/§2).
+
+	const rawDeviceName = rawDeviceNameRaw && rawDeviceNameRaw !== rawSourceName
+		? rawDeviceNameRaw
+		: undefined;
+
+
 	const sourceAddress = typeof reading.sourceAddress === 'string' ? reading.sourceAddress : undefined;
+
+	// OPC UA sources without device identity share one default device key, so the
+	// same node name under different equipment folders needs the folder to stay distinct.
+	const scope = sourceSystem === 'opcua' && rawDeviceName && deviceKey &&
+		deviceKey === reading.endpoint_uuid
+		? normalizePointName(rawDeviceName) || undefined
+		: undefined;
 
 	const identity: PointIdentity = catalog.resolve({
 		sourceSystem,
 		endpointName: endpointNameHint,
 		deviceKey,
 		rawName,
+		rawSourceName,
 		rawDeviceName,
 		sourceAddress,
+		scope,
 	});
 
 
 	reading.pointIdentity = identity;
+
+	if (rawDeviceName && !reading.deviceDisplayName) {
+		reading.deviceDisplayName = rawDeviceName;
+	}
 }

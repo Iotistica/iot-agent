@@ -134,13 +134,18 @@ const baselinesPage = ref(1)
 // Group rule detail modal
 const groupDetailVisible = ref(false)
 const groupDetailRule = ref<BaselineRow | null>(null)
+const groupDetailSearch = ref('')
 const latestGroupProgress = ref<import('@/api/anomaly').BaselineProgress[]>([])
 const groupDetailMetrics = computed(() => {
   if (!groupDetailRule.value) return []
-  return latestGroupProgress.value.filter((p) => p.configName === groupDetailRule.value!.metric)
+  const all = latestGroupProgress.value.filter((p) => p.configName === groupDetailRule.value!.metric)
+  const q = groupDetailSearch.value.trim().toLowerCase()
+  if (!q) return all
+  return all.filter((p) => p.metricName.toLowerCase().includes(q))
 })
 function openGroupDetail(record: BaselineRow) {
   groupDetailRule.value = record
+  groupDetailSearch.value = ''
   groupDetailVisible.value = true
 }
 
@@ -524,7 +529,7 @@ const driftRules = ref<DriftRuleConfig[]>([])
 const driftRulesLoading = ref(false)
 const driftRuleDrawerOpen = ref(false)
 const editingDriftRule = ref<DriftRuleConfig | null>(null)
-const driftRulePrefill = ref<{ fieldPattern?: string; devicePattern?: string; endpointPattern?: string } | undefined>(undefined)
+const driftRulePrefill = ref<{ fieldPattern?: string; endpointPattern?: string } | undefined>(undefined)
 
 async function loadDriftRules() {
   driftRulesLoading.value = true
@@ -535,7 +540,7 @@ async function loadDriftRules() {
   }
 }
 
-function openNewDriftRule(prefill?: { fieldPattern?: string; devicePattern?: string; endpointPattern?: string }) {
+function openNewDriftRule(prefill?: { fieldPattern?: string; endpointPattern?: string }) {
   editingDriftRule.value = null
   driftRulePrefill.value = prefill
   driftRuleDrawerOpen.value = true
@@ -559,22 +564,16 @@ async function deleteDriftRule(rule: DriftRuleConfig) {
 }
 
 function driftRuleScopeLabel(rule: DriftRuleConfig): string {
-  const hasDev = !!rule.devicePattern
   const hasEp = !!rule.endpointPattern
   const hasField = !!rule.fieldPattern
 
-  if (hasDev && rule.devicePattern === '*' && !hasEp && !hasField) return 'All devices'
-
-  if (hasDev && rule.devicePattern !== '*' && !hasEp) return rule.devicePattern!
-
-  if (hasEp && !hasDev) {
+  if (hasEp && !hasField) {
     const m = rule.endpointPattern!.match(/^\*(\w+)\*$/)
     if (m && m[1] in PROTOCOL_LABELS) return protocolLabel(m[1])
   }
 
   const parts: string[] = []
   if (hasField) parts.push(`field: ${rule.fieldPattern}`)
-  if (hasDev) parts.push(`device: ${rule.devicePattern}`)
   if (hasEp) parts.push(`endpoint: ${rule.endpointPattern}`)
   return parts.join(', ') || '—'
 }
@@ -1344,7 +1343,7 @@ onUnmounted(() => {
             <a-button type="primary" @click="openNewDriftRule()"><PlusOutlined /> Add rule</a-button>
           </div>
           <div style="font-size: 12px; color: var(--text-tertiary); margin-bottom: 8px">
-            Alerts fire only for devices and types covered by a rule.
+            Alerts fire only for endpoints and types covered by a rule.
           </div>
 
           <a-table
@@ -1558,6 +1557,17 @@ onUnmounted(() => {
       :footer="null"
       width="720px"
     >
+      <div style="margin-bottom: 12px; display: flex; align-items: center; gap: 12px">
+        <a-input
+          v-model:value="groupDetailSearch"
+          placeholder="Search points..."
+          allow-clear
+          style="max-width: 300px"
+        />
+        <span style="color: var(--text-muted); font-size: 12px">
+          {{ groupDetailMetrics.length.toLocaleString() }} point{{ groupDetailMetrics.length === 1 ? '' : 's' }}
+        </span>
+      </div>
       <a-table
         :columns="[
           { title: 'Point', key: 'metric', ellipsis: true },
@@ -1568,7 +1578,7 @@ onUnmounted(() => {
         ]"
         :data-source="groupDetailMetrics"
         :row-key="(r: any) => `${r.metricName}::${r.deviceId}::${r.deviceState}`"
-        :pagination="false"
+        :pagination="{ pageSize: 50, showSizeChanger: false, size: 'small' }"
         size="small"
       >
         <template #bodyCell="{ column, record }">

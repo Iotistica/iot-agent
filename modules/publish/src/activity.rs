@@ -37,6 +37,13 @@ struct RecordParams {
     value: Value,
     unit: Option<String>,
     quality: Option<String>,
+    quality_code: Option<String>,
+    raw_value: Option<Value>,
+    raw_unit: Option<String>,
+    source_timestamp: Option<String>,
+    dq_status: Option<String>,
+    dq_unit_confidence: Option<f64>,
+    dq_issue_codes: Option<Vec<String>>,
     point_count: u32,
     normalized_name: Option<String>,
     point_identity_endpoint_name: Option<String>,
@@ -104,6 +111,20 @@ struct SubscriptionActivity {
     last_unit: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_quality: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_quality_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_raw_value: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_raw_unit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_source_timestamp: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_dq_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_dq_unit_confidence: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_dq_issue_codes: Option<Vec<String>>,
     point_count: u32,
     total_batches: u64,
     last_publish_time: String,
@@ -142,6 +163,20 @@ struct ActivityEvent {
     unit: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     quality: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quality_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raw_value: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raw_unit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_timestamp: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dq_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dq_unit_confidence: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dq_issue_codes: Option<Vec<String>>,
     subscription_id: Option<u32>,
     destination_id: u32,
     destination_name: String,
@@ -162,6 +197,24 @@ struct ActivityEvent {
     raw_point_name: Option<String>,
 }
 
+impl ActivityEvent {
+    fn bad_source_quality(&self) -> bool {
+        self.quality.as_deref() == Some("BAD")
+    }
+
+    fn bad_data_quality(&self) -> bool {
+        self.dq_status.as_deref().is_some_and(|status| status.eq_ignore_ascii_case("bad"))
+    }
+
+    fn degraded_data_quality(&self) -> bool {
+        self.dq_status.as_deref().is_some_and(|status| status.eq_ignore_ascii_case("degraded"))
+    }
+
+    fn bad_any_quality(&self) -> bool {
+        self.bad_source_quality() || self.bad_data_quality()
+    }
+}
+
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct CompressionSnapshot {
@@ -180,6 +233,7 @@ struct CompressionSnapshot {
 struct PointStats {
     total: u32,
     bad: u32,
+    bad_any: u32,
     stale: u32,
     recent_in5m: u32,
     subscriptions: u32,
@@ -461,6 +515,13 @@ impl Inner {
             existing.last_value = params.value.clone();
             existing.last_unit.clone_from(&params.unit);
             existing.last_quality.clone_from(&params.quality);
+            existing.last_quality_code.clone_from(&params.quality_code);
+            existing.last_raw_value = params.raw_value.clone();
+            existing.last_raw_unit.clone_from(&params.raw_unit);
+            existing.last_source_timestamp.clone_from(&params.source_timestamp);
+            existing.last_dq_status.clone_from(&params.dq_status);
+            existing.last_dq_unit_confidence = params.dq_unit_confidence;
+            existing.last_dq_issue_codes.clone_from(&params.dq_issue_codes);
             existing.point_count = params.point_count;
             existing.total_batches += 1;
             existing.last_publish_time = now.to_string();
@@ -487,6 +548,13 @@ impl Inner {
                 last_value: params.value.clone(),
                 last_unit: params.unit.clone(),
                 last_quality: params.quality.clone(),
+                last_quality_code: params.quality_code.clone(),
+                last_raw_value: params.raw_value.clone(),
+                last_raw_unit: params.raw_unit.clone(),
+                last_source_timestamp: params.source_timestamp.clone(),
+                last_dq_status: params.dq_status.clone(),
+                last_dq_unit_confidence: params.dq_unit_confidence,
+                last_dq_issue_codes: params.dq_issue_codes.clone(),
                 point_count: params.point_count,
                 total_batches: 1,
                 last_publish_time: now.to_string(),
@@ -529,6 +597,13 @@ impl Inner {
             value: params.value.clone(),
             unit: params.unit.clone(),
             quality: params.quality.clone(),
+            quality_code: params.quality_code.clone(),
+            raw_value: params.raw_value.clone(),
+            raw_unit: params.raw_unit.clone(),
+            source_timestamp: params.source_timestamp.clone(),
+            dq_status: params.dq_status.clone(),
+            dq_unit_confidence: params.dq_unit_confidence,
+            dq_issue_codes: params.dq_issue_codes.clone(),
             subscription_id: params.subscription_id,
             destination_id: params.destination_id,
             destination_name: params.destination_name.clone(),
@@ -673,14 +748,18 @@ impl Inner {
         let recent_before = now.saturating_sub(RECENT_THRESHOLD_MS);
         let mut total: u32 = 0;
         let mut bad: u32 = 0;
+        let mut bad_any: u32 = 0;
         let mut stale: u32 = 0;
         let mut recent_in5m: u32 = 0;
 
         self.latest_by_point.retain(|_, (_, ts)| *ts >= stale_before);
         for (event, ts) in self.latest_by_point.values() {
             total += 1;
-            if event.quality.as_deref() == Some("BAD") {
+            if event.bad_source_quality() {
                 bad += 1;
+            }
+            if event.bad_any_quality() {
+                bad_any += 1;
             }
             if *ts < recent_before {
                 stale += 1;
@@ -692,6 +771,7 @@ impl Inner {
         let stats = PointStats {
             total,
             bad,
+            bad_any,
             stale,
             recent_in5m,
             subscriptions: self.by_subscription.len() as u32,
@@ -725,7 +805,10 @@ impl Inner {
         if let Some(ref q) = opts.quality {
             let q_upper = q.to_ascii_uppercase();
             match q_upper.as_str() {
-                "BAD" => filtered.retain(|e| e.quality.as_deref() == Some("BAD")),
+                "BAD" | "BAD_SOURCE" => filtered.retain(ActivityEvent::bad_source_quality),
+                "BAD_DATA" => filtered.retain(ActivityEvent::bad_data_quality),
+                "BAD_ANY" => filtered.retain(ActivityEvent::bad_any_quality),
+                "DEGRADED_DATA" => filtered.retain(ActivityEvent::degraded_data_quality),
                 "STALE" => {
                     let threshold = now.saturating_sub(RECENT_THRESHOLD_MS);
                     filtered.retain(|e| {
@@ -735,7 +818,7 @@ impl Inner {
                 "GOOD" => {
                     let threshold = now.saturating_sub(RECENT_THRESHOLD_MS);
                     filtered.retain(|e| {
-                        if e.quality.as_deref() == Some("BAD") {
+                        if e.bad_any_quality() {
                             return false;
                         }
                         parse_iso_ms(&e.timestamp).map_or(true, |ts| ts >= threshold)
@@ -1167,7 +1250,7 @@ impl ActivityMonitor {
     #[napi]
     pub fn get_point_stats(&self) -> String {
         serde_json::to_string(&self.inner.lock().unwrap().get_point_stats_impl())
-            .unwrap_or_else(|_| r#"{"total":0,"bad":0,"stale":0,"recentIn5m":0,"subscriptions":0,"revision":0}"#.into())
+            .unwrap_or_else(|_| r#"{"total":0,"bad":0,"badAny":0,"stale":0,"recentIn5m":0,"subscriptions":0,"revision":0}"#.into())
     }
 
     #[napi]
@@ -1217,5 +1300,66 @@ impl ActivityMonitor {
     #[napi]
     pub fn record_shed_readings(&self, count: u32) {
         self.inner.lock().unwrap().shed_readings += count as u64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn record(inner: &mut Inner, metric: &str, quality: &str, dq_status: Option<&str>) {
+        let params: RecordParams = serde_json::from_value(json!({
+            "destinationId": 1,
+            "destinationName": "destination",
+            "destinationType": "mqtt",
+            "protocol": "opcua",
+            "endpointName": "source",
+            "metric": metric,
+            "value": 1,
+            "quality": quality,
+            "dqStatus": dq_status,
+            "pointCount": 1
+        })).unwrap();
+        inner.record_impl(params);
+    }
+
+    fn filtered_metrics(inner: &mut Inner, quality: &str) -> Vec<String> {
+        let opts: PaginationOpts = serde_json::from_value(json!({
+            "quality": quality, "sort": "point", "order": "asc"
+        })).unwrap();
+        let result: Value = serde_json::from_str(&inner.get_latest_points_paginated_impl(opts)).unwrap();
+        result["points"].as_array().unwrap().iter()
+            .map(|point| point["metric"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn quality_filters_and_stats_include_data_quality_without_double_counting() {
+        let mut inner = Inner::new();
+        record(&mut inner, "source_bad", "BAD", Some("good"));
+        record(&mut inner, "data_bad", "GOOD", Some("Bad"));
+        record(&mut inner, "both_bad", "BAD", Some("bad"));
+        record(&mut inner, "degraded", "GOOD", Some("Degraded"));
+        record(&mut inner, "unknown", "GOOD", None);
+
+        let stats = inner.get_point_stats_impl();
+        assert_eq!(stats.total, 5);
+        assert_eq!(stats.bad, 2);
+        assert_eq!(stats.bad_any, 3);
+        assert_eq!(filtered_metrics(&mut inner, "BAD_ANY"), ["both_bad", "data_bad", "source_bad"]);
+        assert_eq!(filtered_metrics(&mut inner, "BAD_SOURCE"), ["both_bad", "source_bad"]);
+        assert_eq!(filtered_metrics(&mut inner, "BAD"), ["both_bad", "source_bad"]);
+        assert_eq!(filtered_metrics(&mut inner, "BAD_DATA"), ["both_bad", "data_bad"]);
+        assert_eq!(filtered_metrics(&mut inner, "DEGRADED_DATA"), ["degraded"]);
+        assert_eq!(filtered_metrics(&mut inner, "GOOD"), ["degraded", "unknown"]);
+
+        let opts: PaginationOpts = serde_json::from_value(json!({
+            "quality": "BAD_ANY", "sort": "point", "order": "asc", "limit": 1, "offset": 1
+        })).unwrap();
+        let page: Value = serde_json::from_str(&inner.get_latest_points_paginated_impl(opts)).unwrap();
+        assert_eq!(page["total"], 3);
+        assert_eq!(page["points"].as_array().unwrap().len(), 1);
+        assert_eq!(page["points"][0]["metric"], "data_bad");
     }
 }

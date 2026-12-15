@@ -66,26 +66,30 @@ pub fn process_batch_impl(messages: Value, config: &BatchConfig) -> Result<Batch
     let flatten_ms = flatten_start.elapsed().as_secs_f64() * 1000.0;
     let total_readings_input = flat.len() as u32;
 
-    // Phase 2: Size estimation + chunking
+    // Phase 2: Size estimation + chunking (optimistic first pass)
     let chunk_start = Instant::now();
     let max_per_chunk = config.max_readings_per_chunk as usize;
     let max_packet = config.max_packet_size_bytes.unwrap_or(1_048_576) as usize;
     let (chunks, quarantined_count) = chunk_readings(&flat, max_per_chunk, max_packet);
-    let total_chunks = chunks.len() as u32;
     let chunk_ms = chunk_start.elapsed().as_secs_f64() * 1000.0;
 
-    // Phase 3-5: Enrich + Serialize + Compress per chunk
+    // Phase 3-5: Enrich + Serialize + Compress per chunk, re-split if oversized
     let enrich_start = Instant::now();
-    let mut processed: Vec<ProcessedChunk> = Vec::with_capacity(chunks.len());
+    let mut processed: Vec<ProcessedChunk> = Vec::new();
     let mut total_serialize_ms = 0.0_f64;
     let mut total_compress_ms = 0.0_f64;
     let mut successfully_chunked = 0_u32;
     let format = config.payload_format.as_str();
     let compress_level = config.compression_level.unwrap_or(3);
 
-    for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
+    // Work queue: start with the optimistic chunks, re-split produces new entries
+    let mut work: Vec<Vec<&Value>> = chunks;
+
+    while let Some(chunk) = work.pop() {
+        if chunk.is_empty() {
+            continue;
+        }
         let reading_count = chunk.len() as u32;
-        successfully_chunked += reading_count;
 
         // Enrich
         let envelope = match format {
@@ -122,6 +126,18 @@ pub fn process_batch_impl(messages: Value, config: &BatchConfig) -> Result<Batch
         let json_bytes = json.len() as u32;
         total_serialize_ms += s_start.elapsed().as_secs_f64() * 1000.0;
 
+        // Re-split: if serialized size exceeds the limit and chunk has >1 reading,
+        // split in half and push both halves back onto the work queue.
+        if json_bytes as usize > max_packet {
+            if chunk.len() > 1 {
+                let mid = chunk.len() / 2;
+                let (left, right) = chunk.split_at(mid);
+                work.push(left.to_vec());
+                work.push(right.to_vec());
+                continue;
+            }
+        }
+
         // Compress
         let c_start = Instant::now();
         let (json_string, compressed, compressed_bytes, compression_ratio) = if config.compress {
@@ -138,9 +154,10 @@ pub fn process_batch_impl(messages: Value, config: &BatchConfig) -> Result<Batch
         };
         total_compress_ms += c_start.elapsed().as_secs_f64() * 1000.0;
 
+        successfully_chunked += reading_count;
         processed.push(ProcessedChunk {
-            chunk_index: chunk_idx as u32,
-            total_chunks,
+            chunk_index: 0,
+            total_chunks: 0,
             readings_in_chunk: reading_count,
             json_string,
             compressed,
@@ -148,6 +165,13 @@ pub fn process_batch_impl(messages: Value, config: &BatchConfig) -> Result<Batch
             compressed_bytes,
             compression_ratio,
         });
+    }
+
+    // Fix up chunk indexes now that final count is known
+    let total_chunks = processed.len() as u32;
+    for (i, chunk) in processed.iter_mut().enumerate() {
+        chunk.chunk_index = i as u32;
+        chunk.total_chunks = total_chunks;
     }
 
     let enrich_ms = enrich_start.elapsed().as_secs_f64() * 1000.0 - total_serialize_ms - total_compress_ms;
@@ -237,7 +261,7 @@ pub fn chunk_readings<'a>(
 ) -> (Vec<Vec<&'a Value>>, usize) {
     let safety_margin = 0.9;
     let max_safe_bytes = (max_packet_size_bytes as f64 * safety_margin) as usize;
-    let max_bytes_per_chunk = max_safe_bytes / 2;
+    let max_bytes_per_chunk = max_safe_bytes;
 
     let mut chunks: Vec<Vec<&Value>> = Vec::new();
     let mut current_chunk: Vec<&Value> = Vec::new();
@@ -511,6 +535,7 @@ fn enrich_tag_payload(
         tag.insert("rawName".into(), Value::String(raw_name));
         tag.insert("error".into(), error_val);
         apply_enrichment_fields(&mut tag, &unit_fields, &quality_fields, &anomaly_fields);
+        apply_asset_identity(&mut tag, msg);
         if let Some(pid) = provisional_point_id {
             tag.insert("provisionalPointId".into(), Value::String(pid.into()));
         }
@@ -533,6 +558,7 @@ fn enrich_tag_payload(
         tag.insert("value".into(), value.clone());
         tag.insert("type".into(), Value::Number(infer_ecp_type(&value).into()));
         apply_enrichment_fields(&mut tag, &unit_fields, &quality_fields, &anomaly_fields);
+        apply_asset_identity(&mut tag, msg);
         if let Some(pid) = provisional_point_id {
             tag.insert("provisionalPointId".into(), Value::String(pid.into()));
         }
@@ -545,10 +571,25 @@ fn enrich_tag_payload(
     tag.insert("rawName".into(), Value::String(raw_name));
     tag.insert("value".into(), value);
     apply_enrichment_fields(&mut tag, &unit_fields, &quality_fields, &anomaly_fields);
+    apply_asset_identity(&mut tag, msg);
     if let Some(pid) = provisional_point_id {
         tag.insert("provisionalPointId".into(), Value::String(pid.into()));
     }
     Some(Value::Object(tag))
+}
+
+fn apply_asset_identity(tag: &mut Map<String, Value>, msg: &Value) {
+    if let Some(ai) = msg.get("assetIdentity") {
+        if let Some(s) = ai.get("assetUuid").and_then(Value::as_str) {
+            tag.insert("assetUuid".into(), Value::String(s.into()));
+        }
+        if let Some(s) = ai.get("assetName").and_then(Value::as_str) {
+            tag.insert("assetName".into(), Value::String(s.into()));
+        }
+        if let Some(s) = ai.get("assetType").and_then(Value::as_str) {
+            tag.insert("assetType".into(), Value::String(s.into()));
+        }
+    }
 }
 
 fn infer_ecp_type(value: &Value) -> u8 {
@@ -646,6 +687,7 @@ fn attach_ml_enrichment(feature: &mut Map<String, Value>, msg: &Value) {
     let unit = read_normalized_unit(msg);
     let quality = read_quality_fields(msg);
     apply_enrichment_fields(feature, &unit, &quality, &anomaly);
+    apply_asset_identity(feature, msg);
     if let Some(pid) = msg
         .get("pointIdentity")
         .and_then(|pi| pi.get("provisionalPointId"))

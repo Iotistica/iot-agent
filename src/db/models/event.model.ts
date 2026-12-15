@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
-import { getDatabase } from '../../db/sqlite.js';
-import type { AgentEventRow, EventSource } from '../types.js';
+import { getDatabase } from '../sqlite.js';
+import type { AgentEventRow, EventSource } from '../../events/types.js';
 
 export interface AgentEventInsert {
 	msg_id?: string;
@@ -80,5 +80,17 @@ export class AgentEventModel {
 
 	static getById(id: number): AgentEventRow | null {
 		return (getDatabase().prepare(`SELECT * FROM agent_events WHERE id = ?`).get(id) as unknown as AgentEventRow) ?? null;
+	}
+
+	static countBySeverity(source: string): { total: number; critical: number; warning: number; info: number } {
+		const rows = getDatabase().prepare(`
+			SELECT severity, COUNT(*) as n FROM agent_events WHERE source = ? GROUP BY severity
+		`).all(source) as { severity: string; n: number }[];
+		const result = { total: 0, critical: 0, warning: 0, info: 0 };
+		for (const r of rows) {
+			if (r.severity in result) (result as any)[r.severity] += r.n;
+			result.total += r.n;
+		}
+		return result;
 	}
 }

@@ -160,7 +160,6 @@ function isAlreadyAdded(device: DiscoveredDevice): boolean {
 }
 
 const columns: TableColumnType<DiscoveredDevice>[] = [
-  { title: 'Protocol', key: 'protocol', width: 100 },
   { title: 'Name', dataIndex: 'name', key: 'name', ellipsis: true },
   { title: 'Connection', key: 'connection', ellipsis: true },
   { title: 'Confidence', key: 'confidence', width: 100 },

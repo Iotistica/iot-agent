@@ -61,6 +61,14 @@ export interface UnitSuggestion {
   matchedVia: string
 }
 
+export interface UnitConversionRule {
+  id: number
+  source_unit: string
+  target_unit: string
+  source_system: string | null
+  created_at: string
+}
+
 export const dashboardApi = {
   getStats(): Promise<DashboardStats> {
     return client.get<DashboardStats>('/v1/dashboard/stats').then((r) => r.data)
@@ -89,5 +97,14 @@ export const dashboardApi = {
   },
   deleteCanonicalUnit(name: string): Promise<void> {
     return client.delete(`/v1/units/canonical/${encodeURIComponent(name)}`).then(() => {})
+  },
+  getUnitConversions(): Promise<UnitConversionRule[]> {
+    return client.get<UnitConversionRule[]>('/v1/units/conversions').then((r) => r.data)
+  },
+  createUnitConversion(rule: { source_unit: string; target_unit: string; source_system?: string | null }): Promise<UnitConversionRule> {
+    return client.post<UnitConversionRule>('/v1/units/conversions', rule).then((r) => r.data)
+  },
+  deleteUnitConversion(id: number): Promise<void> {
+    return client.delete(`/v1/units/conversions/${id}`).then(() => {})
   },
 }

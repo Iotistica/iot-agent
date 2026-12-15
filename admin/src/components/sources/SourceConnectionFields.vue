@@ -240,6 +240,8 @@ onMounted(() => { if (props.protocol === 'bacnet') loadVendors() })
         />
       </a-form-item>
     </template>
+    <a-divider orientation="left" orientation-margin="0">Security</a-divider>
+
     <a-form-item label="Security Mode" :name="['connection', 'securityMode']">
       <a-select :value="get('securityMode', 'None')" @update:value="set('securityMode', $event)">
         <a-select-option value="None">None</a-select-option>

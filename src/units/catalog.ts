@@ -1,4 +1,4 @@
-import { UnitDefinitionsModel, UnitAliasesModel, CustomUnitAliasesModel, type UnitDefinitionRecord, type UnitAliasRecord, type CustomUnitAliasRecord } from '../db/models/index.js';
+import { UnitDefinitionsModel, UnitAliasesModel, CustomUnitAliasesModel, UnitConversionRulesModel, type UnitDefinitionRecord, type UnitAliasRecord, type CustomUnitAliasRecord, type UnitConversionRuleRecord } from '../db/models/index.js';
 import { UNIT_DEFINITIONS, UNIT_ALIASES, validateUnitCatalogSeed } from './unit-catalog-seed.js';
 import { normalizeSourceSystem } from './source-system.js';
 import { getNormalizationHealthTracker } from './normalization-health-tracker.js';
@@ -38,6 +38,8 @@ class UnitCatalog {
 	// resolveAlias() (custom wins), but that's the only place the two tiers mix.
 	private customAliasesScoped = new Map<string, CustomUnitAliasRecord>();
 	private customAliasesGlobal = new Map<string, CustomUnitAliasRecord>();
+	private conversionRulesScoped = new Map<string, string>();
+	private conversionRulesGlobal = new Map<string, string>();
 	private loaded = false;
 	private logger?: Logger;
 	private loggedUnknown = new Set<string>();
@@ -73,6 +75,17 @@ class UnitCatalog {
 				this.customAliasesScoped.set(`${sourceSystem}\0${lower}`, alias);
 			} else {
 				this.customAliasesGlobal.set(lower, alias);
+			}
+		}
+
+		this.conversionRulesScoped = new Map();
+		this.conversionRulesGlobal = new Map();
+		for (const rule of UnitConversionRulesModel.getAll()) {
+			const sourceSystem = normalizeSourceSystem(rule.source_system);
+			if (sourceSystem) {
+				this.conversionRulesScoped.set(`${sourceSystem}\0${rule.source_unit}`, rule.target_unit);
+			} else {
+				this.conversionRulesGlobal.set(rule.source_unit, rule.target_unit);
 			}
 		}
 
@@ -116,6 +129,20 @@ class UnitCatalog {
 	getDefinition(canonicalUnit: string): UnitDefinitionRecord | undefined {
 		this.ensureLoaded();
 		return this.definitionsByCanonical.get(canonicalUnit);
+	}
+
+	getConversionTarget(canonicalUnit: string, sourceSystem?: string): string | undefined {
+		this.ensureLoaded();
+		const normalizedSourceSystem = normalizeSourceSystem(sourceSystem);
+		if (normalizedSourceSystem) {
+			const scoped = this.conversionRulesScoped.get(`${normalizedSourceSystem}\0${canonicalUnit}`);
+			if (scoped) return scoped;
+		}
+		return this.conversionRulesGlobal.get(canonicalUnit);
+	}
+
+	getAllConversionRules(): UnitConversionRuleRecord[] {
+		return UnitConversionRulesModel.getAll();
 	}
 
 	logUnknownUnit(rawUnit: string, sourceSystem?: string): void {

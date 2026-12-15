@@ -613,6 +613,21 @@ describe('Endpoint device enabled state (integration)', () => {
 		]);
 	});
 
+	it('refreshes the folder-derived device name of OPC UA points that have no device identity', async () => {
+		const { DiscoveryStore } = require('../../src/discovery/db');
+		const endpoint = await EndpointModel.create({
+			name: 'merge-opcua-folder-name', protocol: 'opcua', enabled: true, poll_interval: 5000,
+			connection: { endpointUrl: 'opc.tcp://localhost:4892' },
+			data_points: [{ nodeId: 'ns=2;s=Plant01/Line01/Motor02/A', name: 'a', device_name: 'Plant01' }],
+		});
+		await new DiscoveryStore().save([{
+			name: endpoint.name, protocol: 'opcua', fingerprint: 'opcua-folder-name', connection: endpoint.connection,
+			dataPoints: [{ nodeId: 'ns=2;s=Plant01/Line01/Motor02/A', name: 'a', device_name: 'Motor02' }],
+			confidence: 'medium', discoveredAt: new Date().toISOString(), validated: false,
+		}], 'folder-name');
+		expect((await EndpointModel.getByName(endpoint.name))?.data_points?.[0]).toMatchObject({ device_name: 'Motor02' });
+	});
+
 	it('warns about conflicting OPC UA identifiers and preserves confirmed evidence', async () => {
 		const { DiscoveryStore } = require('../../src/discovery/db');
 		const { DeviceResolutionStore } = require('../../src/discovery/device-resolution-store');

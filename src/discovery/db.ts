@@ -70,7 +70,7 @@ function mergeDiscoveredPoints(
 		});
 	}
 	if (existing.length === 0) return { points: discovered, ambiguous: false };
-	const points = existing.map(point => ({ ...point }));
+	const points = existing.slice();
 	const indexes = new Map<string, number>();
 	for (const [index, point] of existing.entries()) {
 		const key = discoveryPointKey(protocol, point);
@@ -88,13 +88,18 @@ function mergeDiscoveredPoints(
 			points.push(point);
 		} else {
 			const update = { ...point };
+			const previousHasUuid = typeof points[index]?.device_uuid === 'string' && points[index].device_uuid.trim();
 			if (protocol === 'opcua' && !(typeof update.device_uuid === 'string' && update.device_uuid.trim())) {
 				delete update.device_uuid;
-				delete update.device_name;
+				// Without a device identity the name is only the nearest folder, so keep it current.
+				if (previousHasUuid || !(typeof update.device_name === 'string' && update.device_name.trim())) delete update.device_name;
 			}
 			const previous = points[index];
 			// Keep the original address and configured fields; refresh only observed metadata.
 			const merged = { ...previous };
+			if (protocol === 'opcua' && !previousHasUuid && typeof update.device_name === 'string' && update.device_name.trim()) {
+				merged.device_name = update.device_name;
+			}
 			if (protocol === 'opcua' && typeof update.browseName === 'string' && update.browseName.trim()) {
 				merged.browseName = update.browseName;
 			}
@@ -196,44 +201,41 @@ export class DiscoveryStore {
 				const existingByName = existingEndpoints.find(s =>
 					s.name === device.name
 				);
-				const existingByEndpointUrl = device.protocol === 'opcua'
+				const existingByConnection = device.protocol === 'opcua'
 					? existingEndpoints.find(s =>
 						s.protocol === 'opcua' &&
-              s.connection?.endpointUrl === device.connection?.endpointUrl
+						s.connection?.endpointUrl === device.connection?.endpointUrl
 					)
-					: undefined;
+					: device.protocol === 'mqtt'
+						? existingEndpoints.find(s =>
+							s.protocol === 'mqtt' &&
+							s.connection?.host === device.connection?.host &&
+							(s.connection?.port ?? 1883) === (device.connection?.port ?? 1883)
+						)
+						: device.protocol === 'modbus'
+							? existingEndpoints.find(s =>
+								s.protocol === 'modbus' &&
+								s.connection?.type === device.connection?.type &&
+								(device.connection?.type === 'serial'
+									? s.connection?.port === device.connection?.port &&
+									  s.connection?.slaveId === device.connection?.slaveId
+									: s.connection?.host === device.connection?.host &&
+									  (s.connection?.port ?? 502) === (device.connection?.port ?? 502) &&
+									  s.connection?.slaveId === device.connection?.slaveId
+								)
+							)
+							: undefined;
 
-				const existing = existingByFingerprint || existingByName || existingByEndpointUrl;
+				const existing = existingByFingerprint || existingByName || existingByConnection;
 				if (existing?.id !== undefined) {
 					matchedEndpointIds.add(existing.id);
 				}
 
 				if (existing) {
-					const matchType = existingByFingerprint ? 'fingerprint' :
-						existingByName ? 'name' :
-							existingByEndpointUrl ? 'endpointUrl' : 'unknown';
-					if (matchType === 'endpointUrl') {
-						this.logger?.infoSync('Matched discovered device to existing by endpointUrl', {
-							component: LogComponents.discovery,
-							traceId,
-							existingName: existing.name,
-							discoveredName: device.name,
-							endpointUrl: device.connection?.endpointUrl,
-							willUpdate: true
-						});
-					}
-
+				
 					// Discovery connection values include probe settings and defaults, not
 					// authorization to modify an existing endpoint's configuration.
-					const changedConnectionFields = Object.keys(device.connection || {}).filter(key =>
-						JSON.stringify(existing.connection?.[key]) !== JSON.stringify(device.connection[key])
-					);
-					if (changedConnectionFields.length > 0) {
-						this.logger?.debugSync('Preserving configured connection during rediscovery', {
-							component: LogComponents.discovery, traceId,
-							endpointName: existing.name, endpointUuid: existing.uuid, fields: changedConnectionFields,
-						});
-					}
+				
 					const fingerprintChanged = existing.metadata?.fingerprint !== device.fingerprint;
 					const existingProfile = existing.metadata?.profile || 'Generic';
 					const newProfile = device.metadata?.profile || 'Generic';
@@ -276,14 +278,7 @@ export class DiscoveryStore {
 					// the rule's current setting.
 					const shouldRatchetEnable = autoEnableNew && !existing.enabled;
 
-					this.logger?.debugSync(`Configuration comparison for "${device.name}"`, {
-						component: LogComponents.discovery,
-						traceId,
-						configChanged: profileChanged || dataPointsChanged || validationChanged,
-						dataPointsCount: device.dataPoints?.length || 0,
-						dataPointsChanged,
-						validationChanged
-					});
+				
 
 					if (profileChanged || dataPointsChanged || validationChanged) {
 						const reason = profileChanged ? 'Profile changed' : 'Data points changed (same profile)';
@@ -415,21 +410,6 @@ export class DiscoveryStore {
 							await EndpointModel.updateLastSeen(device.fingerprint);
 						}
 
-						if (fingerprintChanged) {
-							this.logger?.debugSync(`Device "${device.name}" fingerprint changed (dynamic data)`, {
-								component: LogComponents.discovery,
-								traceId,
-								oldFingerprint: existing.metadata?.fingerprint,
-								newFingerprint: device.fingerprint
-							});
-						} else {
-							this.logger?.debugSync(`Device "${device.name}" already known - skipping`, {
-								component: LogComponents.discovery,
-								traceId,
-								protocol: device.protocol,
-								lastSeen: existing.lastSeenAt
-							});
-						}
 						skipped++;
 						skippedDevices.push({
 							name: device.name,
@@ -712,14 +692,34 @@ export class DiscoveryStore {
 		}
 
 		const existingEndpoints = await EndpointModel.getAll();
-		const existing = device.protocol === 'opcua'
+		const existingByFingerprint = existingEndpoints.find(s =>
+			s.metadata?.fingerprint === device.fingerprint
+		);
+		const existingByConnection = device.protocol === 'opcua'
 			? existingEndpoints.find(s =>
 				s.protocol === 'opcua' &&
 				s.connection?.endpointUrl === device.connection?.endpointUrl
 			)
-			: existingEndpoints.find(s =>
-				s.metadata?.fingerprint === device.fingerprint
-			);
+			: device.protocol === 'mqtt'
+				? existingEndpoints.find(s =>
+					s.protocol === 'mqtt' &&
+					s.connection?.host === device.connection?.host &&
+					(s.connection?.port ?? 1883) === (device.connection?.port ?? 1883)
+				)
+				: device.protocol === 'modbus'
+					? existingEndpoints.find(s =>
+						s.protocol === 'modbus' &&
+						s.connection?.type === device.connection?.type &&
+						(device.connection?.type === 'serial'
+							? s.connection?.port === device.connection?.port &&
+							  s.connection?.slaveId === device.connection?.slaveId
+							: s.connection?.host === device.connection?.host &&
+							  (s.connection?.port ?? 502) === (device.connection?.port ?? 502) &&
+							  s.connection?.slaveId === device.connection?.slaveId
+						)
+					)
+					: undefined;
+		const existing = existingByFingerprint || existingByConnection;
 
 		if (existing) {
 			return { uuid: existing.uuid!, existingPointCount: existing.data_points?.length ?? 0 };

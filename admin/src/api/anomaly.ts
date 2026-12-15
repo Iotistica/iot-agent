@@ -69,7 +69,6 @@ export interface BaselineProgress {
 
 export interface SchemaDriftBaselineRow {
   protocol: string
-  device?: string
   field: string
   status: 'baseline' | 'pending'
   dominantType?: string

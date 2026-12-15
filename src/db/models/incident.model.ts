@@ -1,5 +1,5 @@
-import { getDatabase } from '../../db/sqlite.js';
-import type { AgentIncidentRow, EventSource, ResolutionReason } from '../types.js';
+import { getDatabase } from '../sqlite.js';
+import type { AgentIncidentRow, EventSource, ResolutionReason } from '../../events/types.js';
 
 export class AgentIncidentModel {
 	static create(row: Omit<AgentIncidentRow, 'id' | 'created_at' | 'updated_at'>): AgentIncidentRow {

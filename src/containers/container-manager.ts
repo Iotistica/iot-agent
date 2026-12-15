@@ -1148,6 +1148,10 @@ export class ContainerManager extends EventEmitter {
 		return undefined;
 	}
 
+	public getDockerEventEmitter(): EventEmitter | undefined {
+		return this.useRealDocker ? this.dockerManager : undefined;
+	}
+
 	/**
 	* Whether the Docker daemon is actually reachable (e.g. false when the
 	* agent itself runs in a container without the host's docker.sock mounted).

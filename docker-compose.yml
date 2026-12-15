@@ -22,6 +22,11 @@ services:
     environment:
       STANDALONE: "true"
       API_SECURITY_MODE: "LOCAL_NETWORK"
+      LICENSE_API: "http://license-server:3003"
+      LICENSE_PUBLIC_KEY: |
+        -----BEGIN PUBLIC KEY-----
+        MCowBQYDK2VwAyEA3YDDhVM0ZZZusfXFLIs5/RzpsAZkfm1CdoF8B18C3N8=
+        -----END PUBLIC KEY-----
       MQTT_BROKER_URL: "mqtt://iotistic-mosquitto-agent:1883"
       MQTT_USERNAME: "admin"
       MQTT_PASSWORD: "iotistic42!"

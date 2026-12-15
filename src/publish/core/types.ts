@@ -59,8 +59,8 @@ export const DriftRuleConfigSchema = z.object({
 	adaptiveRetireBatches: z.number().int().min(1).optional(),
 	name: z.string().max(200).optional(),
 	description: z.string().max(1000).optional(),
-}).refine(d => d.fieldPattern || d.devicePattern || d.endpointPattern, {
-	message: 'At least one scope pattern (fieldPattern, devicePattern, or endpointPattern) is required',
+}).refine(d => d.fieldPattern || d.endpointPattern, {
+	message: 'At least one scope pattern (fieldPattern or endpointPattern) is required',
 });
 
 export type DriftRuleConfig = z.infer<typeof DriftRuleConfigSchema> & {

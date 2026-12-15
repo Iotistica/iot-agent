@@ -18,6 +18,8 @@ export interface MessageBufferRecord {
   last_error?: string;
   created_at: Date;
   expires_at: Date;
+  destination_id?: number;
+  ttl_hours?: number;
 }
 
 export interface BufferStats {
@@ -78,6 +80,8 @@ export class MessageBufferModel {
 			msg_id: record.msg_id ?? null,
 			is_critical: record.is_critical ?? 0,
 			payload_bytes: record.payload_bytes,
+			destination_id: record.destination_id ?? null,
+			ttl_hours: record.ttl_hours ?? null,
 		}));
 	}
 
@@ -95,6 +99,8 @@ export class MessageBufferModel {
 				msg_id: record.msg_id ?? null,
 				is_critical: record.is_critical ?? 0,
 				payload_bytes: record.payload_bytes,
+				destination_id: record.destination_id ?? null,
+				ttl_hours: record.ttl_hours ?? null,
 			}),
 			lockId,
 			lockedAt.toISOString(),
@@ -106,7 +112,7 @@ export class MessageBufferModel {
 		_now: Date = new Date(),
 		lockTimeoutMs: number = 15 * 60 * 1000,
 		maxRetries?: number,
-		scope?: { exact?: string; excludePrefix?: string },
+		scope?: { exact?: string; excludePrefix?: string; destinationId?: number; iotisticaOnly?: boolean },
 	): Promise<MessageBufferRecord[]> {
 		const json = await native().dequeueReady(
 			limit,
@@ -167,5 +173,14 @@ export class MessageBufferModel {
 	static async getByEndpoint(endpointName: string, limit: number = 100): Promise<MessageBufferRecord[]> {
 		const json = await native().getByEndpoint(endpointName, limit);
 		return (JSON.parse(json) as MessageBufferRow[]).map(mapRow);
+	}
+
+	static async deleteByDestination(destinationId: number): Promise<number> {
+		return native().deleteByDestination(destinationId);
+	}
+
+	static async getStatsByDestination(destinationId: number): Promise<{ count: number; bytes: number }> {
+		const json = await native().getStatsByDestination(destinationId);
+		return JSON.parse(json) as { count: number; bytes: number };
 	}
 }

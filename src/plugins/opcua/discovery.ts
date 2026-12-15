@@ -21,7 +21,7 @@ import {
 	getDiscoveryCache, setDiscoveryCache, computeStructuralHash,
 	type DiscoveryCacheEntry, type FolderCacheEntry,
 } from './discovery-cache.js';
-import type { DiscoverySnapshot } from '../../discovery/device-candidates.js';
+import type { DiscoverySnapshot } from '../../discovery/devices/device-candidates.js';
 import type { ClientSession } from 'node-opcua-client';
 
 export interface OPCUADiscoveryOptions {
@@ -38,6 +38,7 @@ export interface OPCUADiscoveryOptions {
   onBatch?: (device: DiscoveredDevice) => Promise<void> | void;
   forceFullBrowse?: boolean;
   signal?: AbortSignal;
+  endpointUuids?: string[];
 }
 
 export interface OPCUABrowseRequest {
@@ -589,13 +590,9 @@ export class OPCUADiscovery extends BaseDiscovery {
 				dataPoints: []
 			}));
 
-			this.logger?.debugSync('Using explicit discovery URLs from rule', {
-				component: LogComponents.discovery + "] [" + this.protocol as any,
-				protocol: this.protocol,
-				urls: options.discoveryUrls
-			});
+			
 		} else {
-			discoveryTargets = this.configManager?.getDiscoveryTargets?.('opcua') || [];
+			discoveryTargets = this.configManager?.getDiscoveryTargets?.('opcua', options?.endpointUuids) || [];
 
 			if (discoveryTargets.length === 0) {
 				this.logger?.warnSync('No OPC-UA discovery targets — rule has no discoveryUrls and no DB endpoints exist', {
@@ -604,36 +601,13 @@ export class OPCUADiscovery extends BaseDiscovery {
 				return withDiscoveryScanStatus([], status);
 			}
 		}
-    
-		this.logger?.debugSync('OPC-UA discovery targets received', {
-			component: LogComponents.discovery + "] [" + this.protocol as any,
-			protocol: this.protocol,
-			targetCount: discoveryTargets.length,
-			targets: discoveryTargets.map((t: any) => ({
-				uuid: t.uuid,
-				name: t.name,
-				protocol: t.protocol,
-				connection: t.connection,
-				dataPointsCount: t.dataPoints?.length || 0
-			}))
-		});
+
 		
 		if (discoveryTargets.length === 0) {
-			this.logger?.debugSync('No OPC-UA discovery targets configured (need endpointUrl without dataPoints)', {
-				component: LogComponents.discovery + "] [" + this.protocol as any,
-				protocol: this.protocol
-			});
 			status.successful = false;
 			status.complete = false;
 			return discovered;
 		}
-
-		this.logger?.debugSync(`Starting OPC-UA discovery (${discoveryTargets.length} targets)`, {
-			component: LogComponents.discovery + "] [" + this.protocol as any,
-			protocol: this.protocol,
-			phase: 'discovery',
-			targetCount: discoveryTargets.length
-		});
 
 		for (const endpoint of discoveryTargets) {
 			const url = endpoint.connection?.endpointUrl;
@@ -680,9 +654,7 @@ export class OPCUADiscovery extends BaseDiscovery {
 					: undefined;
 				const precomputedApplicationUri = precomputedPreferredEndpoint?.server?.applicationUri || `urn:${new URL(url).hostname}:unknown`;
 				const precomputedFingerprint = this.generateFingerprint(precomputedApplicationUri, url);
-				this.logger?.debugSync(`[Discovery] [opcua] Fingerprint: ${precomputedFingerprint.substring(0, 12)}... (appUri=${precomputedApplicationUri}, endpoint=${url})`, {
-					component: LogComponents.discovery + "] [" + this.protocol as any,
-				});
+				
 				const precomputedCertThumbprint = precomputedPreferredEndpoint ? this.calculateThumbprint(precomputedPreferredEndpoint.serverCertificate) : undefined;
 				const precomputedSecurityMode = precomputedPreferredEndpoint ? this.mapSecurityMode(precomputedPreferredEndpoint.securityMode) : undefined;
 				const precomputedSecurityPolicy = precomputedPreferredEndpoint ? this.mapSecurityPolicy(precomputedPreferredEndpoint.securityPolicyUri) : undefined;
@@ -705,6 +677,7 @@ export class OPCUADiscovery extends BaseDiscovery {
 				let newNodeCount = 0;
 
 				try {
+					const identityField: string = (typeof endpoint.metadata?.deviceIdentityField === 'string' && endpoint.metadata.deviceIdentityField.trim()) || 'DeviceUUID';
 					const configuredIdentification = endpoint.connection?.deviceIdentification;
 					const unidentifiedDevices = new Set<string>();
 					const unreadableIdentifierNodeIds = new Set<string>();
@@ -839,20 +812,18 @@ export class OPCUADiscovery extends BaseDiscovery {
 									}
 								}
 
-								// Pre-scan: look for a DeviceUUID variable in this folder to stamp on siblings
+								// Pre-scan: look for a device identity variable in this folder to stamp on siblings.
+								// Uses metadata.deviceIdentityField (default: 'DeviceUUID').
 								const configuredDevice = identifiedDevices?.get(nodeId);
 								if (configuredDevice) visitedDevices.add(nodeId);
 								let folderDeviceUuid: string | undefined = configuredDevice
 									? toDeviceUuid(`${sourceUuid}\0${configuredDevice.identifier}`)
 									: unidentifiedDevices.has(nodeId) ? undefined : inheritedDeviceUuid;
-								// The folder that directly owns the DeviceUUID marker IS the device —
-								// its own browseName (last segment of pathSegments, e.g. "FCU-11A") is
-								// the human-friendly name the device actually reports, as opposed to
-								// the technical endpoint-name+uuid-suffix fallback device.model.ts
-								// otherwise has to construct.
 								let folderDeviceName: string | undefined = configuredDevice?.name ?? (unidentifiedDevices.has(nodeId) ? undefined : inheritedDeviceName);
+								let identityFieldFound = false;
 								for (const ref of identifiedDevices ? [] : refs) {
-									if (ref.browseName?.name === 'DeviceUUID') {
+									if (ref.browseName?.name === identityField) {
+										identityFieldFound = true;
 										folderDeviceUuid = undefined;
 										folderDeviceName = undefined;
 										try {
@@ -864,18 +835,23 @@ export class OPCUADiscovery extends BaseDiscovery {
 												folderDeviceUuid = val.value.value;
 												folderDeviceName = pathSegments[pathSegments.length - 1] || folderDeviceName;
 											} else {
-												this.logger?.warnSync('OPC UA DeviceUUID is missing or unreadable', {
+												this.logger?.warnSync(`OPC UA ${identityField} is missing or unreadable`, {
 													component: LogComponents.discovery, endpointUrl: url, nodeId: ref.nodeId.toString(),
 												});
 											}
 										} catch (error) {
-											this.logger?.warnSync('Failed to read OPC UA DeviceUUID', {
+											this.logger?.warnSync(`Failed to read OPC UA ${identityField}`, {
 												component: LogComponents.discovery, endpointUrl: url, nodeId: ref.nodeId.toString(),
 												error: error instanceof Error ? error.message : String(error),
 											});
 										}
 										break;
 									}
+								}
+								// No device identity applies: name the group after the nearest folder, not an
+								// inherited ancestor, so hierarchical servers keep their equipment level.
+								if (!identityFieldFound && !folderDeviceUuid && !unidentifiedDevices.has(nodeId) && !configuredDevice) {
+									folderDeviceName = pathSegments[pathSegments.length - 1] || undefined;
 								}
 
 								// Bound requests by operation count, not node count. Split only
@@ -900,7 +876,7 @@ export class OPCUADiscovery extends BaseDiscovery {
 									const name = ref.browseName?.name || '';
 									const id = ref.nodeId.toString();
 									return !(depth === 0 && ['Server', 'ServerInfo', 'Types', 'Views', 'Aliases'].includes(name))
-                                        && name !== 'DeviceUUID' && !identifierNodeIds.has(id) && !_cachedIndex?.[id];
+                                        && name !== identityField && !identifierNodeIds.has(id) && !_cachedIndex?.[id];
 								});
 								const attributes = new Map<string, any[]>();
 								const units = new Map<string, string>();
@@ -972,8 +948,7 @@ export class OPCUADiscovery extends BaseDiscovery {
 										continue;
 									}
 
-									// Skip the DeviceUUID node itself — it's metadata, not a device reading
-									if (nodeName === 'DeviceUUID' || identifierNodeIds.has(childNodeId)) {
+									if (nodeName === identityField || identifierNodeIds.has(childNodeId)) {
 										continue;
 									}
 
@@ -1110,6 +1085,8 @@ export class OPCUADiscovery extends BaseDiscovery {
 												browseName: nodeName,
 												metricName,
 												depth,
+												identityField,
+												...(folderDeviceName && { device_name: folderDeviceName }),
 												...(folderDeviceUuid && { device_uuid: folderDeviceUuid }),
 											});
 										} else if (actualNodeClass === 1) {
@@ -1254,15 +1231,10 @@ export class OPCUADiscovery extends BaseDiscovery {
 					} catch { /* non-fatal: cache write failure doesn't block discovery */ }
 				}
 
-				this.logger?.debugSync(`OPC UA recursive tree browsing complete: discovered ${dataPoints.length} nodes`, {
-					component: LogComponents.discovery + "] [" + this.protocol as any,
-					url,
-					dataPointCount: dataPoints.length
-				});
 				
 				// Log sample of discovered nodes for verification
 				if (dataPoints.length > 0) {
-					this.logger?.debugSync(`OPC UA nodes discovered and ready to save`, {
+					this.logger?.debugSync(`OPC UA nodes discovered`, {
 						component: LogComponents.discovery + "] [" + this.protocol as any,
 						endpointUrl: url,
 						totalNodes: dataPoints.length,
@@ -1322,11 +1294,7 @@ export class OPCUADiscovery extends BaseDiscovery {
 						}
 					});
 
-					this.logger?.debugSync(`Discovered OPC-UA endpoint at ${url}`, {
-						component: LogComponents.discovery + "] [" + this.protocol as any,
-						endpoints: endpoints.length,
-						phase: 'discovery'
-					});
+				
 				} else {
 					status.successful = false;
 					status.complete = false;
@@ -1364,7 +1332,7 @@ export class OPCUADiscovery extends BaseDiscovery {
    */
 	async validate(device: DiscoveredDevice, _timeout = 5000): Promise<any> {
 		this.logger?.debugSync('Validating OPC-UA server', {
-			component: LogComponents.discovery + "] [" + this.protocol as any,
+			component: LogComponents.discovery,
 			endpoint: device.connection.endpointUrl,
 			phase: 'validation'
 		});

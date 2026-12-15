@@ -1,5 +1,5 @@
 [workspace]
-members = ["ipc/core", "ipc", "adapters/opcua", "publish/core", "publish", "publish/mqtt"]
+members = ["ipc/core", "ipc", "adapters/opcua", "publish/core", "publish", "publish/mqtt", "anomaly"]
 resolver = "2"
 
 [profile.release]

@@ -155,6 +155,11 @@ export async function configureAnomalyFeed(ctx: AgentInitContext): Promise<void>
 	const { reportIntervalMs } = ctx.configManager!.getIntervalConfig();
 	configureSystemMetrics(ctx.anomalyService, reportIntervalMs);
 
+	ctx.agentLogger?.infoSync('[configureAnomalyFeed] pushing anomaly service to publish pipeline', {
+		component: LogComponents.agent,
+		hasService: !!ctx.anomalyService,
+		hasFeatureInitializer: !!ctx.featureInitializer,
+	});
 	ctx.featureInitializer?.setAnomalyService?.(ctx.anomalyService);
 
 	ctx.agentLogger?.debugSync('Anomaly detection configured for system metrics and endpoints', {

@@ -184,7 +184,7 @@ impl PublishFormatter {
         compression_level: Option<i32>,
     ) -> Result<SerializeResult> {
         tokio::task::spawn_blocking(move || {
-            set_thread_name("publish-legacy");
+            set_thread_name("iot-pub-legacy");
             publish_core::serialize_payload_impl(payload, compress, compression_level.unwrap_or(3))
                 .map(SerializeResult::from)
                 .map_err(core_err)

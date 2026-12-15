@@ -121,14 +121,13 @@ export interface DiscoveryRuleFormData {
 
 export type AssetCriticality = 'low' | 'medium' | 'high' | 'critical'
 
-export interface AssetMetricBinding {
+export interface AssetPointBinding {
   id: number
   asset_id: number
-  device_uuid: string
-  endpoint_uuid: string | null
+  point_uuid: string
+  endpoint_uuid: string
+  device_uuid: string | null
   metric: string
-  created_at?: string
-  updated_at?: string
 }
 
 export interface Asset {
@@ -143,7 +142,7 @@ export interface Asset {
   install_date: number | null
   last_service_date: number | null
   location: string | null
-  metrics: AssetMetricBinding[]
+  point_bindings: AssetPointBinding[]
   created_at?: string
   updated_at?: string
 }
@@ -159,12 +158,6 @@ export interface AssetFormData {
   install_date: number | null
   last_service_date: number | null
   location: string | null
-}
-
-export interface AssetMetricBindingFormData {
-  device_uuid: string
-  endpoint_uuid: string | null
-  metric: string
 }
 
 // ── Preventive maintenance / energy recommendations (Pro-only) ─────────────

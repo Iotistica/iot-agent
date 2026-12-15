@@ -1,4 +1,4 @@
-import { normalizePointName, buildNormalizedPointName } from '../../../src/points/normalize-point-name';
+import { normalizePointName, buildNormalizedPointName } from '../../../src/points/normalize-name';
 
 describe('normalizePointName', () => {
 	it('produces the two worked examples from the plan exactly', () => {
@@ -98,28 +98,32 @@ describe('domain-neutral formatting convergence', () => {
 	});
 });
 
-describe('buildNormalizedPointName (device+point composition)', () => {
-	it('combines device and point names with a single underscore join', () => {
-		expect(buildNormalizedPointName('AHU-Test', 'Zone Temp')).toBe('ahu_test_zone_temp');
+describe('buildNormalizedPointName (source.device.point composition)', () => {
+	it('combines source, device, and point with dot delimiter', () => {
+		expect(buildNormalizedPointName('opcua_sim', 'AHU-Test', 'Zone Temp')).toBe('opcua_sim.ahu_test.zone_temp');
 	});
 
-	it('omits the device prefix only when it is already a complete, redundant leading token in the point name', () => {
-		expect(buildNormalizedPointName('AHU-Test', 'AHU-Test Zone Temp')).toBe('ahu_test_zone_temp');
+	it('omits device segment when not provided — source.point', () => {
+		expect(buildNormalizedPointName('opcua_sim', undefined, 'Zone Temp')).toBe('opcua_sim.zone_temp');
 	});
 
-	it('does not treat a partial/non-token-boundary match as redundant — combines in full', () => {
-		expect(buildNormalizedPointName('AHU-Test', 'AHU Zone Temp')).toBe('ahu_test_ahu_zone_temp');
+	it('omits source segment when not provided — device.point', () => {
+		expect(buildNormalizedPointName(undefined, 'AHU-Test', 'Zone Temp')).toBe('ahu_test.zone_temp');
 	});
 
-	it('a domain-neutral composition example', () => {
-		expect(buildNormalizedPointName('Pump 01', 'Status')).toBe('pump_01_status');
+	it('deduplicates adjacent identical segments', () => {
+		expect(buildNormalizedPointName('ahu_test', 'AHU-Test', 'Zone Temp')).toBe('ahu_test.zone_temp');
 	});
 
-	it('is a no-op combination when no device name is supplied', () => {
-		expect(buildNormalizedPointName(undefined, 'Zone Temp')).toBe('zone_temp');
+	it('a domain-neutral three-segment example', () => {
+		expect(buildNormalizedPointName('modbus_01', 'Pump 01', 'Status')).toBe('modbus_01.pump_01.status');
 	});
 
-	it('returns an empty string when both device and point normalize to empty', () => {
-		expect(buildNormalizedPointName('---', '   ')).toBe('');
+	it('point-only when no source or device is supplied', () => {
+		expect(buildNormalizedPointName(undefined, undefined, 'Zone Temp')).toBe('zone_temp');
+	});
+
+	it('returns an empty string when all parts normalize to empty', () => {
+		expect(buildNormalizedPointName('---', '---', '   ')).toBe('');
 	});
 });

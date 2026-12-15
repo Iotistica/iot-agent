@@ -26,12 +26,13 @@ export const initialized = async (logger?: AgentLogger): Promise<void> => {
 		throw err;
 	}
 
-	// CRITICAL: Check database integrity after migrations
-	// Edge devices: SD card corruption, power loss, flash wear
-	// Fail fast > silent corruption leading to data loss or mysterious errors
+	// Check database integrity after migrations.
+	// quick_check verifies B-tree structure without a full page scan —
+	// sqlite.ts already ran quick_check at open time; this catches post-migration issues.
+	// integrity_check does a full page-by-page scan that takes minutes on large DBs.
 	try {
-		const row = db.prepare('PRAGMA integrity_check').get() as { integrity_check?: string } | undefined;
-		const integrityCheck = row?.integrity_check;
+		const row = db.prepare('PRAGMA quick_check').get() as { quick_check?: string } | undefined;
+		const integrityCheck = row?.quick_check;
 
 		if (integrityCheck !== 'ok') {
 			const errorMessage = `Database corruption detected: ${JSON.stringify(integrityCheck)}. ` +
@@ -59,7 +60,6 @@ export const initialized = async (logger?: AgentLogger): Promise<void> => {
 		logger?.warnSync('Database integrity check failed to run', {
 			component: LogComponents.database,
 			error: err.message,
-			message: 'SQLite may be too old to support integrity_check',
 		});
 	}
 
@@ -82,6 +82,32 @@ export const initialized = async (logger?: AgentLogger): Promise<void> => {
 			component: LogComponents.database,
 			error: err.message,
 			message: 'WAL may grow unbounded - consider periodic manual checkpoints',
+		});
+	}
+
+	// One-time VACUUM after space-reclaiming migrations (drift log trim, state strip).
+	// Guarded by a sentinel row so it only runs once per cleanup round.
+	try {
+		const trimRan = db.prepare(
+			`SELECT 1 FROM schema_migrations WHERE name = '20261206020000_trim_drift_log.js'`
+		).get();
+		const alreadyVacuumed = db.prepare(
+			`SELECT 1 FROM schema_migrations WHERE name = '__vacuumed_after_trim_drift_log__'`
+		).get();
+		if (trimRan && !alreadyVacuumed) {
+			logger?.infoSync('Running one-time VACUUM after drift log trim', {
+				component: LogComponents.database,
+			});
+			db.exec('VACUUM');
+			db.prepare(
+				`INSERT INTO schema_migrations (name, batch, migration_time) VALUES (?, 0, CURRENT_TIMESTAMP)`
+			).run('__vacuumed_after_trim_drift_log__');
+			logger?.infoSync('VACUUM complete', { component: LogComponents.database });
+		}
+	} catch (err: any) {
+		logger?.warnSync('Post-migration VACUUM failed (non-fatal)', {
+			component: LogComponents.database,
+			error: err.message,
 		});
 	}
 

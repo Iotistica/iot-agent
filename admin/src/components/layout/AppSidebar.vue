@@ -19,6 +19,7 @@ import {
   CodeOutlined,
   NodeIndexOutlined,
   ShopOutlined,
+  ToolOutlined,
   GlobalOutlined,
   MenuFoldOutlined,
   MenuUnfoldOutlined,
@@ -104,7 +105,10 @@ function onMenuClick({ key }: { key: string }) {
           Data
         </a-menu-item>
 
-        <!-- Assets hidden for now — route still works, just not linked from the sidebar. -->
+        <a-menu-item key="/assets">
+          <template #icon><ToolOutlined /></template>
+          Assets
+        </a-menu-item>
 
         <a-menu-item key="/discovery-rules">
           <template #icon><RadarChartOutlined /></template>

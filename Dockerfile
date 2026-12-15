@@ -91,8 +91,9 @@ COPY modules/ipc/Cargo.toml /app/modules/ipc/Cargo.toml
 COPY modules/adapters/opcua/Cargo.toml /app/modules/adapters/opcua/Cargo.toml
 COPY modules/publish/Cargo.toml /app/modules/publish/Cargo.toml
 COPY modules/publish/mqtt/Cargo.toml /app/modules/publish/mqtt/Cargo.toml
-RUN mkdir -p /app/modules/ipc/src /app/modules/adapters/opcua/src /app/modules/publish/src /app/modules/publish/mqtt/src && \
-    touch /app/modules/ipc/src/lib.rs /app/modules/adapters/opcua/src/lib.rs /app/modules/publish/src/lib.rs /app/modules/publish/mqtt/src/lib.rs
+COPY modules/anomaly/Cargo.toml /app/modules/anomaly/Cargo.toml
+RUN mkdir -p /app/modules/ipc/src /app/modules/adapters/opcua/src /app/modules/publish/src /app/modules/publish/mqtt/src /app/modules/anomaly/src && \
+    touch /app/modules/ipc/src/lib.rs /app/modules/adapters/opcua/src/lib.rs /app/modules/publish/src/lib.rs /app/modules/publish/mqtt/src/lib.rs /app/modules/anomaly/src/lib.rs
 
 # -- Build ipc addon --
 WORKDIR /app/modules/ipc
@@ -128,6 +129,7 @@ COPY modules/publish/src ./src
 COPY modules/publish/package*.json ./
 RUN --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/app/modules/target \
+    find src -name '*.rs' -exec touch {} + && \
     npm ci && \
     npm run build && \
     test -s publish.node && strip --strip-unneeded publish.node && \
@@ -141,10 +143,24 @@ COPY modules/publish/mqtt/src ./src
 COPY modules/publish/mqtt/package*.json ./
 RUN --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/app/modules/target \
+    find src -name '*.rs' -exec touch {} + && \
     npm ci && \
     npm run build && \
     test -s mqtt-publish.node && strip --strip-unneeded mqtt-publish.node && \
     node -e "require('./mqtt-publish.node')"
+
+# -- Build anomaly addon --
+WORKDIR /app/modules/anomaly
+
+COPY modules/anomaly/Cargo.toml modules/anomaly/build.rs ./
+COPY modules/anomaly/src ./src
+COPY modules/anomaly/package*.json ./
+RUN --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/app/modules/target \
+    npm ci && \
+    npm run build && \
+    test -s anomaly.node && strip --strip-unneeded anomaly.node && \
+    node -e "require('./anomaly.node')"
 
 # ---- Admin panel build stage ----
 FROM node:24-alpine AS admin-builder
@@ -230,6 +246,9 @@ COPY --from=rust-builder --chown=agentuser:agentgroup /app/modules/publish/publi
 
 # Copy MQTT publish engine addon (Rust), with mqtt.js fallback
 COPY --from=rust-builder --chown=agentuser:agentgroup /app/modules/publish/mqtt/mqtt-publish.node ./modules/publish/mqtt/mqtt-publish.node
+
+# Copy anomaly detection engine addon (Rust), with JS fallback
+COPY --from=rust-builder --chown=agentuser:agentgroup /app/modules/anomaly/anomaly.node ./modules/anomaly/anomaly.node
 
 # Copy update scripts and entrypoint
 COPY bin/*.sh /app/bin/

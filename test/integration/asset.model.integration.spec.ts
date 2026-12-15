@@ -132,6 +132,46 @@ describe('AssetModel + AssetMetricModel (integration)', () => {
 	// === Metric bindings ===
 
 	describe('AssetMetricModel', () => {
+		it('upgrades an existing database without changing legacy metric bindings', () => {
+			const { DatabaseSync: SqliteDatabase } = require('node:sqlite');
+			const { migration } = require('../../src/db/migrations/20261211010000_asset_point_bindings');
+			const oldDb: DatabaseSync = new SqliteDatabase(':memory:');
+			try {
+				oldDb.exec(`PRAGMA foreign_keys = ON;
+					CREATE TABLE assets (id INTEGER PRIMARY KEY);
+					CREATE TABLE point_identity (point_uuid TEXT PRIMARY KEY, endpoint_uuid TEXT, UNIQUE(point_uuid, endpoint_uuid));
+					CREATE TABLE asset_metrics (asset_id INTEGER, device_uuid TEXT, metric TEXT);
+					INSERT INTO assets VALUES (1);
+					INSERT INTO asset_metrics VALUES (1, 'legacy-device', 'temperature');`);
+				migration.up(oldDb);
+				migration.up(oldDb);
+				expect(oldDb.prepare('SELECT * FROM asset_metrics').get())
+					.toEqual(expect.objectContaining({ device_uuid: 'legacy-device', metric: 'temperature' }));
+				expect(oldDb.prepare('SELECT count(*) AS n FROM asset_point_bindings').get()?.n).toBe(0);
+			} finally {
+				oldDb.close();
+			}
+		});
+
+		it('persists verified point bindings separately from legacy metrics', () => {
+			const db: DatabaseSync = require('../../src/db/sqlite').getDatabase();
+			db.prepare('INSERT INTO point_identity (point_uuid, endpoint_uuid, protocol) VALUES (?, ?, ?)')
+				.run('asset-test-point', 'asset-test-source', 'opcua');
+			const asset = AssetModel.create({
+				name: 'Point-bound motor', asset_type: null, criticality: 'medium', manufacturer: null, model: null,
+				rated_life_hours: null, rated_cycles: null, install_date: null, last_service_date: null, location: null,
+			});
+			const point = { asset_id: asset.id!, point_uuid: 'asset-test-point', endpoint_uuid: 'asset-test-source',
+				device_uuid: 'asset-test-device', metric: 'temperature' };
+			AssetMetricModel.createPoint(point);
+			expect(AssetMetricModel.listPointsByAssetId(asset.id!)).toEqual([expect.objectContaining(point)]);
+			expect(AssetMetricModel.listByAssetId(asset.id!)).toEqual([]);
+			expect(() => AssetMetricModel.createPoint(point)).toThrow();
+			const binding = AssetMetricModel.listPointsByAssetId(asset.id!)[0];
+			expect(AssetMetricModel.deletePoint(asset.id!, binding.id)).toBe(true);
+			expect(AssetMetricModel.listPointsByAssetId(asset.id!)).toEqual([]);
+		});
+
 		it('binds a device/endpoint metric to an asset', () => {
 			const asset = AssetModel.create({
 				name: 'Compressor Unit D',

@@ -58,7 +58,7 @@ const columns = computed<TableColumnType<PointRow>[]>(() => [
   ...(props.showSource ? [{ title: 'Protocol', key: 'protocol', width: 105 }] : []),
   ...(props.showSource ? [{ title: 'Source', key: 'source', width: 150, sorter: (a: PointRow, b: PointRow) => a.sourceName.localeCompare(b.sourceName) }] : []),
   { title: 'Point', key: 'name', dataIndex: 'name', width: 150, sorter: (a, b) => a.name.localeCompare(b.name) },
-  { title: 'Protocol address', key: 'address', width: 200, ellipsis: true },
+  { title: 'Address', key: 'address', width: 200, ellipsis: true },
   { title: 'Address Status', key: 'canonical', width: 130 },
   { title: 'Identity', key: 'identity', width: 120 },
 ])

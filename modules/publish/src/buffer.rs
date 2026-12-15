@@ -11,7 +11,18 @@ const ID_DELETE_CHUNK_SIZE: usize = 500;
 const TTL_CACHE_MS: u128 = 10_000;
 const PASSIVE_CHECKPOINT_INTERVAL_MS: u128 = 60_000;
 
-const SCHEMA_DDL: &str = r#"
+const CURRENT_SCHEMA_VERSION: i32 = 2;
+
+struct Migration {
+    version: i32,
+    sql: &'static str,
+}
+
+const MIGRATIONS: &[Migration] = &[
+    // v1: initial schema — tables, metadata seed, indexes
+    Migration {
+        version: 1,
+        sql: r#"
 CREATE TABLE IF NOT EXISTS message_buffer (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     endpoint_name  VARCHAR(255) NOT NULL,
@@ -58,7 +69,70 @@ CREATE INDEX IF NOT EXISTS message_buffer_created_at_index ON message_buffer (cr
 CREATE INDEX IF NOT EXISTS message_buffer_endpoint_name_created_at_index ON message_buffer (endpoint_name, created_at);
 CREATE INDEX IF NOT EXISTS message_buffer_is_critical_index ON message_buffer (is_critical);
 CREATE INDEX IF NOT EXISTS message_buffer_msg_id_index ON message_buffer (msg_id);
-"#;
+"#,
+    },
+    // v2: add destination_id column for per-destination buffer partitioning
+    Migration {
+        version: 2,
+        sql: r#"
+ALTER TABLE message_buffer ADD COLUMN destination_id INTEGER;
+CREATE INDEX IF NOT EXISTS idx_message_buffer_destination_id ON message_buffer (destination_id);
+CREATE INDEX IF NOT EXISTS idx_message_buffer_dest_status ON message_buffer (destination_id, status, next_retry_at, created_at);
+UPDATE message_buffer SET destination_id = CAST(REPLACE(endpoint_name, 'ext-dest-', '') AS INTEGER) WHERE endpoint_name LIKE 'ext-dest-%';
+"#,
+    },
+];
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
+    conn.query_row(
+        &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = '{column}'"),
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+        > 0
+}
+
+fn run_migrations(conn: &Connection) -> std::result::Result<(), String> {
+    let mut current_version: i32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap_or(0);
+
+    // Detect databases created before the migration system: tables exist but user_version is 0.
+    // Stamp them at v1 so v1 DDL (all IF NOT EXISTS) is a harmless no-op and v2+ runs normally.
+    if current_version == 0 {
+        let table_exists: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='message_buffer'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            > 0;
+
+        if table_exists {
+            // Pre-migration DB. If destination_id already exists (from ad-hoc migration), stamp v2.
+            current_version = if has_column(conn, "message_buffer", "destination_id") { 2 } else { 1 };
+            conn.execute_batch(&format!("PRAGMA user_version = {current_version}"))
+                .map_err(|e| format!("Failed to stamp existing DB at v{current_version}: {e}"))?;
+        }
+    }
+
+    if current_version >= CURRENT_SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    for migration in MIGRATIONS {
+        if migration.version > current_version {
+            conn.execute_batch(migration.sql)
+                .map_err(|e| format!("Migration v{} failed: {e}", migration.version))?;
+            conn.execute_batch(&format!("PRAGMA user_version = {}", migration.version))
+                .map_err(|e| format!("Failed to set user_version to {}: {e}", migration.version))?;
+        }
+    }
+
+    Ok(())
+}
 
 // ── Serde types for JSON exchange with Node.js ──────────────────────────────
 
@@ -71,6 +145,8 @@ struct EnqueueInput {
     msg_id: Option<String>,
     is_critical: Option<i32>,
     payload_bytes: i64,
+    destination_id: Option<i32>,
+    ttl_hours: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -78,6 +154,10 @@ struct DequeueScope {
     exact: Option<String>,
     #[serde(rename = "excludePrefix")]
     exclude_prefix: Option<String>,
+    #[serde(rename = "destinationId")]
+    destination_id: Option<i32>,
+    #[serde(rename = "iotisticaOnly")]
+    iotistica_only: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -99,6 +179,7 @@ struct BufferRecord {
     last_error: Option<String>,
     created_at: String,
     expires_at: String,
+    destination_id: Option<i32>,
 }
 
 #[derive(Serialize)]
@@ -154,14 +235,16 @@ impl NativeBufferStore {
         let conn = Connection::open(&database_path)
             .map_err(|e| Error::from_reason(format!("Failed to open buffer DB: {e}")))?;
 
-        conn.execute_batch(&format!(
+        conn.execute_batch(
             "PRAGMA busy_timeout = 15000;\
              PRAGMA journal_mode = WAL;\
              PRAGMA synchronous = NORMAL;\
-             PRAGMA foreign_keys = ON;\
-             {SCHEMA_DDL}"
-        ))
-        .map_err(|e| Error::from_reason(format!("Buffer DB init failed: {e}")))?;
+             PRAGMA foreign_keys = ON;",
+        )
+        .map_err(|e| Error::from_reason(format!("Buffer DB pragmas failed: {e}")))?;
+
+        run_migrations(&conn)
+            .map_err(|e| Error::from_reason(format!("Buffer DB migration failed: {e}")))?;
 
         // Integrity check
         let ok: String = conn
@@ -249,6 +332,8 @@ impl NativeBufferStore {
                 .as_ref()
                 .and_then(|s| s.exclude_prefix.as_deref())
                 .map(|p| format!("{p}%"));
+            let scope_dest_id = scope.as_ref().and_then(|s| s.destination_id);
+            let scope_iotistica = scope.as_ref().and_then(|s| s.iotistica_only).unwrap_or(false);
 
             let tx = guard.conn.transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| Error::from_reason(format!("BEGIN: {e}")))?;
@@ -260,6 +345,8 @@ impl NativeBufferStore {
                 max_retries,
                 scope_exact,
                 scope_exclude.as_deref(),
+                scope_dest_id,
+                scope_iotistica,
                 limit,
             )?;
 
@@ -444,7 +531,7 @@ impl NativeBufferStore {
                 .query_row(
                     &format!(
                         "SELECT COUNT(*) AS c, COALESCE(SUM(payload_bytes),0) AS b \
-                         FROM {TABLE} WHERE endpoint_name LIKE 'ext-dest-%'"
+                         FROM {TABLE} WHERE destination_id IS NOT NULL"
                     ),
                     [],
                     |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
@@ -519,6 +606,50 @@ impl NativeBufferStore {
     }
 
     #[napi]
+    pub async fn delete_by_destination(&self, destination_id: i32) -> Result<u32> {
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = inner.lock().map_err(|e| Error::from_reason(e.to_string()))?;
+            let deleted = guard
+                .conn
+                .execute(
+                    &format!("DELETE FROM {TABLE} WHERE destination_id = ?1"),
+                    params![destination_id],
+                )
+                .map_err(|e| Error::from_reason(format!("delete_by_destination: {e}")))?;
+            if deleted > 0 {
+                increment_metric(&guard.conn, "total_dropped", deleted as i64)?;
+                checkpoint_if_due(&mut guard);
+            }
+            Ok(deleted as u32)
+        })
+        .await
+        .map_err(|e| Error::from_reason(format!("Task panicked: {e}")))?
+    }
+
+    #[napi]
+    pub async fn get_stats_by_destination(&self, destination_id: i32) -> Result<String> {
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || {
+            let guard = inner.lock().map_err(|e| Error::from_reason(e.to_string()))?;
+            let (count, bytes) = guard
+                .conn
+                .query_row(
+                    &format!(
+                        "SELECT COUNT(*), COALESCE(SUM(payload_bytes),0) FROM {TABLE} WHERE destination_id = ?1"
+                    ),
+                    params![destination_id],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .map_err(|e| Error::from_reason(format!("stats_by_destination: {e}")))?;
+            serde_json::to_string(&QueueStats { count, bytes })
+                .map_err(|e| Error::from_reason(format!("JSON: {e}")))
+        })
+        .await
+        .map_err(|e| Error::from_reason(format!("Task panicked: {e}")))?
+    }
+
+    #[napi]
     pub async fn wal_checkpoint(&self) -> Result<()> {
         let inner = self.inner.clone();
         tokio::task::spawn_blocking(move || {
@@ -570,7 +701,7 @@ fn insert_record(
     lock_id: Option<&str>,
     locked_at_iso: Option<&str>,
 ) -> Result<i64> {
-    let ttl_hours = get_ttl_hours(inner);
+    let ttl_hours = input.ttl_hours.unwrap_or_else(|| get_ttl_hours(inner));
     let payload_bytes = if input.payload_bytes > 0 {
         input.payload_bytes
     } else {
@@ -589,7 +720,7 @@ fn insert_record(
             &format!(
                 "INSERT INTO {TABLE} (endpoint_name, topic, qos, payload, msg_id, is_critical, \
                  status, lock_id, locked_at, payload_bytes, retry_count, next_retry_at, \
-                 created_at, expires_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,NULL,?11,?12)"
+                 created_at, expires_at, destination_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,NULL,?11,?12,?13)"
             ),
             params![
                 input.endpoint_name,
@@ -604,6 +735,7 @@ fn insert_record(
                 payload_bytes,
                 created_at,
                 expires_at,
+                input.destination_id,
             ],
         )
         .map_err(|e| Error::from_reason(format!("INSERT: {e}")))?;
@@ -626,6 +758,8 @@ fn select_candidate_ids(
     max_retries: Option<u32>,
     scope_exact: Option<&str>,
     scope_exclude_pattern: Option<&str>,
+    scope_destination_id: Option<i32>,
+    scope_iotistica_only: bool,
     limit: u32,
 ) -> Result<Vec<i64>> {
     let sql = format!(
@@ -636,15 +770,18 @@ fn select_candidate_ids(
          AND expires_at > ?2 \
          AND (?4 IS NULL OR endpoint_name = ?4) \
          AND (?5 IS NULL OR endpoint_name NOT LIKE ?5) \
-         ORDER BY created_at ASC LIMIT ?6"
+         AND (?6 IS NULL OR destination_id = ?6) \
+         AND (?7 = 0 OR destination_id IS NULL) \
+         ORDER BY created_at ASC LIMIT ?8"
     );
     let max_r: Option<i64> = max_retries.map(|v| v as i64);
+    let iotistica_flag: i32 = if scope_iotistica_only { 1 } else { 0 };
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|e| Error::from_reason(format!("prepare candidates: {e}")))?;
     let rows = stmt
         .query_map(
-            params![lock_cutoff, now, max_r, scope_exact, scope_exclude_pattern, limit],
+            params![lock_cutoff, now, max_r, scope_exact, scope_exclude_pattern, scope_destination_id, iotistica_flag, limit],
             |r| r.get::<_, i64>(0),
         )
         .map_err(|e| Error::from_reason(format!("query candidates: {e}")))?;
@@ -674,6 +811,7 @@ fn map_record_row(row: &rusqlite::Row) -> rusqlite::Result<BufferRecord> {
         last_error: row.get("last_error")?,
         created_at: row.get("created_at")?,
         expires_at: row.get("expires_at")?,
+        destination_id: row.get("destination_id")?,
     })
 }
 

@@ -2,6 +2,7 @@ import { normalizeUnitName, deriveProvenance } from './normalize-unit-name.js';
 import type { Logger, UnitValue } from './types.js';
 import { getUnitCatalog } from './catalog.js';
 import { normalizeSourceSystem } from './source-system.js';
+import { convertUnit } from './convert-unit.js';
 
 interface ProtocolMessage extends Record<string, unknown> {
 	readings?: ProtocolMessage[];
@@ -9,9 +10,9 @@ interface ProtocolMessage extends Record<string, unknown> {
 
 /**
  * Creates the unit-normalization stage for PublishManager's liveDataInterceptor
- * hook. Only does name normalization (no conversion — see plan decision #2:
- * live traffic doesn't auto-convert, there's no "preferred unit" config
- * surface yet). Mirrors the exact dual-shape handling AnomalyEnricher.enrich()
+ * hook. Does name normalization (alias → canonical) and, when global
+ * conversion rules are configured (Settings > Units), applies numeric
+ * conversion (e.g. celsius → fahrenheit). Mirrors the exact dual-shape handling AnomalyEnricher.enrich()
  * already uses: a message with `.readings: [...]` (wrapper) vs. a flat
  * single-reading object, mutated in place.
  */
@@ -66,14 +67,27 @@ function normalizeReadingInPlace(reading: ProtocolMessage, protocolHint?: string
 	const unitValue: UnitValue = {
 		rawValue,
 		rawUnit,
-		value: rawValue, // name normalization never touches the value
+		value: rawValue,
 		unit: result.normalized ? result.unit : rawUnit,
 		quantity: result.quantity,
 		normalized: result.normalized,
-		converted: false, // always false today — no live conversion, decision #2
+		converted: false,
 		provenance: deriveProvenance(result),
 	};
 
-	reading.unit = unitValue.unit; // deliberate normalization, not a compat shim — see plan decision #8 / consumer audit
+	const catalog = getUnitCatalog();
+	const conversionTarget = catalog.getConversionTarget(unitValue.unit, sourceSystem ?? undefined);
+	if (conversionTarget) {
+		const conv = convertUnit(rawValue, unitValue.unit, conversionTarget);
+		if (conv.converted) {
+			unitValue.value = conv.value;
+			unitValue.unit = conversionTarget;
+			unitValue.converted = true;
+			unitValue.conversionRule = conv.conversionRule;
+			reading.value = conv.value;
+		}
+	}
+
+	reading.unit = unitValue.unit;
 	reading.unitValue = unitValue;
 }

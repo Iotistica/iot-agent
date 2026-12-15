@@ -27,6 +27,10 @@ export const licenseApi = {
     return client.post<LicenseStatus>('/v1/license/trial').then(r => r.data)
   },
 
+  resetTrial(): Promise<LicenseStatus> {
+    return client.post<LicenseStatus>('/v1/license/trial/reset').then(r => r.data)
+  },
+
   activatePaid(licenseKey: string): Promise<LicenseStatus> {
     return client.post<LicenseStatus>('/v1/license/activate', { licenseKey }).then(r => r.data)
   },

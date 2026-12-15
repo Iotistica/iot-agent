@@ -27,6 +27,7 @@ export interface UnitValue {
 	quantity?: string;
 	normalized: boolean;
 	converted: boolean;
+	conversionRule?: ConversionRuleInfo;
 	provenance: UnitProvenance;
 }
 

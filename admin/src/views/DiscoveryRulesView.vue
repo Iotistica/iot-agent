@@ -122,7 +122,7 @@ function resultSummary(rule: DiscoveryRule): string {
   if (r.error) return `Error: ${r.error.slice(0, 40)}`
   if (r.mode === 'cached') return `${r.found} sources${pts} (cached)`
   if (r.mode === 'delta' && r.new_nodes) return `${r.found} sources${pts} (+${fmtCount(r.new_nodes)} new)`
-  return `${r.found} ${r.found === 1 ? 'source' : 'sources'}${pts}`
+  return `${r.found} ${r.found === 1 ? 'connection' : 'connections'}${pts}`
 }
 
 // silent=true (used by the background auto-refresh poll) skips toggling

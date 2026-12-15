@@ -1,17 +1,8 @@
-// Covers catalog.resolve()'s actual device+point combining behavior
-// (buildNormalizedPointName(), src/points/normalize-point-name.ts) —
-// the current "v3" rules (CURRENT_POINT_NAME_RULES_VERSION in types.ts).
-//
-// This file previously asserted a "v2" design (stripDeviceNamePrefix(), a
-// function that no longer exists) where a redundant device-name prefix was
-// stripped OUT of the point name entirely — e.g. BACnet's "AHU-1.RF-Run"
-// (device "AHU-1") normalizing to bare "rf_run". The shipped v3 code does
-// not do this: it COMBINES device + point (device_point), only omitting the
-// device prefix when it's already a complete, redundant leading token in
-// the point's own raw text. Combined names (e.g. "ahu_1_rf_run") are what
-// every live protocol adapter and the Analytics UI are built around today
-// — rewritten to match, per explicit confirmation (2026-10-03) rather than
-// resurrecting device-prefix stripping.
+// Covers catalog.resolve()'s source.device.point combining behavior
+// (buildNormalizedPointName(), src/points/normalize-name.ts) —
+// the current "v6" rules (CURRENT_POINT_NAME_RULES_VERSION in types.ts).
+// Dot-delimited format: source.device.point (3 segments) or source.point
+// (2 segments) or bare point (1 segment). Underscores within segments.
 jest.mock('../../../src/db/models/index', () => {
 	let rows: any[] = [];
 	return {
@@ -36,8 +27,40 @@ beforeEach(() => {
 	resetPointNameCatalogForTests();
 });
 
-describe('catalog.resolve() device+point combination (v3)', () => {
-	it('combines device and point names, deduping only on a complete redundant prefix (BACnet convention)', () => {
+describe('catalog.resolve() source.device.point combination (v6)', () => {
+	it('produces source.device.point with all three segments', () => {
+		const catalog = getPointNameCatalog();
+		catalog.init();
+
+		const identity = catalog.resolve({
+			sourceSystem: 'bacnet',
+			endpointName: 'ep-1',
+			deviceKey: '',
+			rawName: 'RF-Run',
+			rawSourceName: 'bacnet-conn-1',
+			rawDeviceName: 'AHU-1',
+		});
+
+		expect(identity.normalizedName).toBe('bacnet_conn_1.ahu_1.rf_run');
+		expect(identity.rawName).toBe('RF-Run');
+	});
+
+	it('produces source.point when no device name is supplied', () => {
+		const catalog = getPointNameCatalog();
+		catalog.init();
+
+		const identity = catalog.resolve({
+			sourceSystem: 'modbus',
+			endpointName: 'ep-1',
+			deviceKey: '',
+			rawName: 'Status',
+			rawSourceName: 'modbus-01',
+		});
+
+		expect(identity.normalizedName).toBe('modbus_01.status');
+	});
+
+	it('produces device.point when only device (no source) is provided', () => {
 		const catalog = getPointNameCatalog();
 		catalog.init();
 
@@ -49,28 +72,7 @@ describe('catalog.resolve() device+point combination (v3)', () => {
 			rawDeviceName: 'AHU-1',
 		});
 
-		// The point's own raw text already starts with "AHU-1" (normalized:
-		// "ahu_1_") — the complete device prefix is a redundant leading
-		// token, so it isn't duplicated, but it's still present once.
-		expect(identity.normalizedName).toBe('ahu_1_rf_run');
-		expect(identity.rawName).toBe('AHU-1.RF-Run'); // always verbatim, regardless of normalizedName
-	});
-
-	it('combines device and point names for a domain-neutral example with no shared prefix at all', () => {
-		const catalog = getPointNameCatalog();
-		catalog.init();
-
-		const identity = catalog.resolve({
-			sourceSystem: 'modbus',
-			endpointName: 'ep-1',
-			deviceKey: '',
-			rawName: 'Status',
-			rawDeviceName: 'Pump 01',
-		});
-
-		// No false-positive stripping: the point's raw text doesn't contain
-		// the device name at all, so device+point are simply combined.
-		expect(identity.normalizedName).toBe('pump_01_status');
+		expect(identity.normalizedName).toBe('ahu_1.ahu_1_rf_run');
 	});
 
 	it('provisionalPointId is derived from the full rawName, independent of how normalizedName was combined', () => {
@@ -82,6 +84,7 @@ describe('catalog.resolve() device+point combination (v3)', () => {
 			endpointName: 'ep-1',
 			deviceKey: '',
 			rawName: 'AHU-1.RF-Run',
+			rawSourceName: 'bacnet-conn-1',
 			rawDeviceName: 'AHU-1',
 		});
 
@@ -90,7 +93,7 @@ describe('catalog.resolve() device+point combination (v3)', () => {
 		);
 	});
 
-	it('is a no-op combination when no device name is supplied (e.g. OPC-UA readings that do not pass rawDeviceName)', () => {
+	it('bare point name when neither source nor device is supplied', () => {
 		const catalog = getPointNameCatalog();
 		catalog.init();
 
@@ -104,14 +107,10 @@ describe('catalog.resolve() device+point combination (v3)', () => {
 		expect(identity.normalizedName).toBe('cc_valve');
 	});
 
-	it('two different devices (distinct deviceKey) never collide even when they produce the identical normalizedName — collision tracking is scoped per (endpoint, deviceKey)', () => {
+	it('two different devices (distinct deviceKey) never collide — collision tracking is scoped per (endpoint, deviceKey)', () => {
 		const catalog = getPointNameCatalog();
 		catalog.init();
 
-		// Same bare point name, no rawDeviceName on either side, so both
-		// normalize identically — but deviceKey differs, which is its own
-		// axis of uniqueness (baseKey/collision tracking is scoped by
-		// endpoint+deviceKey+base, not a single flat namespace).
 		const a = catalog.resolve({ sourceSystem: 'opcua', endpointName: 'ep-1', deviceKey: 'pump-a', rawName: 'status' });
 		const b = catalog.resolve({ sourceSystem: 'opcua', endpointName: 'ep-1', deviceKey: 'pump-b', rawName: 'status' });
 
@@ -122,7 +121,7 @@ describe('catalog.resolve() device+point combination (v3)', () => {
 		expect(b.provenance.collisionSuffix).toBeUndefined();
 	});
 
-	it('always combines device+point when the device name is not already a redundant prefix, even for an unrelated-looking raw name', () => {
+	it('deduplicates adjacent identical segments (e.g. source name == device name)', () => {
 		const catalog = getPointNameCatalog();
 		catalog.init();
 
@@ -131,19 +130,14 @@ describe('catalog.resolve() device+point combination (v3)', () => {
 			endpointName: 'ep-1',
 			deviceKey: '',
 			rawName: 'Emergency-Test-Ok',
+			rawSourceName: 'AHU-1',
 			rawDeviceName: 'AHU-1',
 		});
 
-		expect(identity.normalizedName).toBe('ahu_1_emergency_test_ok');
+		expect(identity.normalizedName).toBe('ahu_1.emergency_test_ok');
 	});
 
-	it('catalog still produces doubled-up names when given a UUID-suffixed rawDeviceName directly — but OPC-UA/BACnet adapters now set normalizationDeviceName to the pre-enrichment name, so this input no longer occurs in practice', () => {
-		// The enrichment pipeline (AdapterManager.enrichWithEndpointUuid)
-		// appends a UUID suffix to deviceName, but adapters now set
-		// normalizationDeviceName to the clean pre-enrichment name. The
-		// interceptor reads normalizationDeviceName first, so the catalog
-		// never sees the UUID-suffixed device name. This test documents
-		// what the catalog WOULD produce if given the suffixed name directly.
+	it('source.device.point with UUID-suffixed device name (edge case — in practice interceptor filters this)', () => {
 		const catalog = getPointNameCatalog();
 		catalog.init();
 
@@ -152,10 +146,11 @@ describe('catalog.resolve() device+point combination (v3)', () => {
 			endpointName: 'ep-1',
 			deviceKey: '',
 			rawName: 'vav_f7_a_zone_temp',
+			rawSourceName: 'bacnet-conn-1',
 			rawDeviceName: 'vav_f7_a_2041-d0f6e547',
 		});
 
-		expect(zoneTemp.normalizedName).toBe('vav_f7_a_2041_d0f6e547_vav_f7_a_zone_temp');
-		expect(zoneTemp.rawName).toBe('vav_f7_a_zone_temp'); // still the true verbatim raw value
+		expect(zoneTemp.normalizedName).toBe('bacnet_conn_1.vav_f7_a_2041_d0f6e547.vav_f7_a_zone_temp');
+		expect(zoneTemp.rawName).toBe('vav_f7_a_zone_temp');
 	});
 });

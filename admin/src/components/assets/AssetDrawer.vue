@@ -3,9 +3,10 @@ import { ref, watch, onMounted } from 'vue'
 import { message, Modal } from 'ant-design-vue'
 import { PlusOutlined, DeleteOutlined } from '@ant-design/icons-vue'
 import type { FormInstance } from 'ant-design-vue'
-import type { Asset, AssetFormData, AssetMetricBinding, Endpoint } from '@/types'
+import type { Asset, AssetFormData, AssetPointBinding } from '@/types'
 import { assetsApi } from '@/api/assets'
-import { sourcesApi } from '@/api/sources'
+import { equipmentTypesApi, type EquipmentType } from '@/api/equipment-types'
+import PointPickerModal from '@/components/PointPickerModal.vue'
 
 const CRITICALITY_OPTIONS = [
   { value: 'low', label: 'Low' },
@@ -26,6 +27,17 @@ const emit = defineEmits<{
 
 const formRef = ref<FormInstance>()
 const saving = ref(false)
+const equipmentTypes = ref<EquipmentType[]>([])
+
+async function loadEquipmentTypes() {
+  try {
+    equipmentTypes.value = await equipmentTypesApi.getAll()
+  } catch {
+    // non-fatal
+  }
+}
+
+onMounted(loadEquipmentTypes)
 
 const blankForm = (): AssetFormData => ({
   name: '',
@@ -48,9 +60,10 @@ const installDateStr = ref<string | undefined>(undefined)
 const lastServiceDateStr = ref<string | undefined>(undefined)
 
 watch(
-  () => props.open,
-  (open) => {
+  [() => props.open, () => props.editing],
+  ([open]) => {
     if (!open) return
+    loadEquipmentTypes()
     if (props.editing) {
       form.value = {
         name: props.editing.name,
@@ -66,12 +79,12 @@ watch(
       }
       installDateStr.value = props.editing.install_date != null ? String(props.editing.install_date) : undefined
       lastServiceDateStr.value = props.editing.last_service_date != null ? String(props.editing.last_service_date) : undefined
-      metrics.value = [...props.editing.metrics]
+      pointBindings.value = [...(props.editing.point_bindings ?? [])]
     } else {
       form.value = blankForm()
       installDateStr.value = undefined
       lastServiceDateStr.value = undefined
-      metrics.value = []
+      pointBindings.value = []
     }
   },
 )
@@ -88,6 +101,7 @@ async function submit() {
     if (props.editing) {
       await assetsApi.update(props.editing.uuid, payload)
       message.success('Asset updated')
+      emit('update:open', false)
       emit('saved')
     } else {
       await assetsApi.create(payload)
@@ -107,67 +121,41 @@ function close() {
   emit('update:open', false)
 }
 
-// ── Metric bindings (only meaningful once the asset exists) ─────────────────
-// Tracked locally rather than read off props.editing.metrics directly: the
-// `editing` prop is a snapshot handed down when the row's Edit button was
-// clicked, and doesn't refresh mid-drawer just because a `saved` event told
-// the parent list to reload — so add/remove here update this copy in place.
-const endpoints = ref<Endpoint[]>([])
-const metrics = ref<AssetMetricBinding[]>([])
-const bindingDeviceUuid = ref<string | undefined>(undefined)
-const bindingMetric = ref('')
+// ── Point bindings (only meaningful once the asset exists) ──────────────────
+const pointBindings = ref<AssetPointBinding[]>([])
+const pointPickerOpen = ref(false)
 const addingBinding = ref(false)
 
-async function loadEndpoints() {
-  try {
-    endpoints.value = await sourcesApi.getAll()
-  } catch {
-    // non-fatal — the picker just falls back to empty
-  }
-}
-
-function endpointName(uuid: string): string {
-  return endpoints.value.find((e) => e.uuid === uuid)?.name ?? uuid
-}
-
-async function addBinding() {
-  if (!props.editing || !bindingDeviceUuid.value || !bindingMetric.value.trim()) return
+async function onPointsConfirmed(keys: string[]) {
+  if (!props.editing || !keys.length) return
   addingBinding.value = true
   try {
-    const binding = await assetsApi.addMetric(props.editing.uuid, {
-      device_uuid: bindingDeviceUuid.value,
-      endpoint_uuid: null,
-      metric: bindingMetric.value.trim(),
-    })
-    metrics.value.push(binding)
-    bindingDeviceUuid.value = undefined
-    bindingMetric.value = ''
-    message.success('Metric bound')
+    const bindings = await assetsApi.addPointBindings(props.editing.uuid, keys)
+    pointBindings.value = bindings
+    message.success(`${keys.length} point(s) bound`)
     emit('saved')
   } catch (err: unknown) {
     const e = err as { message?: string }
-    message.error(e?.message ?? 'Failed to bind metric')
+    message.error(e?.message ?? 'Failed to bind points')
   } finally {
     addingBinding.value = false
   }
 }
 
-function removeBinding(binding: AssetMetricBinding) {
+function removePointBinding(binding: AssetPointBinding) {
   if (!props.editing) return
   Modal.confirm({
     title: `Remove "${binding.metric}"?`,
     okType: 'danger',
     okText: 'Remove',
     async onOk() {
-      await assetsApi.removeMetric(props.editing!.uuid, binding.id)
-      metrics.value = metrics.value.filter((m) => m.id !== binding.id)
+      await assetsApi.removePoint(props.editing!.uuid, binding.id)
+      pointBindings.value = pointBindings.value.filter((point) => point.id !== binding.id)
       message.success('Removed')
       emit('saved')
     },
   })
 }
-
-onMounted(loadEndpoints)
 </script>
 
 <template>
@@ -185,7 +173,9 @@ onMounted(loadEndpoints)
       <a-row :gutter="16">
         <a-col :span="12">
           <a-form-item label="Equipment Type" name="asset_type">
-            <a-input v-model:value="form.asset_type" placeholder="e.g. compressor" />
+            <a-select v-model:value="form.asset_type" placeholder="Select type" allow-clear show-search :filter-option="(input: string, option: any) => option.label.toLowerCase().includes(input.toLowerCase())">
+              <a-select-option v-for="et in equipmentTypes" :key="et.id" :value="et.name" :label="et.name">{{ et.name }}</a-select-option>
+            </a-select>
           </a-form-item>
         </a-col>
         <a-col :span="12">
@@ -249,47 +239,39 @@ onMounted(loadEndpoints)
       </a-form-item>
     </a-form>
 
-    <!-- ── Metric bindings ─────────────────────────────────────────────── -->
-    <a-divider orientation="left" style="font-size: 13px; color: var(--text-tertiary)">Metrics</a-divider>
+    <!-- ── Point bindings ─────────────────────────────────────────────── -->
+    <a-divider orientation="left" style="font-size: 13px; color: var(--text-tertiary)">Points</a-divider>
 
     <template v-if="!editing">
-      <span style="color: var(--text-tertiary); font-size: 13px">Save the asset first, then bind the metrics that describe its condition.</span>
+      <span style="color: var(--text-tertiary); font-size: 13px">Save the asset first, then bind points that describe its condition.</span>
     </template>
     <template v-else>
-      <a-list :data-source="metrics" size="small" style="margin-bottom: 12px">
+      <a-list :data-source="pointBindings" size="small" style="margin-bottom: 12px">
         <template #renderItem="{ item }">
           <a-list-item>
-            <span style="font-size: 13px">
-              {{ item.metric }}
-              <span style="color: var(--text-tertiary)"> — {{ endpointName(item.device_uuid) }}</span>
-            </span>
+            <span style="font-size: 13px">{{ item.metric }}</span>
             <template #actions>
-              <a-button size="small" danger @click="removeBinding(item)">
+              <a-button size="small" danger @click="removePointBinding(item)">
                 <template #icon><DeleteOutlined /></template>
               </a-button>
             </template>
           </a-list-item>
         </template>
         <template #emptyText>
-          <span style="font-size: 12px; color: var(--text-muted)">No metrics bound yet.</span>
+          <span style="font-size: 12px; color: var(--text-muted)">No points bound yet.</span>
         </template>
       </a-list>
 
-      <a-space style="width: 100%" :size="8">
-        <a-select
-          v-model:value="bindingDeviceUuid"
-          placeholder="Device"
-          style="width: 180px"
-          show-search
-          :filter-option="(input: string, option: any) => option.label.toLowerCase().includes(input.toLowerCase())"
-          :options="endpoints.map((e) => ({ value: e.uuid, label: e.name }))"
-        />
-        <a-input v-model:value="bindingMetric" placeholder="Metric name, e.g. vibration_rms" style="width: 200px" />
-        <a-button :loading="addingBinding" @click="addBinding">
-          <template #icon><PlusOutlined /></template>
-          Bind
-        </a-button>
-      </a-space>
+      <a-button :loading="addingBinding" @click="pointPickerOpen = true">
+        <template #icon><PlusOutlined /></template>
+        Bind Points
+      </a-button>
+      <PointPickerModal
+        :open="pointPickerOpen"
+        mode="multi"
+        @update:open="pointPickerOpen = $event"
+        @confirm="onPointsConfirmed"
+      />
     </template>
 
     <template #footer>

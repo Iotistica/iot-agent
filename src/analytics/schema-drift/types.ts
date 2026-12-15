@@ -52,6 +52,21 @@ export interface PersistedDeviceDriftState {
 
 export interface PersistedBaselineState {
 	endpointName: string;
+	baselineFields: string[];
+	baselineTypeFreq: Record<string, PersistedTypeFrequency>;
+	missingStreakByField: Record<string, number>;
+	totalBatches: number;
+	warmupSeen: number;
+	tombstones?: Record<string, number>;
+	newFieldCounts?: Record<string, number>;
+	newFieldFirstSeen?: Record<string, number>;
+	newFieldTypeFreq?: Record<string, PersistedTypeFrequency>;
+	newFieldLastSeen?: Record<string, number>;
+}
+
+/** @deprecated Legacy shape — kept for backward-compatible deserialization of old persisted data. */
+export interface LegacyDeviceBaselineState {
+	endpointName: string;
 	devices: Record<string, PersistedDeviceDriftState>;
 }
 

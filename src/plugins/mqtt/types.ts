@@ -35,6 +35,7 @@ export interface MqttDevice {
   subscriptionTopic: string;  // Computed: baseTopic/# — what the broker subscribes to
   qos?: 0 | 1 | 2;
   deviceId?: string;
+  deviceIdentityField?: string;
   timestampField?: string;
   metrics?: MqttMetricConfig[];
   autoMetrics?: boolean;

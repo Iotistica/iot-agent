@@ -10,37 +10,22 @@ import type { AgentLogger, MqttPayload } from '../../shared/types.js';
 import type {
 	DataPoint,
 	AnomalyConfig,
-	AnomalyAlert,
-	CompositeBaseline,
-	DetectorBaseline,
 	MetricConfig,
-	StatisticalBuffer,
 	DetectionMethod,
 	AnomalySeverity,
 	Protocol,
 	CanonicalDeviceState,
-	BaselineInfo,
 	AnomalyEvent,
 } from './types.js';
-import { createBuffer, addValue, getMedian, resetBuffer } from './buffer.js';
-import { AlertManager } from './alerts.js';
-import { LINEAR_PREDICTOR_LOOKBACK, LinearPredictor, MIN_TIME_TO_THRESHOLD_CONFIDENCE, recordForecastResult, shouldPublishForecast, shouldRunForecast } from './forecaster.js';
-import type { ForecastCadenceConfig, ForecastCadenceState, Prediction } from './forecaster.js';
-import { AnomalyStorageService, type AnomalyBaselineRecord } from './storage.js';
-import { getTimeSlot, getMinimumSamplesForSeasonalBaseline } from './seasonality.js';
-import { runDetectionMethods } from './detection-runner.js';
-import {
-	calculateConfidence,
-	createAnomalyAlert,
-	generateSeverityReason,
-} from './alert-factory.js';
+import { AgentEventModel } from '../../db/models/event.model.js';
+import { AnomalyStorageService } from './storage.js';
+import { isRustAnomalyAvailable, createAnomalyWorker } from './napi/engine.js';
+import { getDatabase } from '../../db/sqlite.js';
+import type { NativeAnomalyWorker } from './napi/engine.js';
 import {
 	getMetricConfig as selectMetricConfig,
 	type MetricMatchContext,
-	resolveDeviceState as resolveDataPointDeviceState,
-	resolveDeviceId as resolveDataPointDeviceId,
-	resolveEventDeviceType as resolveDataPointEventDeviceType,
-	getBufferKey as buildBufferKey,
+	resolveSourceId as resolveDataPointSourceId,
 	parseBufferKey as decodeBufferKey,
 } from './metric-router.js';
 
@@ -78,37 +63,8 @@ export interface AnomalyOptions {
 	onAnomalyDetected?: (event: AnomalyEvent) => void;
 }
 
-function mapDbBaselineToDetectorBaseline(
-	baseline: AnomalyBaselineRecord,
-): DetectorBaseline {
-	const domainBaseline: CompositeBaseline = {
-		kind: 'composite',
-		sampleCount: baseline.sample_count,
-	};
-
-	if (baseline.mean !== null) {
-		domainBaseline.mean = baseline.mean;
-	}
-
-	if (baseline.std_dev !== null) {
-		domainBaseline.stdDev = baseline.std_dev;
-	}
-
-	if (baseline.median !== null) {
-		domainBaseline.median = baseline.median;
-	}
-
-	if (baseline.mad !== null) {
-		domainBaseline.mad = baseline.mad;
-	}
-
-	return domainBaseline;
-}
-
 export class AnomalyDetectionService {
 	private config: AnomalyConfig;
-	private buffers = new Map<string, StatisticalBuffer>();
-	private alertManager: AlertManager;
 	private logger?: AgentLogger;
 	private mqttManager?: AnomalyMqttClient;
 	private alertMqttClient?: AlertMqttClient;
@@ -117,20 +73,21 @@ export class AnomalyDetectionService {
 	private deviceName?: string;     // Monitored device name (e.g., 'COMAP-Main-Controller')
 	private deviceType?: Protocol; // Default protocol (overridden by dataPoint.protocol per metric)
 	private enabled: boolean = false;
-	private predictor: LinearPredictor;
-	private predictionCadence: ForecastCadenceConfig;
-	private predictionCadenceState = new Map<string, ForecastCadenceState>();
 	private storage?: AnomalyStorageService;
 	private baselineSaveTimer?: NodeJS.Timeout;
 	private baselineSaveIntervalMs: number = 300000; // 5 minutes
 	// Cache of latest anomaly scores for each metric (0.0-1.0 range)
 	private anomalyScores = new Map<string, number>();
+	// Secondary index: metricName → max score (avoids O(n) scan of anomalyScores)
+	private scoreByMetric = new Map<string, number>();
 	// Cache of anomaly metadata for ML training and debugging
 	private anomalyMetadata = new Map<string, {
 		threshold: number;
 		methods: string[];
 		samples: number;
 	}>();
+	// Secondary index: metricName → latest metadata (avoids O(n) scan of anomalyMetadata)
+	private metadataByMetric = new Map<string, { threshold: number; methods: string[]; samples: number }>();
 	// Profile tracking: Map metric prefix to profile (e.g., 'modbus_slave_1' → 'Generic')
 	private metricProfiles = new Map<string, string>();
 	// Throttle repetitive logs for metrics that are fed but not configured.
@@ -138,10 +95,13 @@ export class AnomalyDetectionService {
 	// Maps bufferKey → config rule name so getBaselineProgress() can trace
 	// buffers back to their matched rule (needed for source/protocol-scoped rules).
 	private bufferRuleMap = new Map<string, string>();
-	private observedDeviceNames = new Map<string, string>();
-	// Startup timestamp for warm-up period (prevents false positives on new agents)
-	private startupTimestamp: number = Date.now();
+	private observedSourceNames = new Map<string, string>();
+	// Per-rule warm-up: tracks when each metric config was first activated.
+	// Alerts are suppressed for a metric until warmupPeriodMs after its activation.
+	private ruleActivatedAt = new Map<string, number>();
 	private warmupPeriodMs: number;
+	// Rust anomaly worker thread — offloads detection to "IoT-anomaly" native thread
+	private anomalyWorker: NativeAnomalyWorker | null = null;
 	// Raw db reference used for the metric catalog (independent of anomaly storage)
 	private db?: Database;
 	// Catalog of every (metric, device) pair ever observed by this agent, keyed
@@ -153,7 +113,7 @@ export class AnomalyDetectionService {
 	// report it. Persisted to observed_metrics table; survives restarts.
 	private observedMetrics = new Map<string, {
 		name: string;
-		deviceId: string;
+		sourceId: string;
 		source: string;
 		protocol?: string;
 		unit?: string;
@@ -161,8 +121,8 @@ export class AnomalyDetectionService {
 		pendingCount: number; // in-memory tally since last DB flush
 	}>();
 
-	private static observedMetricsKey(name: string, deviceId: string): string {
-		return `${name}::${deviceId}`;
+	private static observedMetricsKey(name: string, sourceId: string): string {
+		return `${name}::${sourceId}`;
 	}
 
 	constructor(config: AnomalyConfig, db?: Database, logger?: AgentLogger, mqttManager?: AnomalyMqttClient, deviceUuid?: string, deviceName?: string, deviceType?: Protocol, private options: AnomalyOptions = {}) {
@@ -177,20 +137,11 @@ export class AnomalyDetectionService {
 		// Set warm-up period from config (default: 15 minutes if not specified)
 		this.warmupPeriodMs = config.warmupPeriodMs ?? 15 * 60 * 1000;
 
-		this.alertManager = new AlertManager(
-			config.alerts.maxQueueSize,
-			config.alerts.cooldownMs
-		);
-
-		this.predictor = new LinearPredictor();
-		this.predictionCadence = {
-			minIntervalMs: 60000,
-			minSamples: 15,
-			minTrendChange: 0.1,
-			minConfidenceDelta: 0.1,
-			minPredictionDelta: 0.05,
-			...(config.predictions?.cadence || {})
-		};
+		// Record activation time for initially configured metrics
+		const now = Date.now();
+		for (const m of config.metrics) {
+			if (m.enabled) this.ruleActivatedAt.set(m.name, now);
+		}
 
 		// Initialize storage if database provided (use default 30 days if not configured)
 		if (db) {
@@ -238,6 +189,29 @@ export class AnomalyDetectionService {
 		// Buffers are created lazily when data is first received (more efficient)
 		// This ensures metricsTracked reflects only actively monitored metrics
 
+		// Initialize Rust anomaly worker thread (mandatory — offloads detection to native "IoT-anomaly" thread)
+		if (isRustAnomalyAvailable()) {
+			try {
+				this.anomalyWorker = createAnomalyWorker();
+				this.anomalyWorker.start(
+					(resultJson: string) => this.handleWorkerResult(resultJson),
+					(exportJson: string) => this.handleWorkerExport(exportJson),
+				);
+				this.pushConfigToWorker();
+				if (db) {
+					this.loadBaselinesForWorker();
+				}
+				this.logger?.infoSync('Rust anomaly worker thread started (IoT-anomaly)', { component: LOG_COMPONENT });
+			} catch (err) {
+				this.logger?.errorSync('Failed to start Rust anomaly worker — anomaly detection disabled', err instanceof Error ? err : new Error(String(err)), {
+					component: LOG_COMPONENT,
+				});
+				this.anomalyWorker = null;
+			}
+		} else {
+			this.logger?.warnSync('Rust anomaly engine not available — anomaly detection disabled', { component: LOG_COMPONENT });
+		}
+
 		this.logger?.debugSync('Anomaly detection service initialized', {
 			component: LOG_COMPONENT,
 			metricsConfigured: config.metrics.filter(m => m.enabled).length,
@@ -253,22 +227,17 @@ export class AnomalyDetectionService {
 	processDataPoint(dataPoint: DataPoint): void {
 		this.recordMetricObservation(dataPoint);
 
-		const deviceName = dataPoint.tags?.deviceName;
-		if (deviceName && !this.observedDeviceNames.has(deviceName)) {
-			this.observedDeviceNames.set(deviceName, dataPoint.protocol ?? '');
+		const sourceName = dataPoint.tags?.deviceName;
+		if (sourceName && !this.observedSourceNames.has(sourceName)) {
+			this.observedSourceNames.set(sourceName, dataPoint.protocol ?? '');
 		}
 
 		if (!this.enabled) return;
 		const matchCtx: MetricMatchContext = {
 			protocol: dataPoint.protocol,
-			deviceName,
+			sourceName,
 		};
 		if (!this.isMetricConfigured(dataPoint.metric, matchCtx)) return;
-
-		const normalizedState = this.resolveDeviceState(dataPoint);
-		const normalizedDeviceId = this.resolveDeviceId(dataPoint);
-		dataPoint.deviceState = normalizedState;
-		dataPoint.deviceId = normalizedDeviceId;
 
 		// Skip BAD quality data
 		if (dataPoint.quality === 'BAD') {
@@ -313,64 +282,27 @@ export class AnomalyDetectionService {
 			return; // Metric not configured for anomaly detection
 		}
 
-		const agentUptimeMs = Date.now() - this.startupTimestamp;
-		if (agentUptimeMs < this.warmupPeriodMs) return;
-
-		// LOG: Entry point - new data point received
-		this.logger?.debugSync('Processing data point', {
-			component: LOG_COMPONENT,
-			metric: dataPoint.metric,
-			value: dataPoint.value,
-			quality: dataPoint.quality,
-			configuredMethods: metricConfig.methods.join(','),
-			expectedRange: metricConfig.expectedRange,
-		});
-
-		// Get or create buffer
-		const bufferKey = this.getBufferKey(dataPoint.metric, normalizedState, normalizedDeviceId);
-		let buffer = this.buffers.get(bufferKey);
-		if (!buffer) {
-			buffer = createBuffer(metricConfig.windowSize);
-			this.buffers.set(bufferKey, buffer);
-			this.logger?.infoSync('Created new buffer', {
-				component: LOG_COMPONENT,
-				metric: dataPoint.metric,
-				deviceState: normalizedState,
-				windowSize: metricConfig.windowSize,
+		if (!this.anomalyWorker) {
+			this.logger?.warnSync('No anomaly worker available — dropping data point', {
+				component: LOG_COMPONENT, metric: dataPoint.metric,
 			});
+			return;
 		}
 
-		this.bufferRuleMap.set(bufferKey, metricConfig.name);
-		addValue(buffer, dataPoint.value, dataPoint.timestamp);
-
-		// Run detection if buffer has enough samples (async, updates cache)
-		if (buffer.size >= 10) {
-			if (!dataPoint.simulationMeta?.simulatedAnomaly) {
-				this.logger?.debugSync('Buffer sufficient for detection', {
-					component: LOG_COMPONENT,
-					metric: dataPoint.metric,
-					deviceState: normalizedState,
-					bufferSize: buffer.size,
-					mean: isNaN(buffer.mean) ? 'NaN' : buffer.mean.toFixed(3),
-					stdDev: isNaN(buffer.stdDev) ? 'NaN' : buffer.stdDev.toFixed(3),
-				});
-			}
-			this.runDetection(dataPoint, buffer, metricConfig);
-		} else {
-			// Buffer still building, cache zero score for this metric
-			this.logger?.debugSync('Buffer building', {
+		try {
+			this.anomalyWorker.sendBatch(JSON.stringify([{
+				m: dataPoint.metric,
+				v: dataPoint.value,
+				ts: dataPoint.timestamp,
+				did: dataPoint.deviceId || dataPoint.tags?.deviceId || '',
+				ds: String(dataPoint.deviceState ?? dataPoint.rawDeviceState ?? dataPoint.tags?.deviceState ?? ''),
+				q: dataPoint.quality,
+				unit: dataPoint.unit,
+				dn: dataPoint.tags?.deviceName,
+			}]), dataPoint.tags?.deviceName || '', dataPoint.protocol || '');
+		} catch (err) {
+			this.logger?.errorSync('Worker sendBatch (processDataPoint) failed', err instanceof Error ? err : new Error(String(err)), {
 				component: LOG_COMPONENT,
-				metric: dataPoint.metric,
-				deviceState: normalizedState,
-				bufferSize: buffer.size,
-				required: 10,
-			});
-			this.anomalyScores.set(bufferKey, 0.0);
-			// Cache metadata even while building buffer
-			this.anomalyMetadata.set(bufferKey, {
-				threshold: metricConfig.minConfidence || this.config.alerts.minConfidence || 0.7,
-				methods: metricConfig.methods,
-				samples: buffer.size
 			});
 		}
 	}
@@ -385,18 +317,7 @@ export class AnomalyDetectionService {
 		if (this.anomalyScores.has(metricName)) {
 			return this.anomalyScores.get(metricName);
 		}
-
-		let maxScore: number | undefined;
-		for (const [bufferKey, score] of this.anomalyScores.entries()) {
-			if (this.parseBufferKey(bufferKey).metricName !== metricName) {
-				continue;
-			}
-			if (maxScore === undefined || score > maxScore) {
-				maxScore = score;
-			}
-		}
-
-		return maxScore;
+		return this.scoreByMetric.get(metricName);
 	}
 
 	/**
@@ -407,325 +328,15 @@ export class AnomalyDetectionService {
 		if (this.anomalyMetadata.has(metricName)) {
 			return this.anomalyMetadata.get(metricName);
 		}
-
-		let latest: { threshold: number; methods: string[]; samples: number } | undefined;
-		for (const [bufferKey, metadata] of this.anomalyMetadata.entries()) {
-			if (this.parseBufferKey(bufferKey).metricName === metricName) {
-				latest = metadata;
-			}
-		}
-
-		return latest;
+		return this.metadataByMetric.get(metricName);
 	}
 
 	/**
 	* Get predictions for all tracked metrics
 	* Returns forecast data including trend, predictedNext, confidence, and timeToThreshold
 	*/
-	getPredictions(): Record<string, Prediction> | undefined {
-		return this.generatePredictions();
-	}
-
-	/**
-	* Run all configured detection methods on a data point
-	*/
-	private async runDetection(
-		dataPoint: DataPoint,
-		buffer: StatisticalBuffer,
-		metricConfig: MetricConfig
-	): Promise<void> {
-		const results: AnomalyAlert[] = [];
-		let maxConfidence = 0.0; // Track max confidence across all detectors
-
-		// Get time slot for seasonal baseline lookup
-		const seasonalityPattern = metricConfig.seasonality || 'none';
-		const timeSlot = getTimeSlot(dataPoint.timestamp, seasonalityPattern);
-		const minimumSamples = getMinimumSamplesForSeasonalBaseline(seasonalityPattern);
-
-		// Load latest baseline from database if available (with seasonality support)
-		// CRITICAL: Pass null profile to avoid filtering - we removed profile dependency
-		// This means baselines are shared across all scenarios (intentional since profile is metadata)
-		// If you need scenario isolation, clear anomaly_baselines table when changing scenarios
-		let dbBaseline: AnomalyBaselineRecord | null = null;
-		const deviceState = this.resolveDeviceState(dataPoint);
-		const deviceId = this.resolveDeviceId(dataPoint);
-		if (this.storage) {
-			try {
-				dbBaseline = await this.storage.getLatestBaseline(
-					dataPoint.metric,
-					timeSlot,
-					minimumSamples,
-					null, // Profile filter disabled - baselines shared across scenarios
-					deviceState,
-					deviceId
-				);
-				if (dbBaseline) {
-					this.logger?.debugSync('Loaded baseline from database', {
-						component: LOG_COMPONENT,
-						metric: dataPoint.metric,
-						deviceState,
-						timeSlot,
-						seasonalityPattern,
-						mean: dbBaseline.mean?.toFixed(3),
-						stdDev: dbBaseline.std_dev?.toFixed(3),
-						sampleCount: dbBaseline.sample_count,
-					});
-				}
-			} catch (_error) {
-				this.logger?.debugSync('Failed to load baseline from database, using buffer stats', {
-					component: LOG_COMPONENT,
-					metric: dataPoint.metric,
-					deviceState,
-					timeSlot,
-					seasonalityPattern,
-				});
-			}
-		}
-
-		// Validate baseline before using it for detection.
-		// Protects against stale data, state mismatches, metric identity drift, and insufficient samples.
-		if (dbBaseline && !this.isBaselineValid(dbBaseline, dataPoint, metricConfig, timeSlot, minimumSamples)) {
-			this.logger?.debugSync('Baseline failed validation -- falling back to buffer stats', {
-				component: LOG_COMPONENT,
-				metric: dataPoint.metric,
-				deviceState,
-				timeSlot,
-			});
-			dbBaseline = null;
-		}
-
-		const detectorBaseline = dbBaseline ? mapDbBaselineToDetectorBaseline(dbBaseline) : undefined;
-
-		const minConfidence = metricConfig.minConfidence || this.config.alerts.minConfidence || 0.7;
-		const detectionResult = runDetectionMethods({
-			metric: dataPoint.metric,
-			value: dataPoint.value,
-			buffer,
-			metricConfig,
-			detectorBaseline,
-			minConfidence,
-			logger: this.logger,
-			createAlert: (method, baselineSource, confidence, deviation, expectedRange, message) =>
-				createAnomalyAlert(dataPoint, buffer, metricConfig, {
-					method,
-					isAnomaly: true,
-					baselineSource,
-					confidence,
-					deviation,
-					expectedRange,
-					message,
-				}, deviceState),
-		});
-
-		const methodsToRun = detectionResult.methodsToRun;
-		maxConfidence = detectionResult.maxConfidence;
-		results.push(...detectionResult.alerts);
-
-		// Cache the anomaly score for this metric (0.0-1.0 range)
-		this.anomalyScores.set(this.getBufferKey(dataPoint.metric, deviceState, deviceId), maxConfidence);
-
-		this.logger?.debugSync('Detection complete', {
-			component: LOG_COMPONENT,
-			metric: dataPoint.metric,
-			maxConfidence: maxConfidence?.toFixed(3) ?? '0.000',
-			alertsCreated: results.length,
-			methodsRun: methodsToRun.join(','),
-		});
-
-		// Cache metadata for ML training and debugging
-		this.anomalyMetadata.set(this.getBufferKey(dataPoint.metric, deviceState, deviceId), {
-			threshold: metricConfig.minConfidence || this.config.alerts.minConfidence || 0.7,
-			methods: methodsToRun,
-			samples: buffer.size
-		});
-
-		// Add alerts to manager first (calculates fingerprints)
-		for (const alert of results) {
-			this.alertManager.addAlert(alert);
-
-			this.logger?.warnSync('Anomaly detected', {
-				component: LOG_COMPONENT,
-				metric: alert.metric,
-				deviceState: alert.deviceState || 'unknown',
-				value: alert.value,
-				method: alert.detectionMethod,
-				severity: alert.severity,
-				confidence: alert.confidence,
-				deviation: alert.deviation,
-			});
-		}
-
-		// Emit single canonical anomaly event (MQTT-friendly) after fingerprints calculated
-		if (results.length > 0) {
-			this.emitAnomalyEvent(dataPoint, results, maxConfidence, metricConfig, buffer);
-		}
-	}
-
-	/**
-	* Emit single canonical anomaly event (MQTT-friendly)
-	*/
-	private emitAnomalyEvent(
-		dataPoint: DataPoint,
-		alerts: AnomalyAlert[],
-		anomalyScore: number,
-		metricConfig: MetricConfig,
-		buffer: StatisticalBuffer
-	): void {
-		// Find highest-confidence alert for expected range and deviation
-		const primaryAlert = alerts.reduce((max, alert) =>
-			alert.confidence > max.confidence ? alert : max
-		);
-
-		// Determine which detectors triggered
-		const triggeredBy = alerts.map(a => a.detectionMethod);
-
-		// Get fingerprint from alert manager (already calculated)
-		const fingerprint = primaryAlert.fingerprint || '';
-
-		// Check if suppressed (within cooldown)
-		const lastAlertTime = this.alertManager['lastAlertTime']?.get(fingerprint);
-		const cooldownMs = metricConfig.cooldownMs || 300000;
-		const suppressed = lastAlertTime
-			? (Date.now() - lastAlertTime) < cooldownMs
-			: false;
-
-		// Calculate window boundaries from buffer
-		// Buffer timestamps are in circular order, so we need to find min/max
-		const windowTimestamps = buffer.timestamps.slice(0, buffer.size);
-		const windowStartMs = buffer.size > 0 ? Math.min(...windowTimestamps) : dataPoint.timestamp;
-		const windowEndMs = buffer.size > 0 ? Math.max(...windowTimestamps) : dataPoint.timestamp;
-
-		// Build baseline info for explainability
-		const baseline: BaselineInfo = {
-			median: getMedian(buffer),
-			mean: buffer.mean,
-			stdDev: buffer.stdDev,
-			sampleCount: buffer.size,
-			method: primaryAlert.detectionMethod,
-			source: (primaryAlert as any).baselineSource || 'buffer', // From detection result if available
-		};
-
-		// Generate severity reason for auditability
-		const severityReason = generateSeverityReason(
-			anomalyScore,
-			primaryAlert.deviation,
-			primaryAlert.severity,
-			primaryAlert.detectionMethod,
-			metricConfig.threshold
-		);
-
-		// Calculate confidence (post-fusion certainty adjusted for baseline quality)
-		const confidence = calculateConfidence(anomalyScore, baseline);
-
-		// Determine device type: Prefer protocol from data point, fall back to constructor value
-		// This allows per-metric protocol specification (modbus, opcua, system, etc.)
-		const deviceType = this.resolveEventDeviceType(dataPoint);
-		const deviceState = this.resolveDeviceState(dataPoint);
-
-		// Resolve which physical device this specific data point came from.
-		// Previously this unconditionally used the edge agent's own identity
-		// (this.deviceName, e.g. "Agent-ac36de9d") for every event, regardless
-		// of which monitored device the anomalous metric actually belonged to
-		// — so a BACnet RTU anomaly showed the agent itself as "the device"
-		// in the UI instead of "RTU-1 Controller". AnomalyFeed tags every
-		// non-system reading with the adapter's raw device name
-		// (dataPoint.tags.deviceName); prefer that, and only fall back to the
-		// agent's own identity for truly agent-level metrics (system/container).
-		const resolvedDeviceName =
-			typeof dataPoint.tags?.deviceName === 'string' && dataPoint.tags.deviceName.trim()
-				? dataPoint.tags.deviceName.trim()
-				: dataPoint.source === 'system'
-					? 'System'
-					: (this.deviceName || 'Agent System');
-
-		const event: AnomalyEvent = {
-			agentUuid: this.deviceUuid || 'unknown', // Infrastructure tracking (edge gateway)
-			deviceName: resolvedDeviceName, // Monitored device name (what users care about)
-			deviceType, // Protocol/source type (modbus, opcua, bacnet, mqtt, system)
-			deviceState,
-			metric: dataPoint.metric,
-			timestampMs: dataPoint.timestamp,
-			windowStartMs,
-			windowEndMs,
-			observedValue: dataPoint.value,
-			baseline,
-			anomalyScore,
-			confidence,
-			severity: primaryAlert.severity,
-			severityReason,
-			triggeredBy,
-			suppressed,
-			expectedRange: primaryAlert.expectedRange,
-			deviation: primaryAlert.deviation,
-			fingerprint,
-			cooldownSec: Math.floor(cooldownMs / 1000),
-			firstSeen: primaryAlert.firstSeen,
-			consecutiveCount: primaryAlert.consecutiveCount,
-			eventCount: primaryAlert.count,
-		};
-
-		// Log canonical event
-		this.logger?.warnSync('Anomaly event', {
-			component: LOG_COMPONENT,
-			deviceName: event.deviceName,
-			deviceType: event.deviceType,
-			deviceState: event.deviceState,
-			metric: event.metric,
-			anomalyScore: event.anomalyScore?.toFixed(3) ?? '0.000',
-			severity: event.severity,
-			triggeredBy: event.triggeredBy.join('+'),
-			suppressed: event.suppressed,
-		});
-
-		// Notify the host (edge tracking: events → incidents → alerts)
-		this.options.onAnomalyDetected?.(event);
-
-		// Publish to MQTT destination (alerts.mqtt toggle + alertDestinationId)
-		if (this.config.alerts.mqtt && this.alertMqttClient?.isConnected()) {
-			const alertTopic = this.config.alerts.alertTopic || 'iotistica/alerts/anomaly';
-			const alertPayload = Buffer.from(JSON.stringify(event));
-			this.alertMqttClient.publish(alertTopic, alertPayload, { qos: 1, destinationTopic: alertTopic })
-				.then(() => {
-					this.logger?.infoSync('Published anomaly event to MQTT destination', {
-						component: LOG_COMPONENT,
-						metric: event.metric,
-						topic: alertTopic,
-						destinationId: this.alertDestinationId,
-					});
-				})
-				.catch((error: unknown) => {
-					this.logger?.errorSync('Failed to publish anomaly event to MQTT destination', error as Error, {
-						component: LOG_COMPONENT,
-						metric: event.metric,
-						topic: alertTopic,
-					});
-				});
-		}
-
-		// Publish to cloud MQTT (alerts.cloud toggle)
-		if (this.config.alerts.cloud && this.mqttManager?.isConnected() && this.deviceUuid) {
-			const topic = this.options.buildTopic?.(this.deviceUuid, 'events', 'anomaly');
-			if (!topic) return; // no topic builder injected
-			const msgIdGen = this.mqttManager.getMessageIdGenerator?.();
-			const msgId = msgIdGen?.generate();
-			const enrichedEvent = msgId ? { ...event, msgId } : event;
-			const payload: MqttPayload = { format: 'json', data: enrichedEvent };
-			this.mqttManager.publish(topic, payload, { qos: 1, retain: false })
-				.then(() => {
-					this.logger?.infoSync('Published anomaly event to cloud MQTT', {
-						component: LOG_COMPONENT,
-						metric: event.metric,
-						topic,
-					});
-				})
-				.catch((error: unknown) => {
-					this.logger?.errorSync('Failed to publish anomaly event to cloud MQTT', error as Error, {
-						component: LOG_COMPONENT,
-						metric: event.metric,
-						topic,
-					});
-				});
-		}
+	getPredictions(): Record<string, unknown> | undefined {
+		return undefined;
 	}
 
 	/**
@@ -795,22 +406,22 @@ export class AnomalyDetectionService {
 		return this.deviceUuid;
 	}
 
-	getPreferredBufferContext(metricName: string): { deviceId: string; deviceState: CanonicalDeviceState } | undefined {
+	getPreferredBufferContext(metricName: string): { sourceId: string; deviceState: CanonicalDeviceState } | undefined {
 		let preferred:
-			| { deviceId: string; deviceState: CanonicalDeviceState; sampleCount: number }
+			| { sourceId: string; deviceState: CanonicalDeviceState; sampleCount: number }
 			| undefined;
 
-		for (const [bufferKey, buffer] of this.buffers.entries()) {
+		for (const [bufferKey, meta] of this.anomalyMetadata.entries()) {
 			const parsed = this.parseBufferKey(bufferKey);
 			if (parsed.metricName !== metricName) {
 				continue;
 			}
 
-			if (!preferred || buffer.size > preferred.sampleCount) {
+			if (!preferred || meta.samples > preferred.sampleCount) {
 				preferred = {
-					deviceId: parsed.deviceId,
+					sourceId: parsed.sourceId,
 					deviceState: parsed.deviceState,
-					sampleCount: buffer.size,
+					sampleCount: meta.samples,
 				};
 			}
 		}
@@ -820,9 +431,36 @@ export class AnomalyDetectionService {
 		}
 
 		return {
-			deviceId: preferred.deviceId,
+			sourceId: preferred.sourceId,
 			deviceState: preferred.deviceState,
 		};
+	}
+
+	isWarmingUp(): boolean {
+		if (this.ruleActivatedAt.size === 0) return false;
+		const now = Date.now();
+		for (const activatedAt of this.ruleActivatedAt.values()) {
+			if (now - activatedAt < this.warmupPeriodMs) return true;
+		}
+		return false;
+	}
+
+	hasEnabledRules(): boolean {
+		return this.config.metrics.some(m => m.enabled);
+	}
+
+	private isMetricWarmingUp(metricName: string): boolean {
+		const activatedAt = this.ruleActivatedAt.get(metricName);
+		if (activatedAt === undefined) return false;
+		return (Date.now() - activatedAt) < this.warmupPeriodMs;
+	}
+
+	hasRustEngine(): boolean {
+		return !!this.anomalyWorker;
+	}
+
+	hasNativeFeedBatch(): boolean {
+		return !!this.anomalyWorker;
 	}
 
 	/** Returns true when the given canonical metric key is configured and enabled. */
@@ -844,40 +482,13 @@ export class AnomalyDetectionService {
 		return Array.from(methods);
 	}
 
-	/**
-	* Get all alerts
-	*/
-	getAlerts(since?: number): AnomalyAlert[] {
-		return this.alertManager.getAlerts(since);
-	}
-
-	/**
-	* Get alerts by severity
-	*/
-	getAlertsBySeverity(severity: AnomalySeverity): AnomalyAlert[] {
-		return this.alertManager.getAlertsBySeverity(severity);
-	}
-
-	/**
-	* Get alerts by metric
-	*/
-	getAlertsByMetric(metric: string): AnomalyAlert[] {
-		return this.alertManager.getAlertsByMetric(metric);
-	}
-
-	/**
-	* Clear all alerts
-	*/
-	clearAlerts(): void {
-		this.alertManager.clearAlerts();
-	}
 
 	/**
 	* Get all currently tracked metrics with their live anomaly scores.
 	* Uses the internal parseBufferKey so callers don't need to know the key format.
 	*/
-	getTrackedMetrics(): Array<{ metricName: string; deviceState: CanonicalDeviceState; deviceId: string; score: number }> {
-		const results: Array<{ metricName: string; deviceState: CanonicalDeviceState; deviceId: string; score: number }> = [];
+	getTrackedMetrics(): Array<{ metricName: string; deviceState: CanonicalDeviceState; sourceId: string; score: number }> {
+		const results: Array<{ metricName: string; deviceState: CanonicalDeviceState; sourceId: string; score: number }> = [];
 		for (const [bufferKey, score] of this.anomalyScores.entries()) {
 			const parsed = this.parseBufferKey(bufferKey);
 			results.push({ ...parsed, score });
@@ -905,7 +516,8 @@ export class AnomalyDetectionService {
 			metricName: string; deviceState: CanonicalDeviceState; deviceId: string;
 			bufferSize: number; windowSize: number; configName?: string;
 		}> = [];
-		for (const [bufferKey, buffer] of this.buffers.entries()) {
+
+		for (const [bufferKey, meta] of this.anomalyMetadata.entries()) {
 			const parsed = this.parseBufferKey(bufferKey);
 			const ruleName = this.bufferRuleMap.get(bufferKey);
 			const metricConfig = ruleName
@@ -913,8 +525,9 @@ export class AnomalyDetectionService {
 				: this.getMetricConfig(parsed.metricName);
 			if (metricConfig && !metricConfig.enabled) continue;
 			const windowSize = metricConfig?.windowSize ?? this.config.defaults?.windowSize ?? 120;
-			results.push({ ...parsed, bufferSize: buffer.size, windowSize, configName: ruleName });
+			results.push({ metricName: parsed.metricName, deviceState: parsed.deviceState, deviceId: parsed.sourceId, bufferSize: meta.samples, windowSize, configName: ruleName || metricConfig?.name });
 		}
+
 		return results;
 	}
 
@@ -925,8 +538,8 @@ export class AnomalyDetectionService {
 	*/
 	private recordMetricObservation(dataPoint: DataPoint): void {
 		if (!dataPoint.metric?.trim()) return;
-		const deviceId = resolveDataPointDeviceId(dataPoint);
-		const key = AnomalyDetectionService.observedMetricsKey(dataPoint.metric, deviceId);
+		const sourceId = resolveDataPointSourceId(dataPoint);
+		const key = AnomalyDetectionService.observedMetricsKey(dataPoint.metric, sourceId);
 		const existing = this.observedMetrics.get(key);
 		if (existing) {
 			existing.lastSeenAt = dataPoint.timestamp;
@@ -936,8 +549,8 @@ export class AnomalyDetectionService {
 		} else {
 			this.observedMetrics.set(key, {
 				name: dataPoint.metric,
-				deviceId,
-				source: dataPoint.source,
+				sourceId,
+				source: dataPoint.tags?.deviceName || dataPoint.source,
 				protocol: dataPoint.protocol,
 				unit: dataPoint.unit || undefined,
 				lastSeenAt: dataPoint.timestamp,
@@ -965,7 +578,7 @@ export class AnomalyDetectionService {
 				if (!this.observedMetrics.has(key)) {
 					this.observedMetrics.set(key, {
 						name: row.name,
-						deviceId: row.device_id,
+						sourceId: row.device_id,
 						source: row.source,
 						protocol: row.protocol ?? undefined,
 						unit: row.unit ?? undefined,
@@ -1005,7 +618,7 @@ export class AnomalyDetectionService {
 					if (entry.pendingCount === 0) continue;
 					upsert.run(
 						entry.name,
-						entry.deviceId,
+						entry.sourceId,
 						entry.source,
 						entry.protocol ?? null,
 						entry.unit ?? null,
@@ -1035,7 +648,7 @@ export class AnomalyDetectionService {
 	*/
 	getObservedMetrics(): Array<{
 		name: string;
-		deviceId: string;
+		sourceId: string;
 		source: string;
 		protocol?: string;
 		unit?: string;
@@ -1044,8 +657,8 @@ export class AnomalyDetectionService {
 		return Array.from(this.observedMetrics.values()).map(({ pendingCount: _, ...rest }) => rest);
 	}
 
-	getObservedDeviceNames(): Array<{ name: string; protocol: string }> {
-		return Array.from(this.observedDeviceNames.entries())
+	getObservedSourceNames(): Array<{ name: string; protocol: string }> {
+		return Array.from(this.observedSourceNames.entries())
 			.map(([name, protocol]) => ({ name, protocol }))
 			.sort((a, b) => a.name.localeCompare(b.name));
 	}
@@ -1073,177 +686,336 @@ export class AnomalyDetectionService {
 	*/
 	getStats() {
 		const uniqueMetrics = new Set(
-			Array.from(this.buffers.keys()).map(k => this.parseBufferKey(k).metricName)
+			Array.from(this.anomalyScores.keys()).map(k => this.parseBufferKey(k).metricName)
 		);
-		// Global, agent-uptime-relative — not tied to any single metric's buffer.
-		// Nothing else exposes this today, so the admin UI has no way to show
-		// "alerts are suppressed for another N minutes" without it.
-		const warmupRemainingMs = Math.max(0, this.warmupPeriodMs - (Date.now() - this.startupTimestamp));
+		// Per-rule warm-up: find the latest activation across all rules
+		const now = Date.now();
+		let maxWarmupRemaining = 0;
+		for (const activatedAt of this.ruleActivatedAt.values()) {
+			const remaining = Math.max(0, this.warmupPeriodMs - (now - activatedAt));
+			if (remaining > maxWarmupRemaining) maxWarmupRemaining = remaining;
+		}
+		const eventCounts = AgentEventModel.countBySeverity('anomaly');
 		return {
 			enabled: this.enabled,
 			metricsTracked: uniqueMetrics.size,
-			stateBucketsTracked: this.buffers.size,
-			alertQueueSize: this.alertManager.getQueueSize(),
-			criticalAlerts: this.alertManager.getAlertsBySeverity('critical').length,
-			warningAlerts: this.alertManager.getAlertsBySeverity('warning').length,
-			infoAlerts: this.alertManager.getAlertsBySeverity('info').length,
-			inWarmup: warmupRemainingMs > 0,
-			warmupRemainingMs,
+			stateBucketsTracked: this.anomalyScores.size,
+			alertQueueSize: eventCounts.total,
+			criticalAlerts: eventCounts.critical,
+			warningAlerts: eventCounts.warning,
+			infoAlerts: eventCounts.info,
+			inWarmup: maxWarmupRemaining > 0,
+			warmupRemainingMs: maxWarmupRemaining,
 		};
 	}
 
-	/**
-	* Get summary for cloud reporting (lightweight)
-	* Includes recent alerts, statistics, and predictions
-	*/
-	getSummaryForReport(maxRecentAlerts: number = 10) {
-		if (!this.enabled) {
-			return undefined;
+
+	private pushConfigToWorker(): void {
+		if (!this.anomalyWorker) return;
+		try {
+			const configs = this.config.metrics.map(m => ({
+				name: m.name,
+				deviceName: m.deviceName ?? null,
+				scope: m.scope ?? null,
+				sourcePattern: m.sourcePattern ?? null,
+				protocolPattern: m.protocolPattern ?? null,
+				enabled: m.enabled,
+				methods: m.methods,
+				threshold: m.threshold,
+				windowSize: m.windowSize,
+				expectedRange: m.expectedRange ?? null,
+				minConfidence: m.minConfidence ?? null,
+				cooldownMs: m.cooldownMs ?? null,
+				madEpsilon: m.madEpsilon ?? null,
+				madRelativeEpsilon: m.madRelativeEpsilon ?? null,
+				stdDevEpsilon: m.stdDevEpsilon ?? null,
+				stdDevRelativeEpsilon: m.stdDevRelativeEpsilon ?? null,
+				seasonality: m.seasonality ?? null,
+				fusion: m.fusion ?? null,
+				temporal: m.temporal ?? null,
+			}));
+			this.anomalyWorker.updateConfig(JSON.stringify(configs));
+		} catch (err) {
+			this.logger?.warnSync('Failed to push config to anomaly worker', {
+				component: LOG_COMPONENT,
+				error: err instanceof Error ? err.message : String(err),
+			});
 		}
-
-		const allAlerts = this.alertManager.getAlerts();
-		const recentAlerts = allAlerts.slice(0, maxRecentAlerts);
-
-		// Lightweight alert format for reporting
-		const alertsForReport = recentAlerts.map(alert => ({
-			id: alert.id,
-			severity: alert.severity,
-			deviceState: alert.deviceState || 'unknown',
-			metric: alert.metric,
-			value: alert.value,
-			deviation: alert.deviation,
-			method: alert.detectionMethod,
-			timestamp: alert.timestamp,
-			confidence: alert.confidence,
-			count: alert.count,
-		}));
-
-		// Generate predictions for all tracked metrics
-		const predictions = this.generatePredictions();
-
-		return {
-			enabled: true,
-			stats: {
-				metricsTracked: new Set(Array.from(this.buffers.keys()).map(k => this.parseBufferKey(k).metricName)).size,
-				stateBucketsTracked: this.buffers.size,
-				totalAlerts: allAlerts.length,
-				criticalCount: this.alertManager.getAlertsBySeverity('critical').length,
-				warningCount: this.alertManager.getAlertsBySeverity('warning').length,
-				infoCount: this.alertManager.getAlertsBySeverity('info').length,
-			},
-			recentAlerts: alertsForReport,
-			predictions,
-		};
 	}
 
-	/**
-	* Generate predictions for all tracked metrics
-	*/
-	private generatePredictions(): Record<string, Prediction> | undefined {
-		if (this.buffers.size === 0) {
-			return undefined;
-		}
-
-		const predictions: Record<string, Prediction> = {};
-		const now = Date.now();
-
-		for (const [bufferKey, buffer] of this.buffers.entries()) {
-			const { metricName } = this.parseBufferKey(bufferKey);
-			const metricConfig = this.getMetricConfig(metricName);
-			if (!metricConfig) continue;
-
-			const cadenceState: ForecastCadenceState = this.predictionCadenceState.get(bufferKey) || {};
-			this.predictionCadenceState.set(bufferKey, cadenceState);
-
-			if (!shouldRunForecast(buffer, cadenceState, this.predictionCadence, now)) {
-				continue;
-			}
-
-			this.logger?.debugSync('Generating forecast', {
-				component: LOG_COMPONENT,
-				metric: metricName,
-				bufferSize: buffer.size,
-				lookback: LINEAR_PREDICTOR_LOOKBACK,
-			});
-
-			// Generate prediction using linear predictor (standardized lookback)
-			const predictionResult = this.predictor.predictResult(buffer, LINEAR_PREDICTOR_LOOKBACK);
-			recordForecastResult(cadenceState, null, now); // Track run even if no publish
-			if (!predictionResult.success) {
-				this.logger?.debugSync('Forecast generation failed', {
-					component: LOG_COMPONENT,
-					metric: metricName,
-					reason: predictionResult.reason,
-				});
-				continue;
-			}
-			const prediction = predictionResult.prediction;
-
-			this.logger?.debugSync('Forecast generated', {
-				component: LOG_COMPONENT,
-				metric: metricName,
-				current: prediction.current?.toFixed(3) ?? 'N/A',
-				predictedNext: prediction.predictedNext?.toFixed(3) ?? 'N/A',
-				trend: prediction.trend,
-				trendStrength: prediction.trendStrength?.toFixed(3) ?? 'N/A',
-				confidence: prediction.confidence?.toFixed(3) ?? 'N/A',
-			});
-
-			// Add time-to-threshold only when prediction confidence is solid
-			if (
-				prediction.confidence >= MIN_TIME_TO_THRESHOLD_CONFIDENCE &&
-				metricConfig.expectedRange?.[1] !== undefined
-			) {
-				const threshold = metricConfig.expectedRange[1]; // Upper bound
-				const samplingIntervalMs = 20000; // Default 20s interval (matches METRICS_INTERVAL_MS)
-
-				const timeToThresholdResult = this.predictor.estimateTimeToThresholdResult(
-					buffer,
-					threshold,
-					samplingIntervalMs
-				);
-
-				if (!timeToThresholdResult.success) {
-					this.logger?.debugSync('Time-to-threshold estimation skipped', {
-						component: LOG_COMPONENT,
-						metric: metricName,
-						reason: timeToThresholdResult.reason,
-					});
-				} else if (timeToThresholdResult.estimate.confidence >= 0.3) { // Guard: never attach <0.3
-					prediction.timeToThreshold = {
-						threshold,
-						...timeToThresholdResult.estimate,
+	private handleWorkerResult(resultJson: string): void {
+		try {
+			const result = JSON.parse(resultJson) as {
+				scores: Record<string, number>;
+				metadata: Record<string, { threshold: number; methods: string[]; samples: number; configName?: string }>;
+				alerts: Array<{
+					method: string;
+					metric: string;
+					value: number;
+					deviceState: string;
+					deviceId: string;
+					severity: string;
+					severityReason: string;
+					confidence: number;
+					deviation: number;
+					expectedRange: [number, number];
+					message: string;
+					baselineSource?: string;
+					effectiveThreshold?: number;
+					recentValues: number[];
+					baselineMean: number;
+					baselineStdDev: number;
+					trend: string;
+					windowSize: number;
+				}>;
+				predictions: Record<string, {
+					current: number;
+					predictedNext: number;
+					trend: string;
+					trendStrength: number;
+					confidence: number;
+					timeToThreshold?: {
+						threshold: number;
+						estimatedSeconds: number;
+						direction: string;
 					};
+				}>;
+			};
+
+			for (const [key, score] of Object.entries(result.scores)) {
+				this.updateScoreIndex(key, score);
+			}
+			for (const [key, meta] of Object.entries(result.metadata)) {
+				this.updateMetadataIndex(key, meta);
+				if (meta.configName) {
+					this.bufferRuleMap.set(key, meta.configName);
 				}
 			}
 
-			const shouldPublish = shouldPublishForecast(prediction, cadenceState, this.predictionCadence);
-			if (!shouldPublish) {
-				this.logger?.debugSync('Forecast not published (cadence control)', {
+			for (const alert of result.alerts) {
+				// Resolve rule name from metadata — buffer keys are metric::timeSlot
+				let ruleName = alert.metric;
+				for (const [key, meta] of Object.entries(result.metadata)) {
+					if (meta.configName && key.startsWith(alert.metric + '::')) {
+						ruleName = meta.configName;
+						break;
+					}
+				}
+				if (this.isMetricWarmingUp(ruleName)) {
+					this.logger?.debugSync('Suppressing alert during warm-up', {
+						component: LOG_COMPONENT,
+						metric: alert.metric,
+						rule: ruleName,
+					});
+					continue;
+				}
+
+				this.logger?.warnSync('Anomaly detected (worker thread)', {
 					component: LOG_COMPONENT,
-					metric: metricName,
-					reason: 'No significant change from last forecast',
+					metric: alert.metric,
+					deviceState: alert.deviceState,
+					value: alert.value,
+					method: alert.method,
+					severity: alert.severity,
+					confidence: alert.confidence,
+					deviation: alert.deviation,
 				});
-				continue;
+
+				const event: AnomalyEvent = {
+					agentUuid: this.deviceUuid || 'unknown',
+					deviceName: this.deviceName || 'Agent System',
+					deviceType: this.deviceType || 'system',
+					deviceState: alert.deviceState as CanonicalDeviceState,
+					metric: alert.metric,
+					timestampMs: Date.now(),
+					windowStartMs: Date.now() - (alert.windowSize * 20000),
+					windowEndMs: Date.now(),
+					observedValue: alert.value,
+					baseline: {
+						median: 0,
+						mean: alert.baselineMean,
+						stdDev: alert.baselineStdDev,
+						sampleCount: alert.windowSize,
+						method: alert.method as DetectionMethod,
+						source: (alert.baselineSource as 'buffer' | 'database') || 'buffer',
+					},
+					anomalyScore: alert.confidence,
+					confidence: alert.confidence,
+					severity: alert.severity as AnomalySeverity,
+					severityReason: alert.severityReason,
+					triggeredBy: [alert.method as DetectionMethod],
+					suppressed: false,
+					expectedRange: alert.expectedRange,
+					deviation: alert.deviation,
+					fingerprint: '',
+					cooldownSec: 30,
+					firstSeen: Date.now(),
+					consecutiveCount: 1,
+					eventCount: 1,
+				};
+
+				this.options.onAnomalyDetected?.(event);
+
+				if (this.config.alerts.mqtt && this.alertMqttClient?.isConnected()) {
+					const alertTopic = this.config.alerts.alertTopic || 'iotistica/alerts/anomaly';
+					const alertPayload = Buffer.from(JSON.stringify(event));
+					this.alertMqttClient.publish(alertTopic, alertPayload, { qos: 1, destinationTopic: alertTopic }).catch((error: unknown) => {
+						this.logger?.errorSync('Failed to publish anomaly event to MQTT destination', error as Error, {
+							component: LOG_COMPONENT, metric: event.metric, topic: alertTopic,
+						});
+					});
+				}
+
+				if (this.config.alerts.cloud && this.mqttManager?.isConnected() && this.deviceUuid) {
+					const topic = this.options.buildTopic?.(this.deviceUuid, 'events', 'anomaly');
+					if (topic) {
+						const msgIdGen = this.mqttManager.getMessageIdGenerator?.();
+						const msgId = msgIdGen?.generate();
+						const enrichedEvent = msgId ? { ...event, msgId } : event;
+						const payload: MqttPayload = { format: 'json', data: enrichedEvent };
+						this.mqttManager.publish(topic, payload, { qos: 1, retain: false }).catch((error: unknown) => {
+							this.logger?.errorSync('Failed to publish anomaly event to cloud MQTT', error as Error, {
+								component: LOG_COMPONENT, metric: event.metric, topic,
+							});
+						});
+					}
+				}
+			}
+		} catch (err) {
+			this.logger?.errorSync('Failed to handle worker result', err instanceof Error ? err : new Error(String(err)), {
+				component: LOG_COMPONENT,
+			});
+		}
+	}
+
+	private handleWorkerExport(exportJson: string): void {
+		try {
+			const exports = JSON.parse(exportJson) as Record<string, {
+				mean: number;
+				stdDev: number;
+				median: number;
+				mad: number;
+				sampleCount: number;
+			}>;
+
+			const now = Date.now();
+			for (const [key, stats] of Object.entries(exports)) {
+				const { metricName, deviceState, sourceId, timeSlot } = this.parseBufferKey(key);
+				this.storage?.storeBaselineFromStats(
+					metricName, stats, now, timeSlot, null, deviceState, sourceId,
+				).catch((err) => {
+					this.logger?.errorSync('[Anomaly] storeBaselineFromStats failed', err instanceof Error ? err : new Error(String(err)), {
+						component: LOG_COMPONENT,
+						metricName,
+						bufferKey: key,
+					});
+				});
 			}
 
-			const tttLabel = prediction.timeToThreshold?.estimatedSeconds
-				? `${(prediction.timeToThreshold.estimatedSeconds / 3600).toFixed(1)}h`
-				: undefined;
-			this.logger?.infoSync(
-				`Forecast: ${metricName}  ${prediction.current.toFixed(3)} → ${prediction.predictedNext.toFixed(3)}  trend=${prediction.trend}(${prediction.trendStrength.toFixed(2)})  confidence=${prediction.confidence.toFixed(2)}${tttLabel ? `  threshold_in=${tttLabel}` : ''}`,
-				{ component: LOG_COMPONENT },
-			);
+			this.logger?.infoSync('[Anomaly] Worker baseline export saved', {
+				component: LOG_COMPONENT,
+				count: Object.keys(exports).length,
+			});
+		} catch (err) {
+			this.logger?.errorSync('Failed to handle worker export', err instanceof Error ? err : new Error(String(err)), {
+				component: LOG_COMPONENT,
+			});
+		}
+	}
 
-			recordForecastResult(cadenceState, prediction, now);
-			predictions[bufferKey] = prediction;
-			const existingMetricPrediction = predictions[metricName];
-			if (!existingMetricPrediction || prediction.confidence >= existingMetricPrediction.confidence) {
-				predictions[metricName] = prediction;
+	private loadBaselinesForWorker(): void {
+		if (!this.anomalyWorker) return;
+		try {
+			const db = getDatabase();
+			const rows = db.prepare(
+				`SELECT metric, device_state, device_id, time_slot, mean, std_dev, median, mad, sample_count
+				 FROM anomaly_baselines
+				 WHERE sample_count >= 5
+				 ORDER BY calculated_at DESC`,
+			).all() as Array<{
+				metric: string; device_state: string; device_id: string; time_slot: number;
+				mean: number | null; std_dev: number | null; median: number | null; mad: number | null;
+				sample_count: number;
+			}>;
+
+			const baselines: Record<string, { mean: number; stdDev: number; median: number; mad: number; sampleCount: number }> = {};
+			for (const row of rows) {
+				const key = `${row.metric}::${row.time_slot}`;
+				if (baselines[key]) continue;
+				baselines[key] = {
+					mean: row.mean ?? 0,
+					stdDev: row.std_dev ?? 0,
+					median: row.median ?? 0,
+					mad: row.mad ?? 0,
+					sampleCount: row.sample_count,
+				};
+			}
+
+			this.anomalyWorker.loadBaselines(JSON.stringify(baselines));
+			this.logger?.infoSync('[Anomaly] Loaded baselines from DB via JS bridge', {
+				component: LOG_COMPONENT,
+				count: Object.keys(baselines).length,
+			});
+		} catch (err) {
+			this.logger?.errorSync('[Anomaly] Failed to load baselines for worker', err instanceof Error ? err : new Error(String(err)), {
+				component: LOG_COMPONENT,
+			});
+		}
+	}
+
+	/**
+	 * Process a batch of lightweight feed readings through the Rust engine.
+	 * Replaces the old per-point processDataPoint + flushBatch path.
+	 */
+	processFeedBatchNative(
+		readings: Array<{m: string; v: number; ts: number; did: string; ds: string; q?: string; w?: boolean; src?: string; unit?: string; dn?: string}>,
+		sourceName: string,
+		protocol: string,
+	): void {
+		if (readings.length === 0) return;
+
+		// Record observed metrics on the JS side (lightweight — avoids round-tripping
+		// 2000 ObservedMetric structs through Rust JSON serialization every batch)
+		const ts = Date.now();
+		for (const r of readings) {
+			const key = AnomalyDetectionService.observedMetricsKey(r.m, r.did);
+			const existing = this.observedMetrics.get(key);
+			if (existing) {
+				existing.lastSeenAt = ts;
+				existing.pendingCount++;
+			} else {
+				this.observedMetrics.set(key, {
+					name: r.m,
+					sourceId: r.did,
+					source: r.dn || sourceName,
+					protocol: protocol || undefined,
+					unit: r.unit,
+					lastSeenAt: ts,
+					pendingCount: 1,
+				});
+			}
+			const srcName = r.dn || sourceName;
+			if (srcName && protocol && !this.observedSourceNames.has(srcName)) {
+				this.observedSourceNames.set(srcName, protocol);
 			}
 		}
 
-		return Object.keys(predictions).length > 0 ? predictions : undefined;
+		if (!this.anomalyWorker) {
+			this.logger?.warnSync('No anomaly worker available — dropping feed batch', {
+				component: LOG_COMPONENT, readingCount: readings.length,
+			});
+			return;
+		}
+
+		try {
+			this.anomalyWorker.sendBatch(JSON.stringify(readings), sourceName, protocol);
+		} catch (err) {
+			this.logger?.errorSync('[Anomaly] sendBatch FAILED', err instanceof Error ? err : new Error(String(err)), {
+				component: LOG_COMPONENT,
+				readingCount: readings.length,
+				sourceName,
+			});
+		}
 	}
 
 	/**
@@ -1304,11 +1076,6 @@ export class AnomalyDetectionService {
 	*/
 	stop(): void {
 		this.enabled = false;
-		this.buffers.clear();
-		this.alertManager = new AlertManager(
-			this.config.alerts.maxQueueSize,
-			this.config.alerts.cooldownMs
-		);
 
 		// Stop baseline save timer
 		if (this.baselineSaveTimer) {
@@ -1320,6 +1087,20 @@ export class AnomalyDetectionService {
 		if (this.storage) {
 			this.storage.stop();
 			this.storage = undefined;
+		}
+
+		// Stop anomaly worker thread
+		if (this.anomalyWorker) {
+			try {
+				this.anomalyWorker.stop();
+				this.logger?.infoSync('Anomaly worker thread stopped', { component: LOG_COMPONENT });
+			} catch (err) {
+				this.logger?.warnSync('Error stopping anomaly worker', {
+					component: LOG_COMPONENT,
+					error: err instanceof Error ? err.message : String(err),
+				});
+			}
+			this.anomalyWorker = null;
 		}
 
 		// Disconnect alert MQTT client if active
@@ -1365,6 +1146,27 @@ export class AnomalyDetectionService {
 			});
 		}
 
+		// Track activation time for newly added metric rules
+		if (config.metrics) {
+			const now = Date.now();
+			for (const m of config.metrics) {
+				if (m.enabled && !this.ruleActivatedAt.has(m.name)) {
+					this.ruleActivatedAt.set(m.name, now);
+					this.logger?.infoSync('Warm-up started for new metric rule', {
+						component: LOG_COMPONENT,
+						metric: m.name,
+						warmupMs: this.warmupPeriodMs,
+					});
+				}
+			}
+			// Clean up activation records for removed rules
+			for (const name of this.ruleActivatedAt.keys()) {
+				if (!config.metrics.some(m => m.name === name)) {
+					this.ruleActivatedAt.delete(name);
+				}
+			}
+		}
+
 		// Remove in-memory state for metrics no longer present in configuration.
 		// This avoids stale buffers/scores after dashboard metric deletions.
 		// IMPORTANT: use getMetricConfig() (same fuzzy matching as processDataPoint) rather
@@ -1377,14 +1179,14 @@ export class AnomalyDetectionService {
 		);
 		let prunedMetrics = 0;
 		if (!hasBroadRules) {
-			for (const bufferKey of Array.from(this.buffers.keys())) {
+			for (const bufferKey of Array.from(this.anomalyScores.keys())) {
 				const { metricName } = this.parseBufferKey(bufferKey);
 				if (!this.getMetricConfig(metricName)) {
-					this.buffers.delete(bufferKey);
 					this.bufferRuleMap.delete(bufferKey);
 					this.anomalyScores.delete(bufferKey);
 					this.anomalyMetadata.delete(bufferKey);
-					this.predictionCadenceState.delete(bufferKey);
+					this.scoreByMetric.delete(metricName);
+					this.metadataByMetric.delete(metricName);
 					this.unconfiguredMetricLogCounts.delete(metricName);
 					prunedMetrics++;
 				}
@@ -1408,12 +1210,7 @@ export class AnomalyDetectionService {
 			});
 		}
 
-		if (config.predictions?.cadence) {
-			this.predictionCadence = {
-				...this.predictionCadence,
-				...config.predictions.cadence,
-			};
-		}
+		this.pushConfigToWorker();
 
 		this.logger?.infoSync('Anomaly detection configuration updated', {
 			component: LOG_COMPONENT,
@@ -1460,8 +1257,11 @@ export class AnomalyDetectionService {
 		);
 
 		if (hasCoverage) {
-			// Sufficient baselines exist - skip warm-up by backdating startup timestamp
-			this.startupTimestamp = Date.now() - this.warmupPeriodMs;
+			// Sufficient baselines exist — skip warm-up for metrics that have coverage
+			const expired = Date.now() - this.warmupPeriodMs;
+			for (const name of enabledMetrics) {
+				this.ruleActivatedAt.set(name, expired);
+			}
 			this.logger?.infoSync('Skipping warm-up period - sufficient baselines exist', {
 				component: LOG_COMPONENT,
 				coveragePercent: (coveragePercent * 100).toFixed(1) + '%',
@@ -1495,82 +1295,15 @@ export class AnomalyDetectionService {
 			return;
 		}
 
-		const now = Date.now();
-		let attemptedCount = 0;
-		let persistedCount = 0;
-		let failedCount = 0;
-		let skippedCount = 0;
-		const persistedMetricSamples: string[] = [];
-
-		// Minimum samples required for statistical baseline (default: 5 samples = ~5 minutes at 60s interval)
-		const minSamples = this.config.storage?.minSamples ?? 5;
-
-		// Debug: Log buffer sizes before saving
-		const bufferSizes: Record<string, number> = {};
-		for (const [metricName, buffer] of this.buffers.entries()) {
-			bufferSizes[metricName] = buffer.size;
-		}
-
-		this.logger?.debugSync('Baseline save starting', {
-			component: LOG_COMPONENT,
-			minSamples,
-			bufferSizes,
-		});
-
-		// Save all baselines in parallel
-		const savePromises: Promise<void>[] = [];
-
-		for (const [bufferKey, buffer] of this.buffers.entries()) {
-			const { metricName, deviceState, deviceId } = this.parseBufferKey(bufferKey);
-			if (buffer.size >= minSamples) {
-				const profile = this.getProfileForMetric(metricName);
-				savePromises.push(
-					this.storage
-						.storeBaseline(metricName, buffer, now, -1, profile, deviceState, deviceId)
-						.then(() => {
-							persistedCount++;
-							if (persistedMetricSamples.length < 12) {
-								persistedMetricSamples.push(metricName);
-							}
-						})
-						.catch(error => {
-							failedCount++;
-							this.logger?.errorSync('Failed to save baseline', error as Error, {
-								component: LOG_COMPONENT,
-								metric: metricName,
-								deviceState,
-								deviceId,
-								profile,
-							});
-						})
-				);
-				attemptedCount++;
-			} else {
-				this.logger?.infoSync('Skipping baseline save - insufficient samples', {
+		if (this.anomalyWorker) {
+			try {
+				this.anomalyWorker.requestExport();
+			} catch (err) {
+				this.logger?.errorSync('[Anomaly] Failed to request baseline export from worker', err instanceof Error ? err : new Error(String(err)), {
 					component: LOG_COMPONENT,
-					metric: metricName,
-					deviceState,
-					deviceId,
-					bufferSize: buffer.size,
-					required: minSamples,
 				});
-				skippedCount++;
 			}
 		}
-
-		// Wait for all saves to complete
-		await Promise.all(savePromises);
-
-		this.logger?.infoSync('Baseline persistence summary', {
-			component: LOG_COMPONENT,
-			attempted: attemptedCount,
-			persisted: persistedCount,
-			failed: failedCount,
-			skipped: skippedCount,
-			totalBuffers: this.buffers.size,
-			minSamples,
-			samplePersistedMetrics: persistedMetricSamples,
-		});
 	}
 
 	/**
@@ -1583,18 +1316,20 @@ export class AnomalyDetectionService {
 	* save cycle. Public for the admin UI's "Clear all" action on the Baselines tab.
 	*/
 	clearBaselines(): void {
-		const clearedBuffers: string[] = [];
-		for (const [bufferKey, buffer] of this.buffers.entries()) {
-			resetBuffer(buffer);
-			this.anomalyScores.delete(bufferKey);
-			this.anomalyMetadata.delete(bufferKey);
-			clearedBuffers.push(bufferKey);
+		if (this.anomalyWorker) {
+			try { this.anomalyWorker.clear(); } catch { /* intentional */ }
 		}
 
-		this.logger?.infoSync('Cleared all in-memory anomaly buffers', {
+		const count = this.anomalyScores.size;
+		this.anomalyScores.clear();
+		this.anomalyMetadata.clear();
+		this.bufferRuleMap.clear();
+		this.scoreByMetric.clear();
+		this.metadataByMetric.clear();
+
+		this.logger?.infoSync('Cleared all anomaly state', {
 			component: LOG_COMPONENT,
-			count: clearedBuffers.length,
-			clearedBuffers,
+			count,
 		});
 	}
 
@@ -1638,30 +1373,31 @@ export class AnomalyDetectionService {
 			metricPattern,
 		});
 
-		// Clear in-memory buffers to start fresh learning for new profile
-		// (Database baselines are preserved, filtered by profile when queried)
-		const clearedBuffers: string[] = [];
+		// Clear in-memory state for matching metrics so the worker relearns from scratch.
+		// Database baselines are preserved — filtered by profile when queried.
+		const clearedKeys: string[] = [];
 		const regex = new RegExp(metricPattern.replace(/%/g, '.*'));
 
-		for (const [bufferKey, buffer] of this.buffers.entries()) {
+		for (const bufferKey of Array.from(this.anomalyScores.keys())) {
 			const { metricName } = this.parseBufferKey(bufferKey);
-			if (metricName.match(regex)) {
-				buffer.size = 0; // Reset buffer
-				buffer.sum = 0;
-				buffer.sumSquares = 0;
-				buffer.mean = 0;
-				buffer.variance = 0;
+			if (regex.test(metricName)) {
 				this.anomalyScores.delete(bufferKey);
 				this.anomalyMetadata.delete(bufferKey);
-				clearedBuffers.push(bufferKey);
+				this.scoreByMetric.delete(metricName);
+				this.metadataByMetric.delete(metricName);
+				clearedKeys.push(bufferKey);
 			}
 		}
 
-		this.logger?.infoSync('Reset in-memory buffers for new profile', {
+		if (this.anomalyWorker) {
+			try { this.anomalyWorker.clear(); } catch { /* intentional */ }
+		}
+
+		this.logger?.infoSync('Reset anomaly state for new profile', {
 			component: LOG_COMPONENT,
 			newProfile,
-			clearedBuffers,
-			count: clearedBuffers.length,
+			clearedKeys,
+			count: clearedKeys.length,
 			note: 'Historical baselines preserved in database',
 		});
 
@@ -1669,143 +1405,23 @@ export class AnomalyDetectionService {
 		this.metricProfiles.set(metricPattern, newProfile);
 	}
 
-	/**
-	* Get profile for a metric (extracts from metric name prefix)
-	* Returns profile from cache or null for system metrics
-	*/
-	private getProfileForMetric(metricName: string): string | null {
-		// Check cached profile mappings
-		for (const [pattern, profile] of this.metricProfiles.entries()) {
-			const regex = new RegExp(pattern.replace(/%/g, '.*'));
-			if (metricName.match(regex)) {
-				return profile;
-			}
-		}
-
-		// System metrics (cpu_usage, memory_percent, etc.) don't have profile
-		if (metricName.startsWith('modbus_') || metricName.startsWith('opcua_') || metricName.startsWith('snmp_')) {
-			this.logger?.debugSync('Protocol metric without profile mapping', {
-				component: LOG_COMPONENT,
-				metric: metricName,
-				note: 'Consider calling setProfileForMetrics()',
-			});
-		}
-
-		return null; // System metric or no profile mapping
-	}
-
-	/**
-	* Validate a baseline loaded from storage before using it for anomaly detection.
-	*
-	* Checks (all must pass):
-	*   1. metric        — must match the current data point metric
-	*   2. device_state  — must match the resolved device state
-	*   3. sample_count  — must meet the minimum samples requirement
-	*   4. calculated_at — must not exceed max age (default: 7 days, configurable via storage.baselineMaxAgeDays)
-	*   5. profile       — must match current profile when both sides are non-null
-	*   6. time_slot     — must match current time slot when seasonality is active
-	*
-	* Returns false if any check fails; the caller should set dbBaseline = null and rely on buffer stats.
-	*/
-	private isBaselineValid(
-		baseline: AnomalyBaselineRecord,
-		dataPoint: DataPoint,
-		config: MetricConfig,
-		timeSlot: number,
-		minimumSamples: number
-	): boolean {
-		// 1. Metric identity
-		if (baseline.metric !== dataPoint.metric) {
-			this.logger?.warnSync('Baseline metric mismatch — discarding', {
-				component: LOG_COMPONENT,
-				baselineMetric: baseline.metric,
-				currentMetric: dataPoint.metric,
-			});
-			return false;
-		}
-
-		// 2. Device state
-		const currentState = this.resolveDeviceState(dataPoint);
-		if (baseline.device_state !== currentState) {
-			this.logger?.debugSync('Baseline device_state mismatch — discarding', {
-				component: LOG_COMPONENT,
-				metric: dataPoint.metric,
-				baselineState: baseline.device_state,
-				currentState,
-			});
-			return false;
-		}
-
-		// 3. Minimum samples
-		if (baseline.sample_count < minimumSamples) {
-			this.logger?.debugSync('Baseline sample_count below minimum — discarding', {
-				component: LOG_COMPONENT,
-				metric: dataPoint.metric,
-				baselineSamples: baseline.sample_count,
-				minimumSamples,
-			});
-			return false;
-		}
-
-		// 4. Baseline age
-		const maxAgeDays = this.config.storage?.baselineMaxAgeDays ?? 7;
-		const maxAgeMs = maxAgeDays * 24 * 60 * 60 * 1000;
-		const ageMs = Date.now() - baseline.calculated_at;
-		if (ageMs > maxAgeMs) {
-			this.logger?.warnSync('Baseline is stale — discarding', {
-				component: LOG_COMPONENT,
-				metric: dataPoint.metric,
-				ageHours: Math.round(ageMs / 3600000),
-				maxAgeDays,
-			});
-			return false;
-		}
-
-		// 5. Profile — only reject when both sides explicitly specify a profile and they differ
-		const currentProfile = this.getProfileForMetric(dataPoint.metric);
-		if (currentProfile !== null && baseline.profile !== null && baseline.profile !== currentProfile) {
-			this.logger?.debugSync('Baseline profile mismatch — discarding', {
-				component: LOG_COMPONENT,
-				metric: dataPoint.metric,
-				baselineProfile: baseline.profile,
-				currentProfile,
-			});
-			return false;
-		}
-
-		// 6. Time slot — only check when seasonality is active and the baseline is not an overall (-1) slot
-		const seasonality = config.seasonality || 'none';
-		if (seasonality !== 'none' && baseline.time_slot !== -1 && baseline.time_slot !== timeSlot) {
-			this.logger?.debugSync('Baseline time_slot mismatch — discarding', {
-				component: LOG_COMPONENT,
-				metric: dataPoint.metric,
-				baselineTimeSlot: baseline.time_slot,
-				currentTimeSlot: timeSlot,
-				seasonality,
-			});
-			return false;
-		}
-
-		return true;
-	}
-
-	private getBufferKey(metricName: string, deviceState: CanonicalDeviceState, deviceId: string): string {
-		return buildBufferKey(metricName, deviceState, deviceId);
-	}
-
-	private parseBufferKey(bufferKey: string): { metricName: string; deviceState: CanonicalDeviceState; deviceId: string } {
+	private parseBufferKey(bufferKey: string): { metricName: string; deviceState: CanonicalDeviceState; sourceId: string; timeSlot: number } {
 		return decodeBufferKey(bufferKey);
 	}
 
-	private resolveDeviceState(dataPoint: DataPoint): CanonicalDeviceState {
-		return resolveDataPointDeviceState(dataPoint, this.deviceType);
+	private updateScoreIndex(bufferKey: string, score: number): void {
+		this.anomalyScores.set(bufferKey, score);
+		const { metricName } = this.parseBufferKey(bufferKey);
+		const existing = this.scoreByMetric.get(metricName);
+		if (existing === undefined || score > existing) {
+			this.scoreByMetric.set(metricName, score);
+		}
 	}
 
-	private resolveEventDeviceType(dataPoint: DataPoint): Protocol {
-		return resolveDataPointEventDeviceType(dataPoint, this.deviceType, this.logger);
+	private updateMetadataIndex(bufferKey: string, meta: { threshold: number; methods: string[]; samples: number }): void {
+		this.anomalyMetadata.set(bufferKey, meta);
+		const { metricName } = this.parseBufferKey(bufferKey);
+		this.metadataByMetric.set(metricName, meta);
 	}
 
-	private resolveDeviceId(dataPoint: DataPoint): string {
-		return resolveDataPointDeviceId(dataPoint);
-	}
 }

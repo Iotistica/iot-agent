@@ -28,6 +28,19 @@ export function naturalKey(sourceSystem: string | undefined | null, endpointName
 	return `${sourceSystem ?? ''}\0${endpointName}\0${deviceKey}\0${rawName}`;
 }
 
+// Separates an optional equipment scope from the raw point name inside the persisted raw_name.
+const SCOPE_SEPARATOR = '\u001f';
+
+/** Distinguishes same-named points under different equipment when the device key is shared. */
+export function scopeRawName(scope: string | undefined, rawName: string): string {
+	return scope ? `${scope}${SCOPE_SEPARATOR}${rawName}` : rawName;
+}
+
+export function unscopeRawName(scopedRawName: string): string {
+	const index = scopedRawName.indexOf(SCOPE_SEPARATOR);
+	return index < 0 ? scopedRawName : scopedRawName.slice(index + 1);
+}
+
 /** Deterministic, zero-I/O, synchronous — see plan §3. Never call this with anything other than fields already present on the reading. */
 export function computeProvisionalPointId(sourceSystem: string | undefined | null, endpointName: string, deviceKey: string, rawName: string): string {
 	return uuidv5(naturalKey(sourceSystem, endpointName, deviceKey, rawName), POINT_NAME_UUID_NAMESPACE);

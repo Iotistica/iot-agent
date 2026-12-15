@@ -641,7 +641,7 @@ impl NativeIpcConsumer {
         let shed_readings = Arc::clone(&self.shed_readings);
 
         let handle = std::thread::Builder::new()
-            .name(format!("ipc-consumer-{}", config.endpoint_name))
+            .name(format!("iot-ipc-{}", config.endpoint_name))
             .spawn(move || {
                 reader_loop(config, shutdown, state, shed_readings, tsfn_batch, tsfn_control, tsfn_state);
             })

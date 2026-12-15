@@ -23,7 +23,6 @@ import { deviceNameSuffixFor, toDeviceUuid } from "../db/models/device.model.js"
 import { EndpointModel, type Endpoint } from "../db/models/endpoint.model.js";
 import { DeviceModel } from "../db/models/device.model.js";
 import { getDatabase } from "../db/sqlite.js";
-import { encodeIfUuid } from "../mqtt/codec.js";
 import { createIdentities, resolveEndpoints } from "../points/configured-point-resolver.js";
 import { canonicalizeAddress } from "../points/canonical-address.js";
 import { resolveMqttConfiguredFields } from "../points/mqtt-configured-fields.js";
@@ -265,6 +264,7 @@ export class AdapterManager extends EventEmitter {
 	private circuitBreakerDropped = 0;
 	private lastCircuitBreakerLogAt = 0;
 	private normNameLoggedSources = new Set<string>();
+	private deviceIdMap: Map<string, string> = new Map();
 	private config: AdapterConfig;
 	private deviceUuid: string;
 	private running = false;
@@ -299,9 +299,11 @@ export class AdapterManager extends EventEmitter {
 		const opcuaStates = new Map<string, OpcuaIdentityState | undefined>();
 		const mqttSnapshot: { sources?: MqttSourceRows; value?: string } = {};
 		return dataPoints.map((point) => {
-			// Source name for normalization: adapter-provided override first,
-			// otherwise the raw endpoint/connection name every adapter sets.
-			const sourceName = point.normalizationDeviceName || point.deviceName;
+			// Device identity for normalization: adapter-resolved per-point
+			// identity first, then source-level metadata.deviceId config,
+			// then fall back to endpoint name.
+			const configuredDeviceId = this.deviceIdMap.get(point.deviceName);
+			const sourceName = point.normalizationDeviceName || configuredDeviceId || point.deviceName;
 
 			const normLogKey = `${point.protocol}:${sourceName}`;
 			if (!this.normNameLoggedSources.has(normLogKey)) {
@@ -529,6 +531,12 @@ export class AdapterManager extends EventEmitter {
 			if (endpointUuid && typeof device.name === "string") {
 				map.set(device.name, endpointUuid);
 			}
+			const deviceId =
+				(typeof device.metadata?.deviceId === "string" && device.metadata.deviceId.trim()) ||
+				(typeof device.connection?.displayName === "string" && device.connection.displayName.trim());
+			if (deviceId && typeof device.name === "string") {
+				this.deviceIdMap.set(device.name, deviceId);
+			}
 		}
 		return map;
 	}
@@ -545,7 +553,7 @@ export class AdapterManager extends EventEmitter {
 			includeTimestamp: dbOutput.include_timestamp,
 			includeDeviceName: dbOutput.include_device_name,
 		};
-		const socket: ISocketServer = new RustSocketServer(outputConfig, this.logger, `ipc-${protocol}`);
+		const socket: ISocketServer = new RustSocketServer(outputConfig, this.logger, `iot-${protocol}`);
 		await socket.start();
 		this.socketServers.set(protocol, socket);
 		return socket;
@@ -627,21 +635,13 @@ export class AdapterManager extends EventEmitter {
 			// declaring the whole flat list under the connection's name, which
 			// would land every logical device's fields in one wrong bucket.
 			if (Array.isArray(dataPoints) && dataPoints.length > 0) {
-				const fieldsByDevice = groupFieldNamesByOwningDevice(name, dataPoints, (owner, keptUuid, ignoredUuid) => {
-					this.logger.warn(
-						`Conflicting device_uuid tags for owning device "${owner}": keeping "${keptUuid}", ignoring "${ignoredUuid}"`,
-					);
-				});
+				const fields = dataPoints
+					.map((dp: any) => dp.name ?? dp.metric ?? dp.registerName)
+					.filter((f: unknown): f is string => typeof f === 'string' && f.length > 0);
 
-				for (const [ownerDeviceName, { fields, deviceUuid }] of fieldsByDevice) {
-					// Same source-provided identity telemetry uses (see
-					// resolveEnrichedDeviceName/enrichWithEndpointUuid above) — schema
-					// declarations must land in the same downstream device bucket as
-					// the reading data they describe, not a bucket derived from the
-					// connection-level map alone.
-					const resolved = resolveEnrichedDeviceName(ownerDeviceName, undefined, deviceUuid, uuidMap);
+				if (fields.length > 0) {
 					socket.sendControl(
-						{ __control: "device-schema", protocol, deviceName: resolved?.deviceName ?? ownerDeviceName, fields },
+						{ __control: "device-schema", protocol, fields },
 						protocol,
 					);
 				}
@@ -650,11 +650,12 @@ export class AdapterManager extends EventEmitter {
 		adapter.on("device-disconnected", (name: string) =>
 			this.logger.warn(`${label} device disconnected: ${name}`),
 		);
-		adapter.on("device-error", (name: string, err: Error | string) =>
+		adapter.on("device-error", (name: string, err: Error | string) => {
 			this.logger.error(
 				`${label} device error [${name}]: ${err instanceof Error ? err.message : err}`,
-			),
-		);
+			);
+			this.emit("device-error", name, err, protocol);
+		});
 		// Generic for every protocol built on BaseProtocolAdapter — each adapter's own
 		// emit always carries its own canonical `protocol` field (never the group-name
 		// `protocol` param this function was called with, which can differ from the real
@@ -1211,6 +1212,10 @@ export class AdapterManager extends EventEmitter {
 					securityPolicy: connection.securityPolicy,
 					username: connection.username,
 					password: connection.password,
+					sessionTimeoutMs: connection.sessionTimeout,
+					sessionRetryLimit: connection.sessionRetryLimit,
+					sessionRetryIntervalMs: connection.sessionRetryInterval,
+					keepAliveIntervalMs: connection.keepAliveInterval,
 					certificateTrustMode: connection.certificateTrustMode,
 				});
 
@@ -1228,7 +1233,7 @@ export class AdapterManager extends EventEmitter {
 					deviceUuid: undefined,
 					protocol: "opcua",
 					resolvedDisplayName: undefined,
-					deviceDisplayName: undefined,
+					deviceDisplayName: (typeof dp.device_name === 'string' && dp.device_name.trim()) || undefined,
 					sourceEndpointName: device.name,
 					pointUuid: undefined,
 					unit: dp.unit as string | undefined,
@@ -1236,7 +1241,7 @@ export class AdapterManager extends EventEmitter {
 					rawObjectName: undefined,
 					rawPointName: dp.name as string | undefined,
 					normalizationName: undefined,
-					normalizationDeviceName: undefined,
+					normalizationDeviceName: (typeof dp.device_name === 'string' && dp.device_name.trim()) || this.deviceIdMap.get(device.name) || device.name,
 				}));
 
 				const publishInterval = (device.connection as any)?.publishingInterval ?? (device as any).pollInterval ?? 1000;
@@ -1309,7 +1314,7 @@ export class AdapterManager extends EventEmitter {
 		// Initial evidence collection
 		for (const device of dbDevices) {
 			const subscriber = this.rustOpcuaSubscribers.get(device.name);
-			if (!subscriber || !subscriber.isConnected()) continue;
+			if (!subscriber?.isConnected()) continue;
 			void this.collectRustOpcuaEvidence(device, subscriber, uuidMap);
 		}
 	}
@@ -1496,113 +1501,195 @@ export class AdapterManager extends EventEmitter {
 				mqttConfig = this.config.mqtt.config;
 			} else {
 				const dbDevices = await EndpointModel.getEnabled("mqtt");
-				const brokerUrl = process.env.MQTT_BROKER_URL;
-				if (!brokerUrl)
-					throw new Error(
-						"MQTT_BROKER_URL is required for MQTT adapter startup",
-					);
-				let brokerHost: string;
-				let brokerPort: number;
-				try {
-					const url = new URL(brokerUrl);
-					brokerHost = url.hostname;
-					brokerPort = parseInt(url.port) || 1883;
-				} catch (error) {
-					throw new Error(
-						`Failed to parse MQTT broker URL '${brokerUrl}': ${error}`,
-					);
+				const defaultBrokerUrl = process.env.MQTT_BROKER_URL;
+
+				// Group endpoints by resolved broker URL (per-endpoint brokerUrl takes precedence).
+				const brokerGroups = new Map<string, typeof dbDevices>();
+				for (const d of dbDevices) {
+					const conn = d.connection as any;
+					let resolved = conn?.brokerUrl || '';
+					if (!resolved && typeof conn?.host === 'string' && conn.host) {
+						const port = typeof conn.port === 'number' ? conn.port : 1883;
+						resolved = `mqtt://${conn.host}:${port}`;
+					}
+					resolved = resolved || defaultBrokerUrl;
+					if (!resolved) {
+						this.logger.warn(`MQTT endpoint '${d.name}' has no brokerUrl and MQTT_BROKER_URL is not set — skipping`);
+						continue;
+					}
+					const existing = brokerGroups.get(resolved);
+					if (existing) existing.push(d);
+					else brokerGroups.set(resolved, [d]);
 				}
-				mqttConfig = {
-					broker: {
-						host: brokerHost,
-						port: brokerPort,
-						username: process.env.MQTT_USERNAME,
-						password: process.env.MQTT_PASSWORD,
-					},
-					qos: 1,
-					reconnect: {
-						period: 1000,
-						maxAttempts: 10,
-						strategy: "fixed",
-						maxPeriod: 1000,
-						jitterRatio: 0,
-					},
-					devices: dbDevices.map((d) => {
-						const conn = d.connection as any;
-						// baseTopic is the new field; fall back to legacy topic
-						const base: string = conn.baseTopic || conn.topic || '';
-						const subTopic = base
-							? `${base}/#`
-							: encodeIfUuid(d.name);
-						return {
-							uuid: d.uuid,
-							name: d.name,
-							enabled: d.enabled,
-							baseTopic: base,
-							subscriptionTopic: subTopic,
-							qos: conn.qos || 1,
-							dataType: conn.dataType || "float32",
-							unit: conn.unit,
-							precision: Number.isFinite(conn.precision)
-								? Number(conn.precision)
-								: undefined,
-							metric: conn.metric,
-							deviceId: conn.deviceId,
-							timestampField: conn.timestampField,
-							metrics: Array.isArray(conn.metrics)
-								? conn.metrics.map((metric: any) => ({
-									field: metric.field,
-									metric: metric.metric,
-									unit: metric.unit,
-									type: metric.type,
-									precision: Number.isFinite(metric.precision)
-										? Number(metric.precision)
+
+				if (brokerGroups.size === 0 && dbDevices.length > 0) {
+					throw new Error('No MQTT endpoints have a brokerUrl and MQTT_BROKER_URL is not set');
+				}
+
+				// Stop adapters for brokers that no longer have endpoints.
+				for (const [group, protocol] of this.groupProtocol) {
+					if (protocol !== "mqtt") continue;
+					const adapterBrokerUrl = (this.adapters.get(group) as any)?._brokerUrl as string | undefined;
+					if (adapterBrokerUrl && !brokerGroups.has(adapterBrokerUrl)) {
+						const old = this.adapters.get(group);
+						if (old && typeof old.stop === "function") await old.stop();
+						this.adapters.delete(group);
+						this.groupProtocol.delete(group);
+					}
+				}
+
+				for (const [resolvedBrokerUrl, groupEndpoints] of brokerGroups) {
+					let brokerHost: string;
+					let brokerPort: number;
+					let brokerUsername: string | undefined;
+					let brokerPassword: string | undefined;
+					try {
+						const url = new URL(resolvedBrokerUrl);
+						brokerHost = url.hostname;
+						brokerPort = parseInt(url.port) || 1883;
+						brokerUsername = url.username || undefined;
+						brokerPassword = url.password || undefined;
+					} catch (error) {
+						throw new Error(
+							`Failed to parse MQTT broker URL '${resolvedBrokerUrl}': ${error}`,
+						);
+					}
+
+					// Use env-var credentials as fallback when URL doesn't carry them.
+					if (!brokerUsername) brokerUsername = process.env.MQTT_USERNAME;
+					if (!brokerPassword) brokerPassword = process.env.MQTT_PASSWORD;
+
+					const groupKey = brokerGroups.size === 1 ? 'mqtt' : `mqtt:${brokerHost}:${brokerPort}`;
+
+					mqttConfig = {
+						broker: {
+							host: brokerHost,
+							port: brokerPort,
+							username: brokerUsername,
+							password: brokerPassword,
+						},
+						qos: 1,
+						reconnect: {
+							period: 1000,
+							maxAttempts: 10,
+							strategy: "fixed",
+							maxPeriod: 1000,
+							jitterRatio: 0,
+						},
+						devices: groupEndpoints.map((d) => {
+							const conn = d.connection as any;
+							const base: string = conn.baseTopic || conn.topic || '';
+							const subTopic = base
+								? `${base}/#`
+								: '#';
+							return {
+								uuid: d.uuid,
+								name: d.name,
+								enabled: d.enabled,
+								baseTopic: base,
+								subscriptionTopic: subTopic,
+								qos: conn.qos || 1,
+								dataType: conn.dataType || "float32",
+								unit: conn.unit,
+								precision: Number.isFinite(conn.precision)
+									? Number(conn.precision)
+									: undefined,
+								metric: conn.metric,
+								deviceId: conn.deviceId,
+								deviceIdentityField: (typeof d.metadata?.deviceIdentityField === 'string' && d.metadata.deviceIdentityField.trim()) || undefined,
+								timestampField: conn.timestampField,
+								metrics: Array.isArray(conn.metrics)
+									? conn.metrics.map((metric: any) => ({
+										field: metric.field,
+										metric: metric.metric,
+										unit: metric.unit,
+										type: metric.type,
+										precision: Number.isFinite(metric.precision)
+											? Number(metric.precision)
+											: undefined,
+									}))
+									: undefined,
+								autoMetrics: Boolean(conn.autoMetrics ?? true),
+								defaultUnits:
+									conn.defaultUnits &&
+									typeof conn.defaultUnits === "object"
+										? Object.entries(conn.defaultUnits).reduce<
+												Record<string, string>
+											>((acc, [key, value]) => {
+												if (
+													typeof key === "string" &&
+													key.trim() &&
+													typeof value === "string" &&
+													value.trim()
+												)
+													acc[key] = value;
+												return acc;
+											}, {})
 										: undefined,
-								}))
-								: undefined,
-							autoMetrics: Boolean(conn.autoMetrics ?? true),
-							defaultUnits:
-								conn.defaultUnits &&
-								typeof conn.defaultUnits === "object"
-									? Object.entries(conn.defaultUnits).reduce<
-											Record<string, string>
-										>((acc, [key, value]) => {
+								defaultPrecisions:
+									conn.defaultPrecisions &&
+									typeof conn.defaultPrecisions === "object"
+										? Object.entries(
+											conn.defaultPrecisions,
+										).reduce<Record<string, number>>((acc, [key, value]) => {
 											if (
 												typeof key === "string" &&
-												key.trim() &&
-												typeof value === "string" &&
-												value.trim()
+													key.trim() &&
+													Number.isFinite(value)
 											)
-												acc[key] = value;
+												acc[key] = Number(value);
 											return acc;
 										}, {})
-									: undefined,
-							defaultPrecisions:
-								conn.defaultPrecisions &&
-								typeof conn.defaultPrecisions === "object"
-									? Object.entries(
-										conn.defaultPrecisions,
-									).reduce<Record<string, number>>((acc, [key, value]) => {
-										if (
-											typeof key === "string" &&
-												key.trim() &&
-												Number.isFinite(value)
-										)
-											acc[key] = Number(value);
+										: undefined,
+								allowArrayMetrics: Boolean(conn.allowArrayMetrics),
+								subTopicDataTypes: Array.isArray(d.data_points)
+									? (d.data_points as unknown as any[]).reduce((acc: Record<string, string>, dp: any) => {
+										if (dp.subTopic && dp.dataType) acc[dp.subTopic] = dp.dataType;
 										return acc;
 									}, {})
 									: undefined,
-							allowArrayMetrics: Boolean(conn.allowArrayMetrics),
-							subTopicDataTypes: Array.isArray(d.data_points)
-								? (d.data_points as unknown as any[]).reduce((acc: Record<string, string>, dp: any) => {
-									if (dp.subTopic && dp.dataType) acc[dp.subTopic] = dp.dataType;
-									return acc;
-								}, {})
-								: undefined,
-						};
-					}),
-					logging: { level: "info", enableConsole: false, enableFile: false },
-				};
+							};
+						}),
+						logging: { level: "info", enableConsole: false, enableFile: false },
+					};
+
+					// Rebuild class-level UUID map for this group's endpoints.
+					const newMap = this.buildUuidMap(mqttConfig.devices);
+					for (const [k, v] of newMap) this.mqttEndpointUuidByName.set(k, v);
+
+					// Hot-update subscriptions without reconnecting if adapter for this broker exists.
+					const existingAdapter = this.adapters.get(groupKey) as
+						| MqttAdapter
+						| undefined;
+					if (existingAdapter) {
+						this.logger.info(
+							`MQTT adapter for ${brokerHost}:${brokerPort} already running — applying hot device update`,
+						);
+						await existingAdapter.updateDevices(mqttConfig.devices);
+						continue;
+					}
+
+					const socket = await this.createSocketServer("mqtt");
+					const adapter = new MqttAdapter(
+						mqttConfig,
+						this.logger,
+						this.deviceUuid,
+						this.mqttShadow && { ...this.mqttShadow, sources: [] },
+					);
+					(adapter as any)._brokerUrl = resolvedBrokerUrl;
+					this.adapters.set(groupKey, adapter);
+					this.groupProtocol.set(groupKey, "mqtt");
+					this.wireAdapterEvents(
+						groupKey,
+						adapter,
+						socket,
+						this.mqttEndpointUuidByName,
+						this.mqttShadow,
+					);
+					await adapter.start();
+				}
+
+				return;
 			}
 
 			// Rebuild class-level UUID map in place for hot-reload event handlers.
@@ -1651,26 +1738,40 @@ export class AdapterManager extends EventEmitter {
 	/** Start MQTT adapter group for a specific groupName. */
 	private async startMQTTAdapterGroup(groupName: string, endpoints: Endpoint[], allEndpoints?: Endpoint[]): Promise<void> {
 		try {
-			const brokerUrl = process.env.MQTT_BROKER_URL;
-			if (!brokerUrl)
-				throw new Error("MQTT_BROKER_URL is required for MQTT adapter startup");
+			// Resolve broker from endpoint connection (first endpoint wins), fall back to env var.
+			const firstConn = endpoints[0]?.connection as any;
+			let resolvedBrokerUrl = firstConn?.brokerUrl || '';
+			if (!resolvedBrokerUrl && typeof firstConn?.host === 'string' && firstConn.host) {
+				const port = typeof firstConn.port === 'number' ? firstConn.port : 1883;
+				resolvedBrokerUrl = `mqtt://${firstConn.host}:${port}`;
+			}
+			resolvedBrokerUrl = resolvedBrokerUrl || process.env.MQTT_BROKER_URL;
+			if (!resolvedBrokerUrl)
+				throw new Error("No brokerUrl on endpoints and MQTT_BROKER_URL is not set");
 
 			let brokerHost: string;
 			let brokerPort: number;
+			let brokerUsername: string | undefined;
+			let brokerPassword: string | undefined;
 			try {
-				const url = new URL(brokerUrl);
+				const url = new URL(resolvedBrokerUrl);
 				brokerHost = url.hostname;
 				brokerPort = parseInt(url.port) || 1883;
+				brokerUsername = url.username || undefined;
+				brokerPassword = url.password || undefined;
 			} catch (error) {
-				throw new Error(`Failed to parse MQTT broker URL '${brokerUrl}': ${error}`);
+				throw new Error(`Failed to parse MQTT broker URL '${resolvedBrokerUrl}': ${error}`);
 			}
+
+			if (!brokerUsername) brokerUsername = process.env.MQTT_USERNAME;
+			if (!brokerPassword) brokerPassword = process.env.MQTT_PASSWORD;
 
 			const mqttConfig: MqttAdapterConfig = {
 				broker: {
 					host: brokerHost,
 					port: brokerPort,
-					username: process.env.MQTT_USERNAME,
-					password: process.env.MQTT_PASSWORD,
+					username: brokerUsername,
+					password: brokerPassword,
 				},
 				qos: 1,
 				reconnect: {
@@ -1716,6 +1817,7 @@ export class AdapterManager extends EventEmitter {
 				}) : undefined;
 			const adapter = new MqttAdapter(mqttConfig, this.logger, this.deviceUuid,
 				this.mqttShadow && { ...this.mqttShadow, sources, activeFilters });
+			(adapter as any)._brokerUrl = resolvedBrokerUrl;
 			this.adapters.set(groupName, adapter);
 			this.groupProtocol.set(groupName, "mqtt");
 			(adapter as any)._socketServer = socket;
@@ -1764,7 +1866,7 @@ export class AdapterManager extends EventEmitter {
 		this.logger.info(`[addEndpointLive] Adding ${endpointName} to ${normalizedProtocol}`);
 
 		const endpoint = await EndpointModel.getByName(endpointName);
-		if (!endpoint || !endpoint.enabled) {
+		if (!endpoint?.enabled) {
 			this.logger.warn(`[addEndpointLive] ${endpointName} not found or not enabled`);
 			return false;
 		}
@@ -1794,6 +1896,10 @@ export class AdapterManager extends EventEmitter {
 					securityPolicy: connection.securityPolicy,
 					username: connection.username,
 					password: connection.password,
+					sessionTimeoutMs: connection.sessionTimeout,
+					sessionRetryLimit: connection.sessionRetryLimit,
+					sessionRetryIntervalMs: connection.sessionRetryInterval,
+					keepAliveIntervalMs: connection.keepAliveInterval,
 					certificateTrustMode: connection.certificateTrustMode,
 				});
 				subscriber.setIpcSender(senderPtr);
@@ -1808,7 +1914,7 @@ export class AdapterManager extends EventEmitter {
 					deviceUuid: undefined,
 					protocol: "opcua",
 					resolvedDisplayName: undefined,
-					deviceDisplayName: undefined,
+					deviceDisplayName: (typeof dp.device_name === 'string' && dp.device_name.trim()) || undefined,
 					sourceEndpointName: endpoint.name,
 					pointUuid: undefined,
 					unit: dp.unit as string | undefined,
@@ -1816,7 +1922,7 @@ export class AdapterManager extends EventEmitter {
 					rawObjectName: undefined,
 					rawPointName: dp.name as string | undefined,
 					normalizationName: undefined,
-					normalizationDeviceName: undefined,
+					normalizationDeviceName: (typeof dp.device_name === 'string' && dp.device_name.trim()) || this.deviceIdMap.get(endpoint.name) || endpoint.name,
 				}));
 
 				const publishInterval = (endpoint.connection as any)?.publishingInterval ?? 1000;

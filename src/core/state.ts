@@ -21,7 +21,7 @@ import type { AgentLogger } from '../logging/agent-logger.js';
 import { LogComponents} from '../logging/types.js';
 import { ContainerManager } from '../containers/container-manager.js';
 import { ConfigManager } from './config.js';
-import { type DeviceConfig } from './types.js';
+import { type DeviceConfig, type EndpointChange } from './types.js';
 import semver from 'semver';
 
 /**
@@ -36,7 +36,7 @@ export interface AgentState {
 interface StateReconcilerEvents {
 	'target-state-changed': (state: AgentState) => void;
 	'state-applied': () => void;
-	'reconciliation-complete': (hasEndpointChanges: boolean, changedProtocols: string[]) => void;
+	'reconciliation-complete': (hasEndpointChanges: boolean, changedProtocols: string[], changedEndpoints: EndpointChange[]) => void;
 	'logging-config-changed': (change: { old: any; new: any }) => void;
 	'intervals-changed': (change: { old: any; new: any }) => void;
 	'memory-config-changed': (change: { old: any; new: any }) => void;
@@ -365,7 +365,7 @@ export class StateManager extends EventEmitter {
 				operation: 'reconcile',
 			});
 
-			this.emit('reconciliation-complete', hasEndpointChanges, changedProtocols);
+			this.emit('reconciliation-complete', hasEndpointChanges, changedProtocols, configResult.changedEndpoints || []);
 		} catch (error) {
 			this.logger?.errorSync(
 				'State reconciliation failed',
@@ -531,6 +531,10 @@ export class StateManager extends EventEmitter {
 					this.targetState.config = {};
 				}
 
+				// Strip stale dataPoints from endpoints — discovery stores
+				// points in the endpoints table, not the target state.
+				this.targetState = this.stripEndpointDataPoints(this.targetState);
+
 				// Load the hash for future comparisons
 				if (snapshot.stateHash) {
 					this.lastSavedStateHash = snapshot.stateHash;
@@ -597,7 +601,8 @@ export class StateManager extends EventEmitter {
 	*/
 	private async saveTargetStateToDB(throwOnError = false): Promise<void> {
 		try {
-			const stateHash = this.getStateHash(this.targetState);
+			const stateToSave = this.stripEndpointDataPoints(this.targetState);
+			const stateHash = this.getStateHash(stateToSave);
 			// Skip if state hasn't changed
 			if (stateHash === this.lastSavedStateHash) {
 				this.logger?.debugSync('Skipping save - state unchanged', {
@@ -607,7 +612,7 @@ export class StateManager extends EventEmitter {
 				return;
 			}
 
-			const stateJson = JSON.stringify(this.targetState);
+			const stateJson = JSON.stringify(stateToSave);
 
 			StateSnapshotModel.appendAndTrim('target', stateJson, stateHash, 2);
 			this.lastSavedStateHash = stateHash;
@@ -632,7 +637,7 @@ export class StateManager extends EventEmitter {
 	*/
 	private async saveCurrentStateToDB(force: boolean = false): Promise<void> {
 		try {
-			const currentState = await this.getCurrentState();
+			const currentState = this.stripEndpointDataPoints(await this.getCurrentState());
 			const stateHash = this.getStateHash(currentState);
 
 			if (!force && stateHash === this.lastSavedCurrentStateHash) {
@@ -666,6 +671,20 @@ export class StateManager extends EventEmitter {
 		const canonical = this.canonicalizeState(state);
 		const stateJson = stableStringify(canonical);
 		return crypto.createHash('sha256').update(stateJson).digest('hex');
+	}
+
+	private stripEndpointDataPoints(state: AgentState): AgentState {
+		if (!state.config?.endpoints || !Array.isArray(state.config.endpoints)) return state;
+		return {
+			...state,
+			config: {
+				...state.config,
+				endpoints: state.config.endpoints.map((ep: any) => {
+					const { dataPoints: _dp, data_points: _dp2, ...rest } = ep;
+					return rest;
+				}),
+			},
+		};
 	}
 
 	private canonicalizeState(state: AgentState): AgentState {

@@ -8,7 +8,7 @@ import {
 	type MqttConnection,
 	type Logger,
 } from './core/types.js';
-import { PublishManager, type DatasetAccumulatorEntry, type DeviceContext } from './core/manager.js';
+import { PublishManager, type DatasetAccumulatorEntry, type DeviceContext, type DeviceIdentity } from './core/manager.js';
 import { getDatabase } from '../db/sqlite.js';
 import { CloudMqttClient } from '../mqtt/manager.js';
 import { EventEmitter } from 'events';
@@ -25,6 +25,7 @@ import { TimescaleDbPublishPlugin } from './plugins/timescaledb.js';
 import { SocketPublishPlugin } from './plugins/socket.js';
 import { DatabricksPublishPlugin } from './plugins/databricks.js';
 import { BasePublishPlugin } from './core/base-plugin.js';
+import { createExternalMqttClientFromDestination } from './plugins/mqtt.js';
 import type { IPublishPlugin, IPublishClient } from './core/types.js';
 import type { AgentEventInput } from '../events/types.js';
 
@@ -131,11 +132,6 @@ export class DevicePublish extends EventEmitter {
 		for (const device of this.devices) {
 			device.setAnomalyService(anomalyService);
 		}
-
-		this.logger.debug('Updated anomaly service binding for Device Publish Feature', {
-			hasAnomalyService: !!anomalyService,
-			deviceCount: this.devices.length,
-		});
 	}
 
 	public setMaintenanceEnergyService(maintenanceEnergyService?: any): void {
@@ -329,16 +325,27 @@ export class DevicePublish extends EventEmitter {
 	private loadDeviceContext(endpointName: string): DeviceContext | undefined {
 		try {
 			const db = getDatabase();
-			const endpointRow = db.prepare('SELECT id FROM endpoints WHERE name = ? LIMIT 1').get(endpointName) as { id: number } | undefined;
+			const endpointRow = db.prepare('SELECT id, protocol FROM endpoints WHERE name = ? LIMIT 1').get(endpointName) as { id: number; protocol: string } | undefined;
 			if (!endpointRow) return undefined;
-			const deviceRow = db.prepare('SELECT uuid, metadata, asset_path FROM devices WHERE endpoint_id = ? LIMIT 1').get(endpointRow.id) as {
-				uuid: string; metadata: string | null; asset_path: string | null;
+			const deviceRow = db.prepare('SELECT uuid, name, metadata, asset_path FROM devices WHERE endpoint_id = ? LIMIT 1').get(endpointRow.id) as {
+				uuid: string; name: string; metadata: string | null; asset_path: string | null;
 			} | undefined;
 			if (!deviceRow) return undefined;
+
+			const parsed = deviceRow.metadata ? JSON.parse(deviceRow.metadata) : undefined;
+
+			const device: DeviceIdentity = {};
+			if (deviceRow.name) device.name = deviceRow.name;
+			if (endpointRow.protocol) device.protocol = endpointRow.protocol;
+			if (parsed?.manufacturer) device.manufacturer = String(parsed.manufacturer);
+			if (parsed?.model) device.model = String(parsed.model);
+			if (parsed?.firmware) device.firmware = String(parsed.firmware);
+
 			return {
 				deviceUuid: deviceRow.uuid,
-				metadata: deviceRow.metadata ? JSON.parse(deviceRow.metadata) : undefined,
+				metadata: parsed,
 				assetPath: deviceRow.asset_path,
+				device: Object.keys(device).length > 0 ? device : undefined,
 			};
 		} catch {
 			return undefined;
@@ -475,21 +482,27 @@ export class DevicePublish extends EventEmitter {
 			this.rustMqttEngine = createMqttPublishEngine();
 		}
 
-		if (!this.rustMqttEngine) {
-			throw new Error(`Rust MQTT engine not available — cannot create MQTT plugin for ${destinationName ?? destinationId}`);
+		if (this.rustMqttEngine) {
+			if (destinationId === undefined) {
+				throw new Error(`MQTT destination requires a destinationId (destination: ${destinationName ?? 'unknown'})`);
+			}
+
+			const brokerConfig = this.buildRustBrokerConfig(config, destinationId, destinationName);
+			if (!brokerConfig) {
+				throw new Error(`Failed to build MQTT broker config for ${destinationName ?? destinationId}`);
+			}
+
+			this.logger.info(`[RustMqtt] Using Rust MQTT engine for destination ${destinationName ?? destinationId}`);
+			return new RustMqttPublishPlugin(this.rustMqttEngine, brokerConfig, logger);
 		}
 
-		if (destinationId === undefined) {
-			throw new Error(`MQTT destination requires a destinationId (destination: ${destinationName ?? 'unknown'})`);
+		// JS fallback when Rust native module is not available
+		this.logger.info(`[Mqtt] Rust engine not available — using JS MQTT client for ${destinationName ?? destinationId}`);
+		const client = createExternalMqttClientFromDestination(config, destinationName, this.agentLogger);
+		if (!client) {
+			throw new Error(`Failed to create MQTT client for ${destinationName ?? destinationId}`);
 		}
-
-		const brokerConfig = this.buildRustBrokerConfig(config, destinationId, destinationName);
-		if (!brokerConfig) {
-			throw new Error(`Failed to build MQTT broker config for ${destinationName ?? destinationId}`);
-		}
-
-		this.logger.info(`[RustMqtt] Using Rust MQTT engine for destination ${destinationName ?? destinationId}`);
-		return new RustMqttPublishPlugin(this.rustMqttEngine, brokerConfig, logger);
+		return new BasePublishPlugin(client, logger);
 	}
 
 	private buildRustBrokerConfig(

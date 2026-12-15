@@ -21,7 +21,8 @@ import { CloudMqttClient } from './mqtt';
 import { DatabaseModel } from './db/models';
 import { setHealthReporter } from './api/actions';
 import { initLifecycleEvents, emitShutdown, emitCrash, emitFatal, emitWatchdogDrift, emitWatchdogSkip } from './system/lifecycle-events.js';
-import { EventBus } from './events/event-bus.js';
+import { AlertBus } from './alerts/alert-bus.js';
+import { wireContainerAlerts, wireConnectionAlerts, registerProtocolAlarmBus } from './alerts/sources/index.js';
 
 // Heap profiling for memory leak investigation
 // Enable with: ENABLE_HEAP_PROFILING=true HEAP_SNAPSHOT_INTERVAL_MIN=5
@@ -332,6 +333,11 @@ process.on('uncaughtException', (error) => {
 	markFatalAndRecover(`uncaughtException: ${error.message}`);
 });
 
+// Create unified alert bus before init so all phases share one instance
+const alertBus = new AlertBus();
+agent.setAlertBus(alertBus);
+registerProtocolAlarmBus(alertBus);
+
 // Start the device agent
 agent.init()
 	.then(async () => {
@@ -356,10 +362,16 @@ agent.init()
 		// Start periodic health checks (includes memory) on fixed cadence
 		health.startPeriodicChecks(parseInt(process.env.HEALTH_CHECK_INTERVAL_MS || '30000', 10));
 
-		// Initialize lifecycle event recording (DB is ready after agent.init())
-		const lifecycleEventBus = new EventBus();
-		lifecycleEventBus.start();
-		initLifecycleEvents(lifecycleEventBus, agent.agentLogger);
+		// Start correlator and wire lifecycle events (DB ready after init)
+		alertBus.start();
+		initLifecycleEvents(alertBus, agent.agentLogger);
+
+		// Wire infrastructure alert sources
+		const dockerEmitter = agent.getContainerManager()?.getDockerEventEmitter?.();
+		if (dockerEmitter) wireContainerAlerts(dockerEmitter, alertBus);
+
+		const cloudSync = agent.getCloudSync();
+		if (cloudSync) wireConnectionAlerts(cloudSync, alertBus);
 
 		// Mark agent as ready - enables watchdog pings
 		// IMPORTANT: Set this BEFORE notifyReady() to ensure health checks work

@@ -38,9 +38,9 @@ import type { AgentEventInput } from '../events/types.js';
 import type { DockerOptions } from 'dockerode';
 import { isProLicensed } from '../licensing/runtime.js';
 import { queueAgentUpdateRequest } from '../update/update-request.js';
-import { generateDeviceCandidates, type DeviceCandidateStrategy } from '../discovery/device-candidates.js';
-import { DeviceResolutionStore } from '../discovery/device-resolution-store.js';
-import { previewDeviceResolution, resolveConfirmedDevicePoints } from '../discovery/device-resolution.js';
+import { generateDeviceCandidates, type DeviceCandidateStrategy } from '../discovery/devices/device-candidates.js';
+import { DeviceResolutionStore } from '../discovery/devices/device-resolution-store.js';
+import { previewDeviceResolution, resolveConfirmedDevicePoints } from '../discovery/devices/device-resolution.js';
 
 type AgentInstance = {
 	getLifecycleState: () => string;
@@ -74,6 +74,15 @@ let localLogBackend: LocalLogBackend | undefined;
 let firewall: AgentFirewall | undefined;
 let captureEngine: CaptureEngine | undefined;
 let eventBus: { submit: (event: AgentEventInput) => void } | undefined;
+let assetIdentityCache: { reload(): void } | undefined;
+
+export function setAssetIdentityCache(cache: { reload(): void } | undefined): void {
+	assetIdentityCache = cache;
+}
+
+export function reloadAssetIdentityCache(): void {
+	try { assetIdentityCache?.reload(); } catch { /* graceful — cache stays stale until next reload */ }
+}
 
 export function setFirewall(fw: AgentFirewall | undefined): void {
 	firewall = fw;
@@ -1645,7 +1654,6 @@ export const addEndpoint = async (body: {
 		enabled: body.enabled !== false,
 		...(mqttAuth ? { auth: { mqtt: mqttAuth } } : {}),
 		...(resolvedMetadata ? { metadata: resolvedMetadata } : {}),
-		dataPoints: resolvedDataPoints,
 	};
 
 	await applyConfigUpdate((config) => {
@@ -1713,7 +1721,9 @@ export const addEndpoint = async (body: {
 };
 
 /**
- * Update an endpoint (e.g. enable/disable) by UUID or name
+ * Update an endpoint (e.g. enable/disable) by UUID or name.
+ * Updates the target state and lets reconcile apply the change.
+ * Also writes to DB directly for immediate API response.
  * Used by: PATCH /v1/endpoints/:uuid
  */
 export const updateEndpoint = async (uuidOrName: string, patch: { enabled?: boolean; poll_interval?: number }) => {
@@ -1725,10 +1735,23 @@ export const updateEndpoint = async (uuidOrName: string, patch: { enabled?: bool
 		throw Object.assign(new Error(`Endpoint not found: ${uuidOrName}`), { statusCode: 404 });
 	}
 
+	// Update target state — reconcile will apply it to DB and adapters
+	await applyConfigUpdate((config) => {
+		if (!Array.isArray(config.endpoints)) return;
+		const target = config.endpoints.find((e: any) => e.uuid === ep.uuid || e.id === ep.uuid);
+		if (!target) return;
+		if (patch.enabled !== undefined) target.enabled = patch.enabled;
+		if (patch.poll_interval !== undefined) {
+			target.poll_interval = patch.poll_interval;
+			target.pollInterval = patch.poll_interval;
+		}
+	});
+
+	// Also write directly to DB so GET /v1/endpoints reflects the change
+	// immediately, without waiting for the reconciliation cycle.
 	const updates: Record<string, any> = {};
 	if (patch.enabled !== undefined) updates.enabled = patch.enabled;
 	if (patch.poll_interval !== undefined) updates.poll_interval = patch.poll_interval;
-
 	const result = await EndpointModel.update(ep.name, updates);
 
 	if (patch.enabled !== undefined) {
@@ -1741,18 +1764,6 @@ export const updateEndpoint = async (uuidOrName: string, patch: { enabled?: bool
 			resource_type: 'endpoint',
 			resource_id: ep.uuid,
 			metadata: { protocol: ep.protocol, endpoint_name: ep.name },
-		});
-		if (patch.enabled) {
-			adapterManager?.addEndpointLive(ep.protocol, ep.name).catch((err) => {
-				logger?.warn(`Failed to add ${ep.name} to live ${ep.protocol} adapter`, err as Error);
-			});
-		} else {
-			adapterManager?.removeEndpointLive(ep.protocol, ep.name).catch((err) => {
-				logger?.warn(`Failed to remove ${ep.name} from live ${ep.protocol} adapter`, err as Error);
-			});
-		}
-		devicePublish?.reloadAllBindings().catch((err) => {
-			logger?.warn(`Failed to reload publish bindings after endpoint update`, err as Error);
 		});
 	}
 
@@ -1877,7 +1888,6 @@ export const replaceEndpoint = async (
 		enabled: body.enabled !== undefined ? body.enabled : existing.enabled,
 		...(mqttAuth ? { auth: { mqtt: mqttAuth } } : {}),
 		...(resolvedMetadata ? { metadata: resolvedMetadata } : {}),
-		dataPoints: resolvedDataPoints,
 	};
 
 	await applyConfigUpdate((config) => {
@@ -1907,7 +1917,10 @@ export const replaceEndpoint = async (
 	// in the Live/Dashboard views) in step with a register-map edit too.
 	if (savedEndpoint) {
 		try {
-			await ProtocolDevicesModel.syncFromEndpoint(savedEndpoint);
+			await ProtocolDevicesModel.syncFromEndpoint({
+				...savedEndpoint,
+				data_points: resolvedDataPoints.length > 0 ? resolvedDataPoints : existing.data_points,
+			});
 		} catch {
 			// Non-fatal: device rows will be synced on the next discovery or poll cycle.
 		}
@@ -2163,7 +2176,7 @@ export const createPublishSubscription = async (body: {
 		}
 	}
 
-	if (!TOPIC_OPTIONAL_DESTINATION_TYPES.has(destination.type)) {
+if (!TOPIC_OPTIONAL_DESTINATION_TYPES.has(destination.type)) {
 		const destinationTopic = typeof body.route_json?.topic === 'string' ? body.route_json.topic.trim() : '';
 		if (!destinationTopic) {
 			throw new Error('route_json.topic is required for external destinations');
@@ -2256,7 +2269,7 @@ export const updatePublishSubscription = async (id: number, body: {
 		}
 	}
 
-	if (!TOPIC_OPTIONAL_DESTINATION_TYPES.has(destination.type)) {
+if (!TOPIC_OPTIONAL_DESTINATION_TYPES.has(destination.type)) {
 		const effectiveRoute = body.route_json !== undefined ? body.route_json : (existing.route_json as Record<string, unknown> | null | undefined);
 		const destinationTopic = typeof effectiveRoute?.topic === 'string' ? effectiveRoute.topic.trim() : '';
 		if (!destinationTopic) {
@@ -2344,15 +2357,15 @@ export const factoryResetDevice = async () => {
 // must key its rows by (name, deviceId), or every device's occurrence of a
 // shared name collapses into one row, discarding which devices report it —
 // the same fix already applied to AnomalyDetectionService's observedMetrics.
-function anomalyMetricResultKey(name: string, deviceId?: string): string {
-	return `${name}::${deviceId ?? ''}`;
+function anomalyMetricResultKey(name: string, sourceId?: string): string {
+	return `${name}::${sourceId ?? ''}`;
 }
 
 export const getAvailableAnomalyMetrics = async (): Promise<
 	Array<{
 		name: string;
-		deviceId?: string;
-		deviceName?: string;
+		sourceId?: string;
+		sourceName?: string;
 		source: 'live';
 		score?: number;
 		deviceState?: string;
@@ -2367,8 +2380,8 @@ export const getAvailableAnomalyMetrics = async (): Promise<
 		string,
 		{
 			name: string;
-			deviceId?: string;
-			deviceName?: string;
+			sourceId?: string;
+			sourceName?: string;
 			source: 'live';
 			score?: number;
 			deviceState?: string;
@@ -2419,9 +2432,9 @@ export const getAvailableAnomalyMetrics = async (): Promise<
 	if (anomalyService) {
 		for (const observed of anomalyService.getObservedMetrics()) {
 			if (!observed.name?.trim()) continue;
-			results.set(anomalyMetricResultKey(observed.name, observed.deviceId), {
+			results.set(anomalyMetricResultKey(observed.name, observed.sourceId), {
 				name: observed.name,
-				deviceId: observed.deviceId,
+				sourceId: observed.sourceId,
 				source: 'live',
 				unit: observed.unit,
 				configured: configuredNames.has(observed.name),
@@ -2430,8 +2443,8 @@ export const getAvailableAnomalyMetrics = async (): Promise<
 		}
 
 		// Overlay live anomaly scores and deviceState on top of catalog entries.
-		for (const { metricName, deviceState, deviceId, score } of anomalyService.getTrackedMetrics()) {
-			const key = anomalyMetricResultKey(metricName, deviceId);
+		for (const { metricName, deviceState, sourceId, score } of anomalyService.getTrackedMetrics()) {
+			const key = anomalyMetricResultKey(metricName, sourceId);
 			const existing = results.get(key);
 			if (existing) {
 				existing.score = score;
@@ -2439,7 +2452,7 @@ export const getAvailableAnomalyMetrics = async (): Promise<
 			} else {
 				results.set(key, {
 					name: metricName,
-					deviceId,
+					sourceId,
 					source: 'live',
 					score,
 					deviceState,
@@ -2467,8 +2480,8 @@ export const getAvailableAnomalyMetrics = async (): Promise<
 	// distinct from its parent endpoint's uuid and endpointById has no entry
 	// for it at all.
 	for (const entry of results.values()) {
-		if (!entry.deviceId) continue;
-		const key = entry.deviceId.toLowerCase();
+		if (!entry.sourceId) continue;
+		const key = entry.sourceId.toLowerCase();
 		const name = endpointById.get(key) ?? deviceById.get(key);
 		if (name) entry.endpointName = name;
 	}
@@ -2483,7 +2496,7 @@ export const getAvailableAnomalyMetrics = async (): Promise<
 	// live data (yet, or possibly ever), and the UI's existing "No metrics
 	// flowing yet — enter a name manually" empty state already covers it.
 
-	return Array.from(results.values()).sort((a, b) => a.name.localeCompare(b.name) || (a.deviceId ?? '').localeCompare(b.deviceId ?? ''));
+	return Array.from(results.values()).sort((a, b) => a.name.localeCompare(b.name) || (a.sourceId ?? '').localeCompare(b.sourceId ?? ''));
 };
 
 /**
@@ -3129,7 +3142,7 @@ export const listAssets = async () => {
 	const { AssetMetricModel } = await import('../db/models/asset-metric.model.js');
 	return AssetModel.getAll().map((asset) => ({
 		...asset,
-		metrics: AssetMetricModel.listByAssetId(asset.id!),
+		point_bindings: AssetMetricModel.listPointsByAssetId(asset.id!),
 	}));
 };
 
@@ -3143,7 +3156,7 @@ export const getAsset = async (uuid: string) => {
 	if (!asset) {
 		throw Object.assign(new Error(`Asset not found: ${uuid}`), { statusCode: 404 });
 	}
-	return { ...asset, metrics: AssetMetricModel.listByAssetId(asset.id!) };
+	return { ...asset, point_bindings: AssetMetricModel.listPointsByAssetId(asset.id!) };
 };
 
 /**
@@ -3214,6 +3227,7 @@ export const updateAsset = async (uuid: string, body: {
 		assetUuid: uuid,
 	});
 
+	reloadAssetIdentityCache();
 	return asset;
 };
 
@@ -3231,7 +3245,7 @@ export const deleteAsset = async (uuid: string) => {
 		throw Object.assign(new Error(`Asset not found: ${uuid}`), { statusCode: 404 });
 	}
 
-	AssetMetricModel.deleteByAssetId(asset.id!);
+	AssetMetricModel.deletePointsByAssetId(asset.id!);
 	AssetModel.delete(uuid);
 
 	logger?.infoSync('Asset deleted', {
@@ -3239,70 +3253,116 @@ export const deleteAsset = async (uuid: string) => {
 		assetUuid: uuid,
 	});
 
+	reloadAssetIdentityCache();
+	return { deleted: true };
+};
+
+export const removeAssetPointBinding = async (assetUuid: string, bindingId: number) => {
+	const { AssetModel } = await import('../db/models/asset.model.js');
+	const { AssetMetricModel } = await import('../db/models/asset-metric.model.js');
+	const asset = AssetModel.getByUuid(assetUuid);
+	if (!asset) throw Object.assign(new Error(`Asset not found: ${assetUuid}`), { statusCode: 404 });
+	if (!AssetMetricModel.deletePoint(asset.id!, bindingId)) {
+		throw Object.assign(new Error(`Point binding not found: ${bindingId}`), { statusCode: 404 });
+	}
+	reloadAssetIdentityCache();
 	return { deleted: true };
 };
 
 /**
- * Asset metric bindings: add a metric binding to an asset
+ * Bind points to an asset using pointKeys from the point catalog.
+ * Each pointKey is JSON.stringify([sourceSystem, endpointName, normalizedName]).
+ * Resolves point_uuid, device_uuid, endpoint_uuid via getConfiguredPointRows().
  */
-export const addAssetMetric = async (assetUuid: string, body: {
-	device_uuid: string;
-	endpoint_uuid?: string | null;
-	metric: string;
-}) => {
-	if (!body.device_uuid) throw new Error('device_uuid is required');
-	if (!body.metric) throw new Error('metric is required');
-
+export const addAssetPointBindings = async (assetUuid: string, pointKeys: string[]) => {
 	const { AssetModel } = await import('../db/models/asset.model.js');
 	const { AssetMetricModel } = await import('../db/models/asset-metric.model.js');
+	const { EndpointModel } = await import('../db/models/endpoint.model.js');
+	const { getConfiguredPointRows } = await import('./configured-points.js');
+	const { unscopeRawName } = await import('../points/identity.js');
+	const { getDatabase } = await import('../db/sqlite.js');
 
 	const asset = AssetModel.getByUuid(assetUuid);
-	if (!asset) {
-		throw Object.assign(new Error(`Asset not found: ${assetUuid}`), { statusCode: 404 });
+	if (!asset) throw Object.assign(new Error(`Asset not found: ${assetUuid}`), { statusCode: 404 });
+
+	const db = getDatabase();
+
+	// Parse pointKeys into entries
+	const entries: Array<{ sourceSystem: string; endpointName: string; normalizedName: string }> = [];
+	for (const key of pointKeys) {
+		const [sourceSystem, endpointName, normalizedName] = JSON.parse(key) as [string, string, string];
+		entries.push({ sourceSystem, endpointName, normalizedName });
 	}
 
-	const binding = AssetMetricModel.create({
-		asset_id: asset.id!,
-		device_uuid: body.device_uuid,
-		endpoint_uuid: body.endpoint_uuid ?? null,
-		metric: body.metric,
-	});
+	// Build a global rawName → point identity map across ALL endpoints.
+	// point_name_mappings.endpoint_name is the pipeline name at ingestion time
+	// and may differ from endpoints.name if the endpoint was renamed, so we
+	// cannot rely on EndpointModel.getByName().
+	const allEndpoints = await EndpointModel.getAll();
+	const globalRowsByName = new Map<string, Array<{ pointUuid: string; deviceUuid: string | undefined; endpointUuid: string }>>();
+	for (const ep of allEndpoints) {
+		if (!ep.uuid) continue;
+		const evidence = ep.protocol === 'opcua'
+			? getAdapterManager()?.getOpcuaNamespaceEvidence(ep) : undefined;
+		const rows = getConfiguredPointRows(ep, db, evidence);
+		for (const r of rows) {
+			if (!r.pointUuid) continue;
+			const bucket = globalRowsByName.get(r.name) ?? [];
+			bucket.push({ pointUuid: r.pointUuid, deviceUuid: r.deviceUuid, endpointUuid: ep.uuid });
+			globalRowsByName.set(r.name, bucket);
+		}
+	}
 
-	logger?.infoSync('Asset metric binding created', {
+	const findMapping = db.prepare(
+		`SELECT raw_name, provisional_point_id FROM point_name_mappings WHERE source_system = ? AND endpoint_name = ? AND normalized_name = ? LIMIT 1`,
+	);
+	const findMappingNullSource = db.prepare(
+		`SELECT raw_name, provisional_point_id FROM point_name_mappings WHERE source_system IS NULL AND endpoint_name = ? AND normalized_name = ? LIMIT 1`,
+	);
+	const findDeviceUuid = db.prepare(
+		`SELECT device_uuid FROM point_identity WHERE point_uuid = ? LIMIT 1`,
+	);
+
+	const created: string[] = [];
+	for (const { sourceSystem, endpointName, normalizedName } of entries) {
+		const mappingRow = sourceSystem === ''
+			? findMappingNullSource.get(endpointName, normalizedName) as { raw_name: string; provisional_point_id: string } | undefined
+			: findMapping.get(sourceSystem, endpointName, normalizedName) as { raw_name: string; provisional_point_id: string } | undefined;
+		if (!mappingRow) continue;
+
+		const rawName = unscopeRawName(mappingRow.raw_name);
+		const candidates = globalRowsByName.get(rawName);
+		if (!candidates?.length) continue;
+
+		const match = candidates.length === 1 ? candidates[0] : candidates.find(c => c.pointUuid) ?? candidates[0];
+
+		const existing = db.prepare('SELECT 1 FROM asset_point_bindings WHERE point_uuid = ? LIMIT 1').get(match.pointUuid);
+		if (existing) continue;
+
+		const deviceRow = match.deviceUuid
+			? undefined
+			: findDeviceUuid.get(match.pointUuid) as { device_uuid: string | null } | undefined;
+		const deviceUuid = match.deviceUuid ?? deviceRow?.device_uuid ?? match.endpointUuid;
+
+		AssetMetricModel.createPoint({
+			asset_id: asset.id!,
+			point_uuid: match.pointUuid,
+			endpoint_uuid: match.endpointUuid,
+			device_uuid: deviceUuid,
+			metric: normalizedName,
+			provisional_point_id: mappingRow.provisional_point_id ?? null,
+		});
+		created.push(normalizedName);
+	}
+
+	logger?.infoSync('Asset point bindings created', {
 		component: LogComponents.deviceApi,
 		assetUuid,
-		metric: body.metric,
+		count: created.length,
 	});
 
-	return binding;
-};
-
-/**
- * Asset metric bindings: remove a metric binding from an asset
- */
-export const removeAssetMetric = async (assetUuid: string, bindingId: number) => {
-	const { AssetModel } = await import('../db/models/asset.model.js');
-	const { AssetMetricModel } = await import('../db/models/asset-metric.model.js');
-
-	const asset = AssetModel.getByUuid(assetUuid);
-	if (!asset) {
-		throw Object.assign(new Error(`Asset not found: ${assetUuid}`), { statusCode: 404 });
-	}
-
-	const binding = AssetMetricModel.getById(bindingId);
-	if (!binding || binding.asset_id !== asset.id) {
-		throw Object.assign(new Error(`Metric binding not found: ${bindingId}`), { statusCode: 404 });
-	}
-
-	AssetMetricModel.delete(bindingId);
-
-	logger?.infoSync('Asset metric binding removed', {
-		component: LogComponents.deviceApi,
-		assetUuid,
-		bindingId,
-	});
-
-	return { deleted: true };
+	reloadAssetIdentityCache();
+	return AssetMetricModel.listPointsByAssetId(asset.id!);
 };
 
 // ─────────────────────────────────────────────────────────────────────────

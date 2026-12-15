@@ -94,6 +94,7 @@ export class MqttAdapter extends BaseProtocolAdapter {
 	private emitQueue: DeviceDataPoint[][] = [];
 	private processingEmitQueue = false;
 	private droppedMessageCount = 0;
+	private totalMessagesReceived = 0;
 	private reconnectAttemptCount = 0;
 
 	protected getProtocolName(): string {
@@ -203,6 +204,10 @@ export class MqttAdapter extends BaseProtocolAdapter {
 				this.logger.debug("MQTT connection closed");
 			},
 			onMessage: (topic, payload, retain) => {
+				this.totalMessagesReceived = (this.totalMessagesReceived ?? 0) + 1;
+				if (this.totalMessagesReceived <= 5 || this.totalMessagesReceived % 100 === 0) {
+					this.logger.info(`MQTT message received: topic='${topic}' size=${payload.length} retain=${retain} total=${this.totalMessagesReceived}`);
+				}
 				if (topic.startsWith("device/") && topic.endsWith("/status")) {
 					this.handleLwtStatus(topic, payload, retain);
 					return;
@@ -775,6 +780,7 @@ export class MqttAdapter extends BaseProtocolAdapter {
 				}
 
 				this.subscriptions.set(subTopic, device);
+				this.logger.info(`MQTT subscribed: topic='${subTopic}' device='${device.name}' qos=${qos}`);
 				resolve();
 			});
 		});
@@ -1270,7 +1276,7 @@ export class MqttAdapter extends BaseProtocolAdapter {
 
 		return {
 			deviceName: device.name,
-			...(deviceId && { deviceId }),
+			...(deviceId && { deviceId, normalizationDeviceName: deviceId }),
 			metric: metric || topic,
 			rawPointName: rawPointName || metric || topic,
 			value: normalized.value,
@@ -1287,7 +1293,11 @@ export class MqttAdapter extends BaseProtocolAdapter {
 		parsed: unknown,
 	): string | undefined {
 		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-			const candidate = (parsed as any).deviceId ?? (parsed as any).device_id;
+			const obj = parsed as Record<string, unknown>;
+			const field = device.deviceIdentityField?.trim();
+			const candidate = field
+				? obj[field]
+				: (obj.deviceId ?? obj.device_id);
 			if (typeof candidate === "string" && candidate.trim()) {
 				return candidate.trim();
 			}
@@ -1334,7 +1344,9 @@ export class MqttAdapter extends BaseProtocolAdapter {
 
 		// If no device configured for this topic, ignore
 		if (!device) {
-			this.logger.debug(`Ignoring message for unconfigured topic: ${topic}`);
+			if ((this.totalMessagesReceived ?? 0) <= 10) {
+				this.logger.info(`MQTT no matching device for topic '${topic}' — subscriptions: [${[...this.subscriptions.keys()].join(', ')}]`);
+			}
 			return;
 		}
 
@@ -1598,6 +1610,9 @@ export class MqttAdapter extends BaseProtocolAdapter {
 			}
 
 			// Emit data through bounded queue for real backpressure handling.
+			if (points.length > 0 && (this.totalMessagesReceived ?? 0) <= 5) {
+				this.logger.info(`MQTT extracted ${points.length} points from topic '${topic}' device='${device.name}'`);
+			}
 			this.enqueueData(points, topic);
 
 			if (retain) {

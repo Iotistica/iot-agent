@@ -82,7 +82,6 @@ export class RustMqttPublishPlugin extends EventEmitter implements IPublishPlugi
 
   async start(): Promise<void> {
     if (this.running) return;
-    this.logger?.info(`[RustMqtt] Starting connection to ${this.brokerConfig.destinationName}`);
     await this.engine.addConnection(this.brokerConfig);
     this.running = true;
     this.emit('started');

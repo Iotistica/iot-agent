@@ -20,11 +20,11 @@ export const DRIFT_TYPE_TAG_COLORS: Record<DriftType, string> = {
 import { ref, computed, watch } from 'vue'
 import { message } from 'ant-design-vue'
 import type { DriftRuleConfig, DriftType as DT, DriftSeverity as DS } from '@/types'
-import { anomalyApi, driftRulesApi } from '@/api/anomaly'
-import { PROTOCOL_LABELS, protocolLabel, protocolColor } from '@/utils/protocol'
+import { driftRulesApi } from '@/api/anomaly'
+import { PROTOCOL_LABELS, protocolLabel } from '@/utils/protocol'
 
 const DETECTION_TYPES: Array<{ key: DT; title: string; description: string }> = [
-  { key: 'new-field', title: 'New Point', description: 'A previously unseen data point appears on a device' },
+  { key: 'new-field', title: 'New Point', description: 'A previously unseen data point appears on an endpoint' },
   { key: 'missing-field', title: 'Missing Point', description: 'An expected data point stops reporting' },
   { key: 'type-drift', title: 'Type Changed', description: "A data point's value type changes unexpectedly" },
   { key: 'rename-candidate', title: 'Possible Rename', description: 'A point may have been renamed rather than added or removed' },
@@ -34,12 +34,12 @@ const ALL_DRIFT_TYPES: DT[] = ['new-field', 'missing-field', 'type-drift', 'rena
 const DRIFT_SEVERITIES: DS[] = ['warning', 'critical']
 const KNOWN_PROTOCOLS = Object.keys(PROTOCOL_LABELS)
 
-type ScopeMode = 'all' | 'device' | 'protocol' | 'custom'
+type ScopeMode = 'all' | 'protocol' | 'custom'
 
 const props = defineProps<{
   open: boolean
   editingRule: DriftRuleConfig | null
-  prefill?: { fieldPattern?: string; devicePattern?: string; endpointPattern?: string }
+  prefill?: { fieldPattern?: string; endpointPattern?: string }
 }>()
 
 const emit = defineEmits<{
@@ -52,7 +52,6 @@ const saving = ref(false)
 
 // ── Simplified controls ──────────────────────────────────────────────────────
 const scopeMode = ref<ScopeMode>('all')
-const selectedDevice = ref('')
 const selectedProtocol = ref('')
 const selectedDriftTypes = ref<DT[]>([])
 const alertSeverity = ref<DS>('warning')
@@ -65,7 +64,6 @@ const description = ref('')
 const enabled = ref(true)
 const priority = ref(0)
 const fieldPattern = ref('')
-const devicePattern = ref('')
 const endpointPattern = ref('')
 const suppressDriftTypes = ref<DT[]>([])
 const alertOnDriftTypes = ref<DT[]>([])
@@ -79,34 +77,26 @@ const adaptivePromotionMinElapsedMs = ref<number | undefined>(undefined)
 const adaptiveRetireBatches = ref<number | undefined>(undefined)
 const advancedActiveKey = ref<string[]>([])
 
-// ── Device selector data ─────────────────────────────────────────────────────
-const knownDevices = ref<Array<{ name: string; protocol: string }>>([])
-const devicesLoading = ref(false)
-
 const isEdit = computed(() => props.editingRule !== null)
 const title = computed(() => isEdit.value ? 'Edit rule' : 'Add rule')
 
 const hasScope = computed(() =>
   fieldPattern.value.trim() !== '' ||
-  devicePattern.value.trim() !== '' ||
   endpointPattern.value.trim() !== '',
 )
 
 const driftTypeOptions = ALL_DRIFT_TYPES.map(t => ({ label: DRIFT_TYPE_LABELS[t], value: t }))
 
 // ── Scope detection ──────────────────────────────────────────────────────────
-function detectScopeMode(r: { fieldPattern?: string; devicePattern?: string; endpointPattern?: string }): ScopeMode {
+function detectScopeMode(r: { fieldPattern?: string; endpointPattern?: string }): ScopeMode {
   const hasField = !!r.fieldPattern
-  const hasDev = !!r.devicePattern
   const hasEp = !!r.endpointPattern
 
-  if (hasDev && r.devicePattern === '*' && !hasEp && !hasField) return 'all'
-  if (hasDev && r.devicePattern !== '*' && !hasEp) return 'device'
-  if (hasEp && !hasDev) {
+  if (hasEp) {
     const m = r.endpointPattern!.match(/^\*(\w+)\*$/)
     if (m && KNOWN_PROTOCOLS.includes(m[1])) return 'protocol'
   }
-  if (!hasDev && !hasEp && !hasField) return 'all'
+  if (!hasEp && !hasField) return 'all'
   return 'custom'
 }
 
@@ -127,26 +117,6 @@ function hasMixedSeverityOverrides(r: DriftRuleConfig): boolean {
   return vals.length > 1 && new Set(vals).size > 1
 }
 
-// ── Device loading ───────────────────────────────────────────────────────────
-async function loadDevices() {
-  if (knownDevices.value.length > 0) return
-  devicesLoading.value = true
-  try {
-    const { baselines } = await anomalyApi.getSchemaDriftBaselines()
-    const seen = new Set<string>()
-    const result: Array<{ name: string; protocol: string }> = []
-    for (const row of baselines) {
-      if (row.device && !seen.has(row.device)) {
-        seen.add(row.device)
-        result.push({ name: row.device, protocol: row.protocol })
-      }
-    }
-    knownDevices.value = result.sort((a, b) => a.name.localeCompare(b.name))
-  } catch { /* silent */ } finally {
-    devicesLoading.value = false
-  }
-}
-
 // ── Open / reset ─────────────────────────────────────────────────────────────
 watch(() => props.open, (open) => {
   if (!open) return
@@ -163,7 +133,6 @@ watch(() => props.open, (open) => {
     enabled.value = r.enabled
     priority.value = r.priority
     fieldPattern.value = r.fieldPattern ?? ''
-    devicePattern.value = r.devicePattern ?? ''
     endpointPattern.value = r.endpointPattern ?? ''
     suppressDriftTypes.value = r.suppressDriftTypes ? [...r.suppressDriftTypes] : []
     alertOnDriftTypes.value = r.alertOnDriftTypes ? [...r.alertOnDriftTypes] : []
@@ -178,9 +147,8 @@ watch(() => props.open, (open) => {
 
     const sm = detectScopeMode(r)
     scopeMode.value = sm
-    if (sm === 'device') selectedDevice.value = r.devicePattern ?? ''
-    else if (sm === 'protocol') selectedProtocol.value = extractProtocolFromPattern(r.endpointPattern ?? '')
-    else { selectedDevice.value = ''; selectedProtocol.value = '' }
+    if (sm === 'protocol') selectedProtocol.value = extractProtocolFromPattern(r.endpointPattern ?? '')
+    else selectedProtocol.value = ''
 
     const hasSuppress = (r.suppressDriftTypes?.length ?? 0) > 0
     const hasAlert = (r.alertOnDriftTypes?.length ?? 0) > 0
@@ -197,15 +165,12 @@ watch(() => props.open, (open) => {
     resetForm()
     if (props.prefill) {
       fieldPattern.value = props.prefill.fieldPattern ?? ''
-      devicePattern.value = props.prefill.devicePattern ?? ''
       endpointPattern.value = props.prefill.endpointPattern ?? ''
       scopeMode.value = detectScopeMode(props.prefill)
-      if (scopeMode.value === 'device') selectedDevice.value = props.prefill.devicePattern ?? ''
-      else if (scopeMode.value === 'protocol') selectedProtocol.value = extractProtocolFromPattern(props.prefill.endpointPattern ?? '')
+      if (scopeMode.value === 'protocol') selectedProtocol.value = extractProtocolFromPattern(props.prefill.endpointPattern ?? '')
     }
   }
 
-  loadDevices()
   initializing.value = false
 })
 
@@ -215,7 +180,6 @@ function resetForm() {
   enabled.value = true
   priority.value = 0
   fieldPattern.value = ''
-  devicePattern.value = '*'
   endpointPattern.value = ''
   suppressDriftTypes.value = []
   alertOnDriftTypes.value = []
@@ -228,7 +192,6 @@ function resetForm() {
   adaptivePromotionMinElapsedMs.value = undefined
   adaptiveRetireBatches.value = undefined
   scopeMode.value = 'all'
-  selectedDevice.value = ''
   selectedProtocol.value = ''
   selectedDriftTypes.value = []
   alertSeverity.value = 'warning'
@@ -244,20 +207,10 @@ function onScopeModeChange() {
 
 function syncScopeToRaw() {
   if (scopeMode.value === 'all') {
-    devicePattern.value = '*'
-    endpointPattern.value = ''
-  } else if (scopeMode.value === 'device') {
-    devicePattern.value = selectedDevice.value
     endpointPattern.value = ''
   } else if (scopeMode.value === 'protocol') {
-    devicePattern.value = ''
     endpointPattern.value = selectedProtocol.value ? `*${selectedProtocol.value}*` : ''
   }
-}
-
-function onDeviceSelected() {
-  if (initializing.value) return
-  devicePattern.value = selectedDevice.value
 }
 
 function onProtocolSelected() {
@@ -311,7 +264,6 @@ function buildPayload(): Omit<DriftRuleConfig, 'id' | 'createdAt' | 'updatedAt'>
     name: name.value || undefined,
     description: description.value || undefined,
     fieldPattern: fieldPattern.value || undefined,
-    devicePattern: devicePattern.value || undefined,
     endpointPattern: endpointPattern.value || undefined,
     suppressDriftTypes: suppressDriftTypes.value.length > 0 ? suppressDriftTypes.value : undefined,
     alertOnDriftTypes: alertOnDriftTypes.value.length > 0 ? alertOnDriftTypes.value : undefined,
@@ -358,9 +310,6 @@ async function handleSave() {
   }
 }
 
-function filterDevice(input: string, option: any) {
-  return (option?.label ?? '').toLowerCase().includes(input.toLowerCase())
-}
 </script>
 
 <template>
@@ -383,27 +332,10 @@ function filterDevice(input: string, option: any) {
       <!-- ── Apply to ─────────────────────────────────────────────────────── -->
       <a-form-item label="Apply to">
         <a-radio-group v-model:value="scopeMode" button-style="solid" size="small" style="margin-bottom: 8px" @change="onScopeModeChange">
-          <a-radio-button value="all">All devices</a-radio-button>
-          <a-radio-button value="device">Specific device</a-radio-button>
+          <a-radio-button value="all">All endpoints</a-radio-button>
           <a-radio-button value="protocol">Protocol</a-radio-button>
           <a-radio-button v-if="scopeMode === 'custom'" value="custom">Custom</a-radio-button>
         </a-radio-group>
-
-        <a-select
-          v-if="scopeMode === 'device'"
-          v-model:value="selectedDevice"
-          show-search
-          placeholder="Select a device"
-          :loading="devicesLoading"
-          :filter-option="filterDevice"
-          style="width: 100%"
-          @change="onDeviceSelected"
-        >
-          <a-select-option v-for="d of knownDevices" :key="d.name" :value="d.name" :label="d.name">
-            {{ d.name }}
-            <a-tag :color="protocolColor(d.protocol)" style="margin-left: 6px; font-size: 10px">{{ protocolLabel(d.protocol) }}</a-tag>
-          </a-select-option>
-        </a-select>
 
         <template v-if="scopeMode === 'protocol'">
           <a-select
@@ -472,9 +404,6 @@ function filterDevice(input: string, option: any) {
         <a-collapse-panel key="advanced" header="Advanced Settings (Optional)">
           <a-form-item label="Field pattern">
             <a-input v-model:value="fieldPattern" placeholder="e.g. reading:temperature, reading:zone_*" @input="onAdvancedPatternChange" />
-          </a-form-item>
-          <a-form-item label="Device pattern">
-            <a-input v-model:value="devicePattern" placeholder="e.g. ahu_*, vav_f12_a" @input="onAdvancedPatternChange" />
           </a-form-item>
           <a-form-item label="Endpoint pattern">
             <a-input v-model:value="endpointPattern" placeholder="e.g. *bacnet*, *mqtt*" @input="onAdvancedPatternChange" />

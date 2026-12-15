@@ -146,7 +146,7 @@ export interface SimulationScenario {
 export interface AnomalySimulationService {
 	processDataPoint(dataPoint: DataPoint): void;
 	getStorage?(): any;
-	getPreferredBufferContext?(metric: string): { deviceId: string; deviceState: CanonicalDeviceState } | undefined;
+	getPreferredBufferContext?(metric: string): { sourceId: string; deviceState: CanonicalDeviceState } | undefined;
 }
 
 /**

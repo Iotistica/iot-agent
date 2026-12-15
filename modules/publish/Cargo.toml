@@ -12,7 +12,7 @@ napi-derive = "2"
 publish-core = { path = "core" }
 serde_json = "1.0"
 serde = { version = "1.0", features = ["derive"] }
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 
 zstd = "0.13"

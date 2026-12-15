@@ -11,6 +11,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[napi::module_init]
+fn init() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .thread_name("iot-opcua-rt")
+        .enable_all()
+        .build()
+        .expect("Failed to create iot-opcua tokio runtime");
+    create_custom_tokio_runtime(rt);
+}
+
 // ---- Thread naming helper (Unix only) ----
 
 #[cfg(unix)]
@@ -40,6 +50,9 @@ pub struct SubscriberConfig {
     pub password: Option<String>,
     pub application_name: Option<String>,
     pub session_timeout_ms: Option<u32>,
+    pub session_retry_limit: Option<i32>,
+    pub session_retry_interval_ms: Option<u32>,
+    pub keep_alive_interval_ms: Option<u32>,
     pub certificate_trust_mode: Option<String>,
 }
 
@@ -185,8 +198,14 @@ fn encode_batch(
 
         buf.extend_from_slice(&mask.to_le_bytes());
 
-        // Per-reading timestamp
-        write_str(&mut buf, timestamp);
+        // Per-reading timestamp: device source timestamp, falling back to batch time
+        match dv.source_timestamp.as_ref().filter(|t| !t.is_null()) {
+            Some(t) => write_str(
+                &mut buf,
+                &t.as_chrono().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+            ),
+            None => write_str(&mut buf, timestamp),
+        }
 
         // deviceName
         write_str(&mut buf, &node.device_name);
@@ -390,7 +409,11 @@ fn do_connect(inner: &SubscriberInner) -> std::result::Result<(), String> {
         .trust_server_certs(
             config.certificate_trust_mode.as_deref() == Some("trustAll"),
         )
-        .session_retry_limit(3);
+        .session_retry_limit(config.session_retry_limit.unwrap_or(3));
+
+    if let Some(interval) = config.session_retry_interval_ms {
+        builder = builder.session_retry_interval(interval);
+    }
 
     if let Some(timeout) = config.session_timeout_ms {
         builder = builder.session_timeout(timeout);
@@ -601,10 +624,17 @@ fn do_subscribe_arc(inner_arc: &Arc<SubscriberInner>) -> std::result::Result<(),
         let subscription_id = match std::panic::catch_unwind(
             std::panic::AssertUnwindSafe(|| {
             let s = session_arc.read();
+            let max_keep_alive_count = inner.config.keep_alive_interval_ms
+                .map(|ka| {
+                    let pi = publishing_interval_ms.max(1.0) as u32;
+                    (ka / pi).max(1)
+                })
+                .unwrap_or(50);
+            let lifetime_count = max_keep_alive_count.saturating_mul(3).max(100);
             s.create_subscription(
                 publishing_interval_ms,
-                100,
-                50,
+                lifetime_count,
+                max_keep_alive_count,
                 0,
                 0,
                 true,
@@ -892,9 +922,9 @@ fn check_session_alive(inner: &SubscriberInner) -> bool {
 
 fn start_watchdog(inner: Arc<SubscriberInner>) {
     std::thread::Builder::new()
-        .name("opcua-watchdog".into())
+        .name("iot-opcua-wd".into())
         .spawn(move || {
-            set_thread_name("opcua-watchdog");
+            set_thread_name("iot-opcua-wd");
             let mut current_delay = MIN_RECONNECT_DELAY;
 
             eprintln!("[opcua-rust] Watchdog started (check={}s)", WATCHDOG_CHECK_INTERVAL.as_secs());
@@ -1086,7 +1116,7 @@ impl OpcuaSubscriber {
 
         let inner2 = inner.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
-            set_thread_name("opcua-subscribe");
+            set_thread_name("iot-opcua-sub");
             do_subscribe_arc(&inner2).map_err(|e| Error::from_reason(e))
         })
         .await
@@ -1107,7 +1137,7 @@ impl OpcuaSubscriber {
         inner.watchdog_stop.store(true, Ordering::Relaxed);
 
         tokio::task::spawn_blocking(move || {
-            set_thread_name("opcua-disconnect");
+            set_thread_name("iot-opcua-disc");
             do_teardown(&inner);
             inner.node_configs.lock().clear();
             eprintln!("[opcua-rust] Disconnected");

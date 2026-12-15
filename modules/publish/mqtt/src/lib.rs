@@ -8,6 +8,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[napi::module_init]
+fn init() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .thread_name("iot-mqtt-rt")
+        .enable_all()
+        .build()
+        .expect("Failed to create iot-mqtt tokio runtime");
+    create_custom_tokio_runtime(rt);
+}
+
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(30);
 
 // ── NAPI config objects ─────────────────────────────────────────────────────
@@ -340,21 +350,35 @@ impl MqttPublishEngine {
 
         // Pre-group readings by source name so each subscription does O(1) lookups
         // instead of re-scanning all readings. Each entry: (source_name, readings_vec).
+        // Also track sourceEndpointName for each source key — the Rust filter must
+        // match it the same way the JS filterMessagesForSourceRoute checks rawName.
+        let mut source_endpoint_map: HashMap<String, String> = HashMap::new();
         let source_index: HashMap<String, Vec<&Value>> = {
             let mut idx: HashMap<String, Vec<&Value>> = HashMap::new();
             if let Some(arr) = messages.as_array() {
                 for msg in arr {
+                    let msg_sen = msg.get("sourceEndpointName").and_then(Value::as_str);
                     if let Some(readings) = msg.get("readings").and_then(Value::as_array) {
                         for reading in readings {
                             let src = read_device_name(reading)
                                 .unwrap_or(&endpoint_name)
                                 .to_string();
+                            if !source_endpoint_map.contains_key(&src) {
+                                if let Some(sen) = reading.get("sourceEndpointName").and_then(Value::as_str).or(msg_sen) {
+                                    source_endpoint_map.insert(src.clone(), sen.to_string());
+                                }
+                            }
                             idx.entry(src).or_default().push(reading);
                         }
                     } else {
                         let src = read_device_name(msg)
                             .unwrap_or(&endpoint_name)
                             .to_string();
+                        if !source_endpoint_map.contains_key(&src) {
+                            if let Some(sen) = msg_sen {
+                                source_endpoint_map.insert(src.clone(), sen.to_string());
+                            }
+                        }
                         idx.entry(src).or_default().push(msg);
                     }
                 }
@@ -404,7 +428,7 @@ impl MqttPublishEngine {
             }
 
             let filter_start = Instant::now();
-            let filtered_readings = filter_indexed(&source_index, &all_source_names, sub, &endpoint_name);
+            let filtered_readings = filter_indexed(&source_index, &all_source_names, sub, &endpoint_name, &source_endpoint_map);
             if filtered_readings.is_empty() {
                 results.push(result);
                 continue;
@@ -442,7 +466,11 @@ impl MqttPublishEngine {
                     let mut seen_in_sub: HashSet<String> = HashSet::new();
 
                     for reading in &activity_flat {
-                        let source_name = read_device_name(reading).unwrap_or(&endpoint_name);
+                        let source_name = reading.get("sourceEndpointName")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| read_device_name(reading))
+                            .unwrap_or(&endpoint_name);
                         let metric = read_metric(reading);
                         let dedup_key = format!("{}\0{}", source_name, metric);
                         if !seen_in_sub.insert(dedup_key.clone()) {
@@ -469,12 +497,32 @@ impl MqttPublishEngine {
                             unit: reading.get("unit").and_then(Value::as_str).map(String::from),
                             quality: reading.get("quality").and_then(Value::as_str).map(String::from),
                             point_count,
-                            normalized_name: None,
-                            point_identity_endpoint_name: None,
-                            provisional_point_id: None,
-                            rules_version: None,
+                            normalized_name: reading.get("pointIdentity")
+                                .and_then(|pi| pi.get("normalizedName"))
+                                .and_then(Value::as_str).map(String::from),
+                            point_identity_endpoint_name: reading.get("pointIdentity")
+                                .and_then(|pi| pi.get("endpointName"))
+                                .and_then(Value::as_str).map(String::from),
+                            provisional_point_id: reading.get("pointIdentity")
+                                .and_then(|pi| pi.get("provisionalPointId"))
+                                .and_then(Value::as_str).map(String::from),
+                            rules_version: reading.get("pointIdentity")
+                                .and_then(|pi| pi.get("rulesVersion"))
+                                .and_then(Value::as_str).map(String::from),
                             raw_object_name: reading.get("rawObjectName").and_then(Value::as_str).map(String::from),
                             raw_point_name: reading.get("rawPointName").and_then(Value::as_str).map(String::from),
+                            source_timestamp: reading.get("timestamp").and_then(Value::as_str).map(String::from),
+                            quality_code: reading.get("qualityCode").and_then(Value::as_str).map(String::from),
+                            raw_value: reading.get("unitValue")
+                                .and_then(|uv| if uv.get("converted")?.as_bool() == Some(true) { uv.get("rawValue").cloned() } else { None }),
+                            raw_unit: reading.get("unitValue")
+                                .and_then(|uv| if uv.get("converted")?.as_bool() == Some(true) { uv.get("rawUnit").and_then(Value::as_str).map(|s| s.to_string()) } else { None }),
+                            dq_status: reading.get("dataQuality")
+                                .and_then(|dq| dq.get("status")).and_then(Value::as_str).map(String::from),
+                            dq_unit_confidence: reading.get("dataQuality")
+                                .and_then(|dq| dq.get("checks")).and_then(|c| c.get("unit"))
+                                .and_then(|u| u.get("confidence")).and_then(Value::as_f64),
+                            dq_issue_codes: read_dq_issue_codes(reading),
                             full,
                         });
                     }
@@ -627,7 +675,7 @@ impl MqttPublishEngine {
 
         match tokio::time::timeout(
             PUBLISH_TIMEOUT,
-            client.publish(topic, q, false, payload.to_vec()),
+            client.publish(&topic, q, false, payload.to_vec()),
         ).await {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(e)) => Err(Error::from_reason(format!("MQTT publish failed: {e}"))),
@@ -734,6 +782,7 @@ fn filter_indexed(
     all_sources: &[&String],
     sub: &SubscriptionConfig,
     endpoint_name: &str,
+    source_endpoint_map: &HashMap<String, String>,
 ) -> Vec<Value> {
     let include_devices = sub.include_devices.as_deref().unwrap_or(&[]);
     let exclude_devices = sub.exclude_devices.as_deref().unwrap_or(&[]);
@@ -746,26 +795,33 @@ fn filter_indexed(
     let has_device_filter = !include_devices.is_empty() || !exclude_devices.is_empty();
     let has_metric_filter = !include_metrics.is_empty() || !exclude_metrics.is_empty();
 
-    // Collect which source keys pass the source/device filter
+    // Collect which source keys pass the source/device filter.
+    // Also check sourceEndpointName (the broader endpoint identity) so that
+    // subscriptions filtering by endpoint name match readings whose deviceName
+    // includes a per-device suffix (e.g. "host:1884-uuid" vs filter "host:1884").
     let matching_sources: Vec<&String> = if !has_source_filter && !has_device_filter {
         all_sources.to_vec()
     } else {
         all_sources.iter()
             .filter(|src| {
                 let s: &str = src;
+                let sen = source_endpoint_map.get(src.as_str()).map(|v| v.as_str());
                 if has_source_filter
-                    && !include_sources.iter().any(|is| is == s || is == endpoint_name)
+                    && !include_sources.iter().any(|is| is == s || is == endpoint_name
+                        || sen.map_or(false, |n| is == n))
                 {
                     return false;
                 }
                 if !include_devices.is_empty()
-                    && !include_devices.iter().any(|d| d == s || d == endpoint_name)
+                    && !include_devices.iter().any(|d| d == s || d == endpoint_name
+                        || sen.map_or(false, |n| d == n))
                 {
                     return false;
                 }
                 if !exclude_devices.is_empty()
                     && (exclude_devices.iter().any(|d| d == s)
-                        || exclude_devices.iter().any(|d| d == endpoint_name))
+                        || exclude_devices.iter().any(|d| d == endpoint_name)
+                        || sen.map_or(false, |n| exclude_devices.iter().any(|d| d == n)))
                 {
                     return false;
                 }
@@ -1014,7 +1070,34 @@ struct ActivityEntry {
     rules_version: Option<String>,
     raw_object_name: Option<String>,
     raw_point_name: Option<String>,
+    source_timestamp: Option<String>,
+    quality_code: Option<String>,
+    raw_value: Option<Value>,
+    raw_unit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dq_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dq_unit_confidence: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dq_issue_codes: Option<Vec<String>>,
     full: bool,
+}
+
+/// Issue codes across source -> unit -> value checks, deduplicated in first-seen order.
+fn read_dq_issue_codes(msg: &Value) -> Option<Vec<String>> {
+    let checks = msg.get("dataQuality")?.get("checks")?;
+    let mut codes: Vec<String> = Vec::new();
+    for dimension in ["source", "unit", "value"] {
+        let issues = checks.get(dimension).and_then(|c| c.get("issues")).and_then(Value::as_array);
+        for issue in issues.into_iter().flatten() {
+            if let Some(code) = issue.get("code").and_then(Value::as_str) {
+                if !codes.iter().any(|c| c == code) {
+                    codes.push(code.to_string());
+                }
+            }
+        }
+    }
+    if codes.is_empty() { None } else { Some(codes) }
 }
 
 fn read_device_name<'a>(msg: &'a Value) -> Option<&'a str> {

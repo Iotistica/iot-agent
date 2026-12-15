@@ -24,7 +24,7 @@ import { AgentUpdater } from '../update/updater.js';
 import { createCommandFeature, type CommandFeature } from '../commands/index.js';
 import { AgentFirewall } from '../network/firewall.js';
 import { CaptureEngine } from '../network/capture.js';
-import { setDevicePublish, setDiscoveryRulesScheduler, setFirewall, setCaptureEngine, setEventBus as setActionsEventBus } from '../api/actions.js';
+import { setDevicePublish, setDiscoveryRulesScheduler, setFirewall, setCaptureEngine, setEventBus as setActionsEventBus, setAssetIdentityCache } from '../api/actions.js';
 import { type CloudMqttClient } from '../mqtt/manager.js';
 import { agentTopic } from '../mqtt/topics.js';
 import { type StateManager } from '../core/state.js';
@@ -43,6 +43,8 @@ function composeInterceptors(...stages: LiveDataInterceptor[]): LiveDataIntercep
 import { createUnitNormalizationInterceptor } from '../units/index.js';
 import { createDataQualityInterceptor } from '../quality/index.js';
 import { createPointNameNormalizationInterceptor } from '../points/index.js';
+import { AssetIdentityCache } from '../discovery/assets/identity-cache.js';
+import { createAssetIdentityInterceptor } from '../discovery/assets/interceptor.js';
 
 export interface FeatureContext {
   logger: AgentLogger;
@@ -165,6 +167,12 @@ export class FeatureInitializer {
 
 	public setAnomalyService(anomalyService?: any): void {
 		this.context.anomalyService = anomalyService;
+		const { logger } = this.context;
+		logger.infoSync('[setAnomalyService] FeatureInitializer received anomaly service', {
+			component: 'Agent',
+			hasService: !!anomalyService,
+			hasDevicePublish: !!this.features.devicePublish,
+		});
 		this.features.devicePublish?.setAnomalyService?.(anomalyService);
 	}
 
@@ -298,13 +306,8 @@ export class FeatureInitializer {
    */
 	async initDevicePublish(): Promise<void> {
 		const { logger, deviceInfo, maintenanceEnergyService } = this.context;
-		const anomalyService = this.isAnomalyDetectionEnabled() ? this.context.anomalyService : undefined;
+		const anomalyService = this.context.anomalyService;
 
-		logger.infoSync('[initDevicePublish] called', {
-			component: LogComponents.agent,
-			existingInstance: !!this.features.devicePublish,
-			caller: new Error().stack?.split('\n').slice(1, 4).map(l => l.trim()).join(' <- '),
-		});
 
 		const devicePublishEnabled = this.isDevicePublishEnabled();
 		if (!devicePublishEnabled) {
@@ -390,7 +393,7 @@ export class FeatureInitializer {
 			);
 
 			if (enabledDevices.size === 0) {
-				logger.infoSync('[initDevicePublish] No enabled devices found — returning early', {
+				logger.infoSync('No enabled devices found — returning early', {
 					component: LogComponents.agent,
 					totalEndpoints: allDevices.length,
 					validEndpoints: validDevices.length,
@@ -445,6 +448,10 @@ export class FeatureInitializer {
         maintenanceEnergyService,
 			);
 
+			if (this.context.anomalyService) {
+				this.features.devicePublish.setAnomalyService(this.context.anomalyService);
+			}
+
 			if (this.context.liveDataInterceptor) {
 				this.features.devicePublish.setLiveDataInterceptor(this.context.liveDataInterceptor);
 			}
@@ -456,7 +463,7 @@ export class FeatureInitializer {
 			await this.features.devicePublish.start();
 			setDevicePublish(this.features.devicePublish);
 
-			logger.infoSync('[initDevicePublish] Device Publish Feature initialized successfully', {
+			logger.infoSync('Device Publish Feature initialized successfully', {
 				component: LogComponents.agent,
 				pipeCount: devices.length,
 				enabledProtocols: Array.from(enabledDevices),
@@ -752,6 +759,11 @@ export async function initFeatures(ctx: AgentInitContext): Promise<void> {
 		setPointNameNormalizationEnabled: pointNameNormalizationInterceptor.setEnabled,
 	};
 
+	const assetIdentityCache = new AssetIdentityCache();
+	try { assetIdentityCache.reload(); } catch { /* DB may not have assets yet */ }
+	ctx.assetIdentityCache = assetIdentityCache;
+	setAssetIdentityCache(assetIdentityCache);
+
 	const featureContext: FeatureContext = {
 		logger: agentLogger,
 		deviceInfo: ctx.agentInfo!,
@@ -772,6 +784,7 @@ pipelineService: ctx.pipelineService,
 			pointNameNormalizationInterceptor,
 			unitNormalizationInterceptor,
 			createDataQualityInterceptor({ logger: agentLogger }),
+			createAssetIdentityInterceptor({ cache: assetIdentityCache, logger: agentLogger }),
 		),
 	};
 

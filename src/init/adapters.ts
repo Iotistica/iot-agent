@@ -11,7 +11,9 @@
 import { LogComponents } from '../logging/types.js';
 import { AdapterManager, type AdapterConfig } from '../plugins/index.js';
 import type { FeatureContext } from './features.js';
+import type { EndpointChange } from '../core/types.js';
 import { suppressLeakDetection, resumeLeakDetection } from '../system/memory.js';
+import { wireAdapterAlerts } from '../alerts/sources/adapter.js';
 
 export interface AdapterFeatures {
 	devices?: AdapterManager;
@@ -110,6 +112,10 @@ export class AdapterInitializer {
 			const { setAdapterManager } = await import('../api/actions.js');
 			setAdapterManager(this.features.devices);
 
+			if (this.context.eventBus) {
+				wireAdapterAlerts(this.features.devices, this.context.eventBus as any);
+			}
+
 			this._resolveConfiguredPointIdentities().catch((err) => {
 				logger.warnSync('Configured-point identity resolution failed (non-fatal)', {
 					component: LogComponents.agent,
@@ -186,7 +192,7 @@ export class AdapterInitializer {
 		});
 
 		if (this.context.stateReconciler) {
-			this.context.stateReconciler.on('reconciliation-complete', (hasEndpointChanges: boolean, changedProtocols: string[] = []) => {
+			this.context.stateReconciler.on('reconciliation-complete', (hasEndpointChanges: boolean, changedProtocols: string[] = [], changedEndpoints: EndpointChange[] = []) => {
 				if (!hasEndpointChanges) {
 					logger.debugSync('Skipping adapter reload on reconciliation-complete — no endpoint changes', {
 						component: LogComponents.agent
@@ -206,13 +212,41 @@ export class AdapterInitializer {
 				// concurrent async handlers each call onAdaptersReady() concurrently and create
 				// duplicate DevicePublish instances with the same MQTT clientId.
 				this.scheduleReload('reconciliation-complete', async () => {
-					// Scoped path: reconciliation told us exactly which protocol(s) changed
-					// (config.ts's calculateSteps()), and an AdapterManager already exists to
-					// reload into — reload only those protocols' adapter group(s) so unrelated
-					// protocols (e.g. BACnet) stay connected while e.g. one OPC-UA endpoint's
-					// poll_interval is edited.
+					// Per-endpoint path: reconnect only the specific endpoints that changed,
+					// leaving other endpoints of the same protocol connected and publishing.
+					if (changedEndpoints.length > 0 && this.features.devices) {
+						const _hasAdded = changedEndpoints.some(ep => ep.action === 'added');
+						logger.infoSync('Reloading specific endpoints after reconciliation', {
+							component: LogComponents.agent,
+							trigger: 'reconciliation-complete',
+							endpoints: changedEndpoints.map(ep => `${ep.action}:${ep.name}`),
+						});
+
+						for (const ep of changedEndpoints) {
+							if (ep.action === 'removed') {
+								await this.features.devices.removeEndpointLive(ep.protocol, ep.name);
+							} else if (ep.action === 'modified') {
+								await this.features.devices.removeEndpointLive(ep.protocol, ep.name);
+								await this.features.devices.addEndpointLive(ep.protocol, ep.name);
+							} else if (ep.action === 'added') {
+								await this.features.devices.addEndpointLive(ep.protocol, ep.name);
+							}
+						}
+
+						await this.onAdaptersStopping();
+						await this.onAdaptersReady();
+						this._updateCloudSync();
+
+						logger.infoSync('Endpoint(s) reloaded after reconciliation (per-endpoint)', {
+							component: LogComponents.agent,
+							endpoints: changedEndpoints.map(ep => ep.name),
+						});
+						return;
+					}
+
+					// Protocol-scoped path: per-endpoint info not available but protocols known
 					if (changedProtocols.length > 0 && this.features.devices) {
-						logger.infoSync('Reloading only the changed protocol adapter(s) after reconciliation', {
+						logger.infoSync('Reloading changed protocol adapter(s) after reconciliation', {
 							component: LogComponents.agent,
 							trigger: 'reconciliation-complete',
 							changedProtocols

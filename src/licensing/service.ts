@@ -92,6 +92,22 @@ export class LicenseService {
 		return this.requestAndStore('license/trial', {});
 	}
 
+	/** Replaces an expired trial with a freshly issued trial. */
+	async resetTrial(): Promise<LicenseStatus> {
+		const { state } = this.getStatus();
+		if (state !== 'trial_expired') {
+			throw new Error('Only an expired trial can be reset');
+		}
+		const previous = this.store.load();
+		this.store.clear();
+		try {
+			return await this.requestAndStore('license/trial/reset', {});
+		} catch (error) {
+			if (previous) this.store.save(previous);
+			throw error;
+		}
+	}
+
 	hasStoredLicense(): boolean {
 		return this.store.load() !== null;
 	}

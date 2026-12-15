@@ -1,8 +1,9 @@
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
-import { AgentEventModel } from '../events/models/event.model.js';
-import { AgentIncidentModel } from '../events/models/incident.model.js';
-import { AgentAlertModel } from '../events/models/alert.model.js';
+import { AgentEventModel } from '../db/models/event.model.js';
+import { AgentIncidentModel } from '../db/models/incident.model.js';
+import { AgentAlertModel } from '../db/models/alert.model.js';
+import { getDatabase } from '../db/sqlite.js';
 import type { EventSource, ResolutionReason } from '../events/types.js';
 import { requireRole } from './middleware/roles.js';
 import { prettifyDriftDeviceId } from '../db/models/drift-labels.js';
@@ -281,6 +282,48 @@ eventsRouter.get('/v1/anomaly-alerts/:alertId', (req: Request, res: Response, ne
 			...withPrettyDeviceName(alert),
 			incident: incident ? withPrettyDeviceName(incident) : incident,
 		});
+	} catch (err) {
+		next(err);
+	}
+});
+
+eventsRouter.get('/v1/alerts/summary', (req: Request, res: Response, next: NextFunction) => {
+	try {
+		const windowMs = req.query.window ? Number(req.query.window) : 24 * 60 * 60 * 1000;
+		const cutoff = Date.now() - windowMs;
+		const db = getDatabase();
+
+		const eventRows = db.prepare(`
+			SELECT source, severity, COUNT(*) as count
+			FROM agent_events
+			WHERE timestamp_ms >= ?
+			GROUP BY source, severity
+		`).all(cutoff) as { source: string; severity: string; count: number }[];
+
+		const incidentRows = db.prepare(`
+			SELECT source, severity, status, COUNT(*) as count
+			FROM agent_incidents
+			WHERE first_seen >= ?
+			GROUP BY source, severity, status
+		`).all(cutoff) as { source: string; severity: string; status: string; count: number }[];
+
+		const bySource: Record<string, { events: number; incidents: { open: number; active: number; resolved: number }; bySeverity: Record<string, number> }> = {};
+
+		for (const row of eventRows) {
+			if (!bySource[row.source]) bySource[row.source] = { events: 0, incidents: { open: 0, active: 0, resolved: 0 }, bySeverity: {} };
+			bySource[row.source].events += row.count;
+			bySource[row.source].bySeverity[row.severity] = (bySource[row.source].bySeverity[row.severity] ?? 0) + row.count;
+		}
+
+		for (const row of incidentRows) {
+			if (!bySource[row.source]) bySource[row.source] = { events: 0, incidents: { open: 0, active: 0, resolved: 0 }, bySeverity: {} };
+			const incidents = bySource[row.source].incidents;
+			if (row.status === 'open') incidents.open += row.count;
+			else if (row.status === 'active') incidents.active += row.count;
+			else if (row.status === 'resolved') incidents.resolved += row.count;
+		}
+
+		res.json({ windowMs, sources: bySource });
 	} catch (err) {
 		next(err);
 	}

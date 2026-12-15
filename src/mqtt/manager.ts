@@ -8,6 +8,7 @@ import type { BufferSyncConfig } from "../publish/core/buffer";
 import { serializePayload } from "./codec";
 import type { MqttPayload } from "./codec";
 import { MqttRouter } from "./router";
+import { createJsonPayload as _createJsonPayload } from "./codec";
 
 export {
 	createJsonPayload,
@@ -180,6 +181,19 @@ export class CloudMqttClient extends EventEmitter {
 			maxFlushPerCycle: 1000,
 			scopeExcludePrefix: 'ext-dest-',
 			enabled: options?.enabled ?? true,
+			onBeforeFlush: (record) => {
+				const json = JSON.parse(record.payload);
+				const msgIdGen = this.getMessageIdGenerator();
+				let mqttPayload;
+				if (record.msg_id) {
+					mqttPayload = _createJsonPayload({ ...json, msgId: record.msg_id });
+				} else if (typeof json?.msgId === 'string' && json.msgId.length > 0) {
+					mqttPayload = _createJsonPayload(json);
+				} else {
+					mqttPayload = _createJsonPayload(json, msgIdGen);
+				}
+				return serializePayload(mqttPayload);
+			},
 			...options,
 		});
 

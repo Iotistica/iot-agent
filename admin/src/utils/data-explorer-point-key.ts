@@ -24,6 +24,13 @@ export interface DataExplorerPointRow extends DataExplorerPointIdentity {
   rawObjectName?: string
   value: unknown
   quality?: string
+  qualityCode?: string
+  rawValue?: unknown
+  rawUnit?: string
+  sourceTimestamp?: string
+  dqStatus?: string
+  dqUnitConfidence?: number
+  dqIssueCodes?: string[]
   unit?: string
   timestamp: string
   _ts?: number
@@ -52,7 +59,9 @@ export function dataExplorerPoints(events: ActivityEvent[], subscriptions: Subsc
       sourceEndpointUuid: e.sourceEndpointUuid, deviceUuid: e.deviceUuid, deviceDisplayName: e.deviceDisplayName,
       pointUuid: e.pointUuid, provisionalPointId: e.provisionalPointId,
       metric: e.metric, normalizedName: e.normalizedName, rawPointName: e.rawPointName,
-      rawObjectName: e.rawObjectName, value: e.value, quality: e.quality,
+      rawObjectName: e.rawObjectName, value: e.value, quality: e.quality, qualityCode: e.qualityCode,
+      rawValue: e.rawValue, rawUnit: e.rawUnit, sourceTimestamp: e.sourceTimestamp,
+      dqStatus: e.dqStatus, dqUnitConfidence: e.dqUnitConfidence, dqIssueCodes: e.dqIssueCodes,
       unit: e.unit, timestamp: e.timestamp, destinationName: e.destinationName,
     })
   }
@@ -63,7 +72,9 @@ export function dataExplorerPoints(events: ActivityEvent[], subscriptions: Subsc
       sourceEndpointUuid: s.sourceEndpointUuid, deviceUuid: s.deviceUuid, deviceDisplayName: s.deviceDisplayName,
       pointUuid: s.pointUuid, provisionalPointId: s.provisionalPointId,
       metric: s.lastMetric, normalizedName: s.normalizedName, rawPointName: s.rawPointName,
-      rawObjectName: s.rawObjectName, value: s.lastValue, quality: s.lastQuality,
+      rawObjectName: s.rawObjectName, value: s.lastValue, quality: s.lastQuality, qualityCode: s.lastQualityCode,
+      rawValue: s.lastRawValue, rawUnit: s.lastRawUnit, sourceTimestamp: s.lastSourceTimestamp,
+      dqStatus: s.lastDqStatus, dqUnitConfidence: s.lastDqUnitConfidence, dqIssueCodes: s.lastDqIssueCodes,
       unit: s.lastUnit, timestamp: s.lastPublishTime, destinationName: s.destinationName,
     })
   }

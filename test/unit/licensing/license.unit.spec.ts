@@ -75,6 +75,29 @@ describe('LicenseService', () => {
 		expect(http.postStub.called).toBe(false);
 	});
 
+	it('resets an expired trial for seven days, including after another expiration', async () => {
+		store.value = { token: token({ expiresAt: now - 1 }), activatedAt: now - DAY };
+		for (let i = 0; i < 2; i++) {
+			serverReturns(token({ expiresAt: now + 7 * DAY }));
+			expect(await svc.resetTrial()).toMatchObject({ state: 'trial', daysRemaining: 7 });
+			expect(http.postStub.lastCall.args[0]).toContain('/license/trial/reset');
+			now += 7 * DAY;
+		}
+	});
+
+	it('refuses reset for unlicensed, active trial, and paid states', async () => {
+		for (const payload of [
+			null,
+			{ tier: 'trial' as const, expiresAt: now + DAY },
+			{ tier: 'paid' as const, expiresAt: now + DAY },
+			{ tier: 'paid' as const, expiresAt: now - DAY },
+		]) {
+			store.value = payload ? { token: token(payload), activatedAt: now } : null;
+			await expect(svc.resetTrial()).rejects.toThrow('Only an expired trial can be reset');
+		}
+		expect(http.postStub.called).toBe(false);
+	});
+
 	it('activates a paid license, including perpetual and expired variants', async () => {
 		serverReturns(token({ tier: 'paid', expiresAt: now + 365 * DAY }));
 		expect((await svc.activatePaid('KEY-1')).state).toBe('paid');

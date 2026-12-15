@@ -11,6 +11,7 @@
 
 import { EventEmitter } from "events";
 import { EndpointModel, DuplicateEndpointConnectionError, type Endpoint } from "../db/models/endpoint.model.js";
+import { EndpointDataPointModel } from "../db/models/endpoint-data-points.model.js";
 import { StateSnapshotModel } from "../db/models/index.js";
 import { cloneDeep, deepEqual } from "../lib/collection-utils.js";
 import {
@@ -28,6 +29,7 @@ import type {
 	DeviceConfig,
 	ConfigStep,
 	ConfigReconciliationResult,
+	EndpointChange,
 	ProtocolAdapterDevice,
 } from "./types.js";
 
@@ -243,7 +245,7 @@ export class ConfigManager extends EventEmitter {
 	 */
 	public async getCurrentConfig(): Promise<DeviceConfig> {
 		// Get all devices from database (includes discovered devices)
-		const allEndpoints = await EndpointModel.getAll();
+		const allEndpoints = await EndpointModel.getAll(undefined, false);
 		const validEndpoints = allEndpoints.filter((endpoint) => !!endpoint.uuid);
 
 		if (validEndpoints.length !== allEndpoints.length) {
@@ -263,6 +265,7 @@ export class ConfigManager extends EventEmitter {
 			(endpoint) => ({
 				id: endpoint.uuid!, // UUID is the canonical identifier
 				fingerprint: endpoint.fingerprint,
+				groupName: endpoint.groupName,
 				name: endpoint.name,
 				protocol: endpoint.protocol,
 				connectionString: JSON.stringify(endpoint.connection), // Serialize connection object
@@ -370,11 +373,15 @@ export class ConfigManager extends EventEmitter {
 	/**
 	 * Get discovery targets for a specific protocol
 	 */
-	public getDiscoveryTargets(protocol: string): any[] {
+	public getDiscoveryTargets(protocol: string, endpointUuids?: string[]): any[] {
 		const endpoints = this.targetConfig.endpoints || [];
 
 		const filtered = endpoints.filter((endpoint: any) => {
 			if (endpoint.protocol !== protocol) return false;
+			if (endpointUuids && endpointUuids.length > 0) {
+				const uuid = endpoint.uuid || endpoint.id;
+				if (!uuid || !endpointUuids.includes(uuid)) return false;
+			}
 			const connection = this.parseConnectionValue(
 				endpoint,
 				"getDiscoveryTargets",
@@ -715,9 +722,25 @@ export class ConfigManager extends EventEmitter {
 			protocol: device.protocol,
 			enabled: device.enabled !== undefined ? device.enabled : true,
 			poll_interval: deviceAny.pollInterval || deviceAny.poll_interval || 5000,
-			connection: deviceAny.connection,
+			fingerprint: deviceAny.fingerprint,
+			groupName: deviceAny.groupName ?? deviceAny.group_name,
+			connection: this.parseConnectionValue(deviceAny, "normalizeDevice"),
 			metadata: deviceAny.metadata,
 		};
+	}
+
+	private sourceMatches(current: any, target: any): boolean {
+		const existing = this.normalizeDevice({ ...current, uuid: current.uuid || current.id });
+		const desired = this.normalizeDevice({ ...target, uuid: target.uuid || target.id });
+		const diffs: string[] = [];
+		for (const [key, value] of Object.entries(desired)) {
+			if (value !== undefined && !deepEqual(existing[key] ?? null, value ?? null)) {
+				diffs.push(key);
+			}
+		}
+		const matches = diffs.length === 0;
+		
+		return matches;
 	}
 
 	/**
@@ -737,6 +760,7 @@ export class ConfigManager extends EventEmitter {
 			errors: [],
 			timestamp: new Date(),
 			changedProtocols: [],
+			changedEndpoints: [],
 		};
 
 		try {
@@ -801,9 +825,22 @@ export class ConfigManager extends EventEmitter {
 				});
 			}
 
+			if (!this.currentConfig.endpoints) {
+				this.currentConfig.endpoints = (await this.getCurrentConfig()).endpoints || [];
+			}
+			const previousSteps = this.calculateSteps();
+			if (previousSteps.length > 0) {
+				this.logger?.infoSync('previousSteps (pre-sync)', {
+					component: LogComponents.configManager,
+					steps: previousSteps.map(s => `${s.action}:${s.device?.name || s.deviceId}`),
+					currentEndpointCount: this.currentConfig.endpoints?.length,
+					targetEndpointCount: this.targetConfig.endpoints?.length,
+				});
+			}
+
 			// Sync endpoints to SQLite using UUID-based operations
 			// This replaces the separate ProtocolAdaptersHandler logic
-			await this.syncDevicesToDatabase();
+			const syncedSteps = await this.syncDevicesToDatabase();
 
 			// Refresh in-memory current endpoints from canonical database state.
 			// This prevents stale snapshot IDs (legacy name-based ids) from bypassing strict UUID reconciliation.
@@ -812,11 +849,48 @@ export class ConfigManager extends EventEmitter {
 
 			// Calculate steps for device reconciliation
 			const steps = this.calculateSteps();
+			const stepKey = (step: ConfigStep) =>
+				`${step.action}:${step.device?.uuid || step.device?.id || step.deviceId}`;
+			const remaining = new Set(steps.map(stepKey));
+			const applied = new Map(
+				[...previousSteps, ...syncedSteps]
+					.filter((step) => step.action !== "unregisterDevice" && !remaining.has(stepKey(step)))
+					.map((step) => [stepKey(step), step]),
+			);
+			const changedProtocols = new Set<string>();
+			for (const step of applied.values()) {
+				if (step.action === "registerDevice") result.devicesRegistered++;
+				if (step.action === "updateDevice") result.devicesUpdated++;
+				if (step.device?.protocol) changedProtocols.add(step.device.protocol);
+			}
+			for (const step of steps) {
+				const protocol = step.device?.protocol || step.protocol;
+				if (protocol) changedProtocols.add(protocol);
+			}
+			result.changedProtocols = [...changedProtocols];
+			const toEndpointChange = (step: ConfigStep): EndpointChange | null => {
+				const name = step.device?.name;
+				const protocol = step.device?.protocol || step.protocol;
+				if (!name || !protocol) return null;
+				return {
+					name,
+					uuid: step.device?.uuid || step.deviceId,
+					protocol,
+					action: step.action === "registerDevice" ? "added"
+						: step.action === "unregisterDevice" ? "removed"
+						: "modified",
+				};
+			};
+			result.changedEndpoints = [...applied.values(), ...steps]
+				.map(toEndpointChange)
+				.filter((e): e is EndpointChange => e !== null);
 
 			if (steps.length === 0) {
-				this.logger?.infoSync("No device config changes needed", {
+				this.logger?.infoSync(applied.size > 0 ? "Config changes already applied during sync" : "No config changes needed", {
 					component: LogComponents.configManager,
 					operation: "reconcile",
+					appliedCount: applied.size,
+					changedEndpoints: result.changedEndpoints.map(e => `${e.action}:${e.name}`),
 				});
 
 				// Even if no device changes, save current config to persist other field updates
@@ -830,13 +904,6 @@ export class ConfigManager extends EventEmitter {
 				operation: "reconcile",
 				stepsCount: steps.length,
 			});
-
-			const changedProtocols = new Set<string>();
-			for (const step of steps) {
-				const protocol = step.device?.protocol || step.protocol;
-				if (protocol) changedProtocols.add(protocol);
-			}
-			result.changedProtocols = [...changedProtocols];
 
 			// Execute steps
 			for (const step of steps) {
@@ -917,17 +984,18 @@ export class ConfigManager extends EventEmitter {
 	 * If we delete rows here first, calculateSteps() can miss removals entirely and
 	 * runtime teardown never runs.
 	 */
-	private async syncDevicesToDatabase(): Promise<void> {
+	private async syncDevicesToDatabase(): Promise<ConfigStep[]> {
 		const devices = this.targetConfig.endpoints || [];
+		const changed: ConfigStep[] = [];
 
 		if (!devices || !Array.isArray(devices) || devices.length === 0) {
 			await this.syncMosquittoAuthToFiles([]);
-			return;
+			return changed;
 		}
 
 		try {
 			// Get current devices from SQLite to detect deletions
-			const currentDevices = await EndpointModel.getAll();
+			const currentDevices = await EndpointModel.getAll(undefined, false);
 
 			// Enforce canonical identity: endpoints must have UUID.
 			// Rows without UUID cannot participate in strict target-state reconciliation.
@@ -978,41 +1046,22 @@ export class ConfigManager extends EventEmitter {
 					device,
 				);
 
-				// UUID-only lookup
-				let existing: any = null;
-				try {
-					if (!normalizedDevice.uuid) {
-						this.logger?.warnSync(
-							"Skipping endpoint without UUID during sync",
-							{
-								component: LogComponents.configManager,
-								operation: "syncEndpointsToDatabase",
-								deviceName: normalizedDevice.name,
-								protocol: normalizedDevice.protocol,
-							},
-						);
-						continue;
-					}
-
-					existing = await EndpointModel.getByUuid(normalizedDevice.uuid);
-				} catch (lookupError) {
+				if (!normalizedDevice.uuid) {
 					this.logger?.warnSync(
-						"Failed to lookup existing device, treating as new",
+						"Skipping endpoint without UUID during sync",
 						{
 							component: LogComponents.configManager,
 							operation: "syncEndpointsToDatabase",
-							deviceUuid: normalizedDevice.uuid,
 							deviceName: normalizedDevice.name,
-							error:
-								lookupError instanceof Error
-									? lookupError.message
-									: String(lookupError),
+							protocol: normalizedDevice.protocol,
 						},
 					);
-					// Continue as if device doesn't exist - will trigger CREATE path
+					continue;
 				}
+				const existing = await EndpointModel.getByUuid(normalizedDevice.uuid, false);
 
 				if (existing) {
+					if (this.sourceMatches(existing, device)) continue;
 					this.logger?.infoSync("Found existing device in DB", {
 						component: LogComponents.configManager,
 						operation: "syncEndpointsToDatabase",
@@ -1024,6 +1073,7 @@ export class ConfigManager extends EventEmitter {
 						normalizedDevice.uuid,
 						normalizedDevice,
 					);
+					changed.push({ action: "updateDevice", device });
 					this.logger?.infoSync("Updated endpoint in database", {
 						component: LogComponents.configManager,
 						agentUuid: normalizedDevice.uuid,
@@ -1040,6 +1090,7 @@ export class ConfigManager extends EventEmitter {
 
 					try {
 						await EndpointModel.create(normalizedDevice);
+						changed.push({ action: "registerDevice", device });
 					} catch (createError) {
 						if (createError instanceof DuplicateEndpointConnectionError) {
 							// This target-config entry's uuid doesn't match any DB row, but it
@@ -1065,7 +1116,7 @@ export class ConfigManager extends EventEmitter {
 
 					// CRITICAL: Verify what was actually saved to DB
 					try {
-						const _verifyInsert = await EndpointModel.getByUuid(normalizedDevice.uuid);
+						const _verifyInsert = await EndpointModel.getByUuid(normalizedDevice.uuid, false);
 					} catch (verifyError) {
 						this.logger?.warnSync("Failed to verify inserted endpoint", {
 							component: LogComponents.configManager,
@@ -1110,6 +1161,7 @@ export class ConfigManager extends EventEmitter {
 			}
 
 			await this.syncMosquittoAuthToFiles(devices);
+			return changed;
 		} catch (error) {
 			this.logger?.errorSync(
 				"Failed to sync endpoints to database",
@@ -1119,6 +1171,7 @@ export class ConfigManager extends EventEmitter {
 					operation: "syncEndpointsToDatabase",
 				},
 			);
+			throw error;
 		}
 	}
 	private async ensureBootstrapAdminStored(): Promise<void> {
@@ -1368,7 +1421,7 @@ export class ConfigManager extends EventEmitter {
 		for (const targetDevice of targetDevices) {
 			const targetDeviceId = targetDevice.id || (targetDevice).uuid;
 			const currentDevice = currentMap.get(targetDeviceId);
-			if (currentDevice && !deepEqual(targetDevice, currentDevice)) {
+			if (currentDevice && !this.sourceMatches(currentDevice, targetDevice)) {
 				this.logger?.debugSync("Device needs to be updated", {
 					component: LogComponents.configManager,
 					operation: "calculateSteps",
@@ -1508,7 +1561,7 @@ export class ConfigManager extends EventEmitter {
 			const connection = this.resolveAdapterConnection(device);
 			const metadata = this.buildEndpointMetadata(device, connection, false);
 
-			const existing = await EndpointModel.getByUuid(device.id);
+			const existing = await EndpointModel.getByUuid(device.id, false);
 
 			const normalizedDevice = {
 				protocol: device.protocol as "modbus" | "can" | "opcua",
@@ -1596,7 +1649,7 @@ export class ConfigManager extends EventEmitter {
 
 		if (!device) {
 			try {
-				const existingEndpoint = await EndpointModel.getByUuid(deviceId);
+				const existingEndpoint = await EndpointModel.getByUuid(deviceId, false);
 				if (existingEndpoint) {
 					device = {
 						id: existingEndpoint.uuid,
@@ -1606,7 +1659,6 @@ export class ConfigManager extends EventEmitter {
 						enabled: Boolean(existingEndpoint.enabled),
 						pollInterval: existingEndpoint.poll_interval,
 						metadata: existingEndpoint.metadata,
-						dataPoints: existingEndpoint.data_points,
 						connectionString: JSON.stringify(existingEndpoint.connection),
 					} as any;
 				}
@@ -1643,7 +1695,7 @@ export class ConfigManager extends EventEmitter {
 				throw new Error(`Failed to delete endpoint row by uuid=${deviceId}`);
 			}
 
-			const remainingEndpoint = await EndpointModel.getByUuid(deviceId);
+			const remainingEndpoint = await EndpointModel.getByUuid(deviceId, false);
 			const verifiedDeleted = !remainingEndpoint;
 
 			this.logger?.infoSync("Device removed from devices table", {
@@ -1709,7 +1761,6 @@ export class ConfigManager extends EventEmitter {
 
 			if (snapshot) {
 				this.currentConfig = JSON.parse(snapshot.state);
-
 				// DETAILED DEBUG: Log what was loaded from database
 				this.logger?.infoSync("=== LOADED CONFIG FROM DATABASE ===", {
 					component: LogComponents.configManager,
@@ -1935,7 +1986,7 @@ export class ConfigManager extends EventEmitter {
 		// Classify changes (added, removed, modified)
 		const changeType = this.classifyEndpointChanges(oldEndpoints, newEndpoints);
 
-		this.logger?.infoSync("Endpoints configuration changed from cloud", {
+		this.logger?.infoSync("Endpoints configuration changed", {
 			component: LogComponents.configManager,
 			oldCount: oldEndpoints.length,
 			newCount: newEndpoints.length,
@@ -1944,32 +1995,69 @@ export class ConfigManager extends EventEmitter {
 			modified: changeType.modified.length,
 		});
 
-		// Determine which protocols were affected by changes (added or modified endpoints)
-		const changedEndpoints = [...changeType.added, ...changeType.modified];
+		// Build a map of old endpoints for comparison (detect URL changes vs setting-only changes)
+		const oldMap = new Map<string, any>(
+			oldEndpoints.filter((e: any) => e.uuid).map((e: any) => [e.uuid, e]),
+		);
 
-		// Only trigger discovery for OPC UA endpoints that have no data_points in the DB yet.
-		// The config endpoints no longer carry dataPoints (managed by discovery directly),
-		// so check the DB to avoid re-discovering points that are already cached.
+		// Determine which endpoints actually need discovery:
+		// - Added endpoints: always need discovery (new source)
+		// - Modified endpoints: only if the server address (endpointUrl, host, etc.) changed
+		//   Connection setting changes (publishingInterval, deadband, security) are handled
+		//   by reconcile → per-endpoint reload, not discovery.
+		const endpointsNeedingDiscovery: any[] = [...changeType.added];
+
+		for (const e of changeType.modified) {
+			const old = oldMap.get(e.uuid);
+			if (!old) { endpointsNeedingDiscovery.push(e); continue; }
+			const oldConn = old.connection || (old.connectionString ? JSON.parse(old.connectionString) : null);
+			const newConn = e.connection || (e.connectionString ? JSON.parse(e.connectionString) : null);
+			const addressChanged = oldConn?.endpointUrl !== newConn?.endpointUrl
+				|| oldConn?.host !== newConn?.host
+				|| oldConn?.port !== newConn?.port
+				|| oldConn?.brokerUrl !== newConn?.brokerUrl
+				|| !deepEqual(oldConn?.discoveryUrls ?? null, newConn?.discoveryUrls ?? null)
+				|| !deepEqual(oldConn?.discoveryRoots ?? null, newConn?.discoveryRoots ?? null);
+			if (addressChanged) {
+				endpointsNeedingDiscovery.push(e);
+			} else {
+				this.logger?.debugSync("Skipping discovery for connection-setting-only change", {
+					component: LogComponents.configManager,
+					deviceName: e.name,
+					protocol: e.protocol,
+					note: "Subscription settings change handled by reconcile, not discovery",
+				});
+			}
+		}
+
+		// For OPC UA endpoints needing discovery, also check if they have no data points yet
 		const { EndpointModel } = await import("../db/models/endpoint.model.js");
 		const opcuaWithoutNodes: any[] = [];
-		for (const e of newEndpoints) {
+		for (const e of endpointsNeedingDiscovery) {
 			if (e.protocol !== "opcua" || !e.connection?.endpointUrl) continue;
 			const uuid = e.uuid || e.id;
 			if (!uuid) continue;
-			const dbEndpoint = await EndpointModel.getByUuid(uuid);
-			if (!dbEndpoint?.data_points || dbEndpoint.data_points.length === 0) {
+			const dbEndpoint = await EndpointModel.getByUuid(uuid, false);
+			if (!dbEndpoint?.id || EndpointDataPointModel.count(dbEndpoint.id) === 0) {
 				opcuaWithoutNodes.push(e);
 			}
 		}
 
-		// Combine changed endpoints with OPC UA endpoints needing discovery
-		const allEndpointsNeedingDiscovery = [
-			...changedEndpoints,
-			...opcuaWithoutNodes,
-		];
+		// Deduplicate endpoints needing discovery
+		const seenUuids = new Set<string>();
+		const allEndpointsNeedingDiscovery: any[] = [];
+		for (const e of [...endpointsNeedingDiscovery, ...opcuaWithoutNodes]) {
+			const uuid = e.uuid || e.id;
+			if (uuid && seenUuids.has(uuid)) continue;
+			if (uuid) seenUuids.add(uuid);
+			allEndpointsNeedingDiscovery.push(e);
+		}
 		const affectedProtocols = [
 			...new Set(allEndpointsNeedingDiscovery.map((e: any) => e.protocol)),
 		];
+		const endpointUuids = allEndpointsNeedingDiscovery
+			.map((e: any) => e.uuid || e.id)
+			.filter(Boolean) as string[];
 
 		if (affectedProtocols.length === 0) {
 			this.logger?.debugSync(
@@ -1979,17 +2067,6 @@ export class ConfigManager extends EventEmitter {
 				},
 			);
 			return;
-		}
-
-		if (opcuaWithoutNodes.length > 0) {
-			this.logger?.infoSync(
-				"Triggered auto-discovery for OPC UA devices without nodes",
-				{
-					component: LogComponents.configManager,
-					deviceCount: opcuaWithoutNodes.length,
-					devices: opcuaWithoutNodes.map((e: any) => e.name),
-				},
-			);
 		}
 
 		// Filter endpoints that support discovery (only for affected protocols)
@@ -2007,7 +2084,6 @@ export class ConfigManager extends EventEmitter {
 				)
 					return true;
 				if (e.protocol === "opcua" && e.connection?.endpointUrl) return true; // OPC UA discovery via endpoint
-				if (e.protocol === "snmp" && e.connection?.host) return true;
 				if (e.protocol === "mqtt" && e.connection?.discoveryRoots) return true;
 				if (e.protocol === "bacnet") return true; // BACnet uses broadcast discovery
 				return false;
@@ -2039,6 +2115,7 @@ export class ConfigManager extends EventEmitter {
 					validate: true, // Full validation to ensure endpoints are reachable
 					forceRun: true, // Bypass rate limiting (config-driven change)
 					protocols: discoveryProtocols, // Only scan changed protocols
+					endpointUuids, // Only discover these specific endpoints
 					skipDbWrites: !shouldAllowDiscoveryWrites, // Allow discovery to persist new slaves for modbus slaveRange targets
 				})
 				.catch((err: Error) => {

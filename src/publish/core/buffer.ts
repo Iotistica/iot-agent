@@ -2,24 +2,21 @@
  * Message Buffer Sync Service
  * ===========================
  * 
- * Manages local message data buffer and syncs to MQTT when connection is available.
- * Implements offline queue pattern from AWS IoT Greengrass and Azure IoT Edge.
+ * Durable offline queue with store-and-forward semantics.
+ * Destination-agnostic: works with any publish target (MQTT, InfluxDB, HTTP, etc.).
  * 
  * Features:
- * - Automatic flush on MQTT connect/reconnect
+ * - Automatic flush on destination connect/reconnect
  * - Batch processing with configurable size
  * - Exponential backoff on failures
  * - Periodic cleanup of expired records
  * - Statistics tracking
  */
 
-import { createJsonPayload, serializePayload } from '../../mqtt/codec';
 import type { PublishMode } from './types.js';
 import { MessageBufferModel } from '../../db/models';
-import type { BufferAdmissionDecision } from '../../db/models';
 import type { AgentLogger } from '../../logging/agent-logger';
 import { LogComponents } from '../../logging/types';
-import type { IClientPublishOptions } from 'mqtt';
 
 export interface BufferSyncConfig {
   enabled: boolean;
@@ -32,7 +29,7 @@ export interface BufferSyncConfig {
   flushTriggerThreshold: number; // Trigger immediate flush request above this threshold
   maxFlushPerCycle: number; // Hard cap of records handled in a single flush run
   bufferEvenWhenOnline: boolean; // Store-and-forward mode even while connected
-  skipCodecProcessing: boolean; // Skip MQTT codec (msgId injection, serializePayload) on flush — for non-MQTT destinations
+  onBeforeFlush?: (record: { payload: string; msg_id?: string }) => string | Buffer;
   /**
    * When set, records are stored and dequeued with this exact endpoint_name instead of
    * the topic-derived name. Use this to partition per-destination buffers.
@@ -44,20 +41,22 @@ export interface BufferSyncConfig {
    * records that belong to external-destination buffer sync instances.
    */
   scopeExcludePrefix?: string;
+  destinationId?: number;
+  ttlHours?: number;
+  maxBufferMb?: number;
 }
 
 export type MessageBufferSyncOptions = BufferSyncConfig;
 
 /**
  * Minimal interface required by MessageBufferSync.
- * Both CloudMqttClient and any PublishTarget plugin satisfy this.
+ * Any destination client (CloudMqttClient, PluginPublishAdapter, etc.) satisfies this.
  */
 export interface IPublishClient {
   on(event: 'connect', listener: () => void): this;
   off(event: 'connect', listener: () => void): this;
   isConnected(): boolean;
   getPublishMode?(): PublishMode;
-  getMessageIdGenerator?(): any;
   publish(
     topic: string,
     payload: string | Buffer,
@@ -68,7 +67,7 @@ export interface IPublishClient {
 export class MessageBufferSync {
 	private static readonly SQLITE_BUSY_PATTERN = /SQLITE_BUSY|database is locked/i;
 	private config: BufferSyncConfig;
-	private mqttManager: IPublishClient;
+	private publishClient: IPublishClient;
 	private logger?: AgentLogger;
   
 	private flushIntervalHandle?: NodeJS.Timeout;
@@ -85,11 +84,11 @@ export class MessageBufferSync {
 	};
 
 	constructor(
-		mqttManager: IPublishClient,
+		publishClient: IPublishClient,
 		logger?: AgentLogger,
 		config?: Partial<BufferSyncConfig>
 	) {
-		this.mqttManager = mqttManager;
+		this.publishClient = publishClient;
 		this.logger = logger;
     
 		this.config = {
@@ -103,7 +102,6 @@ export class MessageBufferSync {
 			flushTriggerThreshold: 1000,
 			maxFlushPerCycle: 1000,
 			bufferEvenWhenOnline: false,
-			skipCodecProcessing: false,
 			...config
 		};
 	}
@@ -129,8 +127,8 @@ export class MessageBufferSync {
 			batchSize: this.config.flushBatchSize
 		});
 
-		// Flush immediately whenever MQTT connection is re-established.
-		this.mqttManager.on('connect', this.connectListener);
+		// Flush immediately whenever the destination connection is re-established.
+		this.publishClient.on('connect', this.connectListener);
 
 		// Start periodic flush timer
 		this.flushIntervalHandle = setInterval(
@@ -144,8 +142,8 @@ export class MessageBufferSync {
 			this.config.cleanupIntervalMs
 		);
 
-		// Initial flush if MQTT already connected
-		if (this.mqttManager.isConnected()) {
+		// Initial flush if already connected
+		if (this.publishClient.isConnected()) {
 			await this.flushBuffer();
 		}
 
@@ -167,7 +165,7 @@ export class MessageBufferSync {
 			component: LogComponents.agent
 		});
 
-		this.mqttManager.off('connect', this.connectListener);
+		this.publishClient.off('connect', this.connectListener);
 
 		if (this.flushIntervalHandle) {
 			clearInterval(this.flushIntervalHandle);
@@ -196,15 +194,15 @@ export class MessageBufferSync {
 	async handlePublish(
 		topic: string,
 		payload: Buffer,
-		options?: IClientPublishOptions
+		options?: { qos?: 0 | 1 | 2 }
 	): Promise<boolean> {
 		if (!this.config.enabled) {
 			return false;
 		}
 
-		const publishMode = this.mqttManager.getPublishMode?.() ?? 'direct';
+		const publishMode = this.publishClient.getPublishMode?.() ?? 'direct';
 		const shouldBuffer =
-      !this.mqttManager.isConnected() ||
+      !this.publishClient.isConnected() ||
       this.config.bufferEvenWhenOnline ||
       publishMode !== 'direct';
 
@@ -246,6 +244,8 @@ export class MessageBufferSync {
 			msg_id: this.extractMsgId(payloadText),
 			is_critical: isCritical ? 1 : 0,
 			payload_bytes: payloadBytes,
+			destination_id: this.config.destinationId,
+			ttl_hours: this.config.ttlHours,
 		}));
 
 		this.knownBufferCount++;
@@ -292,7 +292,7 @@ export class MessageBufferSync {
 
 	private async drainBufferedMessages(): Promise<void> {
 		let cycle = 0;
-		while (this.isFlushRequested && this.mqttManager.isConnected()) {
+		while (this.isFlushRequested && this.publishClient.isConnected()) {
 			cycle++;
 			await this.periodicFlush();
 			if (!this.isFlushRequested) break;
@@ -307,10 +307,10 @@ export class MessageBufferSync {
 		// Skip if already flushing or no flush requested
 		if (this.isFlushing) return;
 
-		const publishMode = this.mqttManager.getPublishMode?.() ?? 'direct';
-		const canFlushNow = this.mqttManager.isConnected() && publishMode === 'direct';
+		const publishMode = this.publishClient.getPublishMode?.() ?? 'direct';
+		const canFlushNow = this.publishClient.isConnected() && publishMode === 'direct';
     
-		// Only flush if requested OR MQTT is connected
+		// Only flush if requested OR destination is connected
 		if (!this.isFlushRequested && !canFlushNow) {
 			return;
 		}
@@ -319,7 +319,7 @@ export class MessageBufferSync {
 	}
 
 	/**
-   * Flush buffered messages to MQTT
+   * Flush buffered messages to destination
    */
 	private async flushBuffer(): Promise<void> {
 		if (this.isFlushing) {
@@ -329,11 +329,11 @@ export class MessageBufferSync {
 			return;
 		}
 
-		if (!this.mqttManager.isConnected()) {
+		if (!this.publishClient.isConnected()) {
 			return;
 		}
 
-		if ((this.mqttManager.getPublishMode?.() ?? 'direct') !== 'direct') {
+		if ((this.publishClient.getPublishMode?.() ?? 'direct') !== 'direct') {
 			return;
 		}
 
@@ -355,7 +355,7 @@ export class MessageBufferSync {
 			let hasMore = true;
 			let totalHandled = 0;
 			// Process in batches until queue is empty
-			while (hasMore && this.mqttManager.isConnected()) {
+			while (hasMore && this.publishClient.isConnected()) {
 				if (totalHandled >= this.config.maxFlushPerCycle) {
 					this.requestFlush();
 					break;
@@ -371,6 +371,8 @@ export class MessageBufferSync {
 						{
 							exact: this.config.scopeEndpointName,
 							excludePrefix: this.config.scopeExcludePrefix,
+							destinationId: this.config.destinationId,
+							iotisticaOnly: this.config.destinationId == null ? true : undefined,
 						},
 					)
 				);
@@ -391,25 +393,15 @@ export class MessageBufferSync {
 					const results = await Promise.allSettled(
 						chunk.map(async (record) => {
 							let payload: Buffer | string = record.payload;
-							if (!this.config.skipCodecProcessing) {
+							if (this.config.onBeforeFlush) {
 								try {
-									const json = JSON.parse(record.payload);
-									const msgIdGen = this.mqttManager.getMessageIdGenerator?.();
-									let mqttPayload;
-									if (record.msg_id) {
-										mqttPayload = createJsonPayload({ ...json, msgId: record.msg_id });
-									} else if (typeof json?.msgId === 'string' && json.msgId.length > 0) {
-										mqttPayload = createJsonPayload(json);
-									} else {
-										mqttPayload = createJsonPayload(json, msgIdGen);
-									}
-									payload = serializePayload(mqttPayload);
+									payload = this.config.onBeforeFlush({ payload: record.payload, msg_id: record.msg_id });
 								} catch {
-									// Not JSON - use as-is (Buffer or string)
+									// Transform failed — use stored payload as-is
 								}
 							}
 
-							await this.mqttManager.publish(
+							await this.publishClient.publish(
 								record.topic,
 								payload,
 								{ qos: record.qos as 0 | 1 | 2 }
@@ -567,117 +559,7 @@ export class MessageBufferSync {
 		return topic.startsWith('alerts/') || topic.startsWith('events/');
 	}
 
-	private async handleAdmissionPressure(
-		topic: string,
-		payloadBytes: number,
-		isCritical: boolean,
-		admission: BufferAdmissionDecision,
-		exceedsConfigCount: boolean,
-	): Promise<boolean> {
-		if (!isCritical) {
-			return this.rejectUnderPressure(topic, payloadBytes, admission, exceedsConfigCount);
-		}
 
-		const spaceFreed = await this.applyBackpressurePolicy(topic, admission.current_count);
-		if (!spaceFreed) {
-			return false;
-		}
-
-		const postPressureAdmission = await this.withSqliteBusyRetry(
-			'buffer-check-admission-after-pressure',
-			() => MessageBufferModel.canAcceptMessage(payloadBytes)
-		);
-
-		if (postPressureAdmission.projected_count > this.config.maxBufferRecords || !postPressureAdmission.canAccept) {
-			await MessageBufferModel.incrementDropped(1);
-			this.logger?.warnSync('Critical message still rejected after buffer pressure handling', {
-				component: LogComponents.agent,
-				topic,
-				payloadBytes,
-				currentCount: postPressureAdmission.current_count,
-				currentBytes: postPressureAdmission.current_bytes,
-				maxBufferRecords: this.config.maxBufferRecords,
-				maxRecords: postPressureAdmission.max_records,
-				maxBytes: postPressureAdmission.max_bytes,
-			});
-			return false;
-		}
-
-		return true;
-	}
-
-	private async rejectUnderPressure(
-		_topic: string,
-		_payloadBytes: number,
-		admission: BufferAdmissionDecision,
-		exceedsConfigCount: boolean,
-	): Promise<boolean> {
-		switch (this.config.dropPolicy) {
-			case 'error':
-				await MessageBufferModel.incrementDropped(1);
-				throw new Error(
-					`Message buffer rejected non-critical message under pressure (${admission.projected_count}/${Math.min(this.config.maxBufferRecords, admission.max_records)} records, ${admission.projected_bytes}/${admission.max_bytes} bytes)`
-				);
-			case 'newest':
-			case 'oldest':
-			default:
-				await MessageBufferModel.incrementDropped(1);
-				this.dropCount++;
-				const now = Date.now();
-				if (now - this.lastDropLogTime >= 30_000) {
-					this.logger?.infoSync(`Buffer full — dropped ${this.dropCount} message(s) since last report`, {
-						component: LogComponents.agent,
-						buffered: admission.current_count,
-						maxBufferRecords: this.config.maxBufferRecords,
-						scope: this.config.scopeEndpointName,
-						droppedSinceLastLog: this.dropCount,
-					});
-					this.dropCount = 0;
-					this.lastDropLogTime = now;
-				}
-				return false;
-		}
-	}
-
-	private async applyBackpressurePolicy(topic: string, currentCount: number): Promise<boolean> {
-		switch (this.config.dropPolicy) {
-			case 'oldest': {
-				const needed = (currentCount - this.config.maxBufferRecords) + 1;
-				const deleted = await MessageBufferModel.deleteOldest(Math.max(needed, 100), true);
-
-				if (deleted > 0) {
-					this.logger?.warnSync('Buffer full, dropped oldest buffered records', {
-						component: LogComponents.agent,
-						deleted,
-						maxBufferRecords: this.config.maxBufferRecords
-					});
-					return true;
-				}
-
-				await MessageBufferModel.incrementDropped(1);
-				this.logger?.warnSync('Buffer full and only critical topics buffered, dropping newest message', {
-					component: LogComponents.agent,
-					topic,
-					maxBufferRecords: this.config.maxBufferRecords
-				});
-				return false;
-			}
-			case 'newest':
-				await MessageBufferModel.incrementDropped(1);
-				this.logger?.warnSync('Buffer full, dropping newest message by policy', {
-					component: LogComponents.agent,
-					topic,
-					maxBufferRecords: this.config.maxBufferRecords
-				});
-				return false;
-			case 'error': {
-				await MessageBufferModel.incrementDropped(1);
-				throw new Error(`Message buffer is full (${currentCount}/${this.config.maxBufferRecords})`);
-			}
-			default:
-				return false;
-		}
-	}
 
 	private extractMsgId(payload: string): string | undefined {
 		try {

@@ -231,10 +231,12 @@ export class MqttFileAuthReconciler {
 
 		const passwdChanged = contentHash(newPasswd) !== readExistingHash(passwdPath);
 		const aclChanged = contentHash(newAcl) !== readExistingHash(aclPath);
-		const changed = passwdChanged || aclChanged;
+	
+		if (passwdChanged) writeAtomic(passwdPath, newPasswd);
+		if (aclChanged) writeAtomic(aclPath, newAcl);
 
-		if (!changed) {
-			this.logger?.infoSync('MQTT file auth unchanged, skipping write and reload', {
+		if (!passwdChanged && !aclChanged) {
+			this.logger?.debugSync('MQTT file auth unchanged, skipping reload', {
 				component: LogComponents.configManager,
 				operation: 'reconcileMqttFileAuth',
 				users: users.length,
@@ -242,9 +244,6 @@ export class MqttFileAuthReconciler {
 			});
 			return { changed: false, users: users.length, acls: acls.length };
 		}
-
-		if (passwdChanged) writeAtomic(passwdPath, newPasswd);
-		if (aclChanged) writeAtomic(aclPath, newAcl);
 
 		this.logger?.infoSync('MQTT file auth updated', {
 			component: LogComponents.configManager,

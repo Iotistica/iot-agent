@@ -70,6 +70,11 @@ export type { UnitDefinitionRecord, UnitAliasRecord } from './unit-catalog.model
 export { CustomUnitAliasesModel } from './custom-unit-aliases.model';
 export type { CustomUnitAliasRecord } from './custom-unit-aliases.model';
 
+// Global unit conversion rules (Settings > Units tab) — convert numeric values
+// between canonical units at the interceptor level, before any subscription.
+export { UnitConversionRulesModel } from './unit-conversion-rules.model';
+export type { UnitConversionRuleRecord } from './unit-conversion-rules.model';
+
 // Point Name Normalization identity cache (operational, runtime-written — not reference data)
 export { PointNameMappingsModel } from './point-name.model';
 export type { PointNameMappingRecord } from './point-name.model';

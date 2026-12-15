@@ -17,6 +17,13 @@ export interface SubscriptionActivity {
 	lastValue: unknown;
 	lastUnit?: string;
 	lastQuality?: string;
+	lastQualityCode?: string;
+	lastRawValue?: unknown;
+	lastRawUnit?: string;
+	lastSourceTimestamp?: string;
+	lastDqStatus?: string;
+	lastDqUnitConfidence?: number;
+	lastDqIssueCodes?: string[];
 	pointCount: number;
 	totalBatches: number;
 	lastPublishTime: string;
@@ -52,6 +59,13 @@ export interface ActivityEvent {
 	value: unknown;
 	unit?: string;
 	quality?: string;
+	qualityCode?: string;
+	rawValue?: unknown;
+	rawUnit?: string;
+	sourceTimestamp?: string;
+	dqStatus?: string;
+	dqUnitConfidence?: number;
+	dqIssueCodes?: string[];
 	subscriptionId: number | null;
 	destinationId: number;
 	destinationName: string;
@@ -70,6 +84,7 @@ export interface PointHistorySample { ts: number; value: unknown }
 export interface PointStats {
 	total: number;
 	bad: number;
+	badAny: number;
 	stale: number;
 	recentIn5m: number;
 	subscriptions: number;
@@ -90,6 +105,13 @@ export interface RecordParams {
 	value: unknown;
 	unit?: string;
 	quality?: string;
+	qualityCode?: string;
+	rawValue?: unknown;
+	rawUnit?: string;
+	sourceTimestamp?: string;
+	dqStatus?: string;
+	dqUnitConfidence?: number;
+	dqIssueCodes?: string[];
 	pointCount: number;
 	normalizedName?: string;
 	pointIdentityEndpointName?: string;

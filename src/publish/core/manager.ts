@@ -16,7 +16,6 @@ import { QuarantineStore } from './quarantine-store.js';
 import { PublishFormatter } from '../napi/publish-formatter.js';
 import type { BatchConfig } from '../napi/publish-formatter.js';
 import { createHash } from 'crypto';
-import { isProLicensed } from '../../licensing/runtime.js';
 import { isEventLoopHealthy } from '../../system/memory.js';
 import { SchemaDriftDetector } from '../../analytics/schema-drift/index.js';
 import type { DriftAlertEvent } from '../../analytics/schema-drift/index.js';
@@ -28,12 +27,14 @@ import { MlDatasetModel, PublishDestinationsModel, PublishSubscriptionsModel } f
 import type { MlDatasetRecord, PublisherRecord, PublishSubscriptionRecord, PublishSubscriptionRoute } from '../../db/models/index.js';
 import { activityMonitor } from '../napi/activity-monitor.js';
 import { LogComponents } from '../../logging/types.js';
-import { cleanDriftFieldName, prettifyDriftDeviceId, cleanProtocolPipeName, stripFieldDevicePrefix } from '../../db/models/drift-labels.js';
+import { cleanDriftFieldName, cleanProtocolPipeName } from '../../db/models/drift-labels.js';
+
+import type { UnitValue } from '../../units/types.js';
 import { buildCompactIssueCodes } from '../../quality/index.js';
 import type { DataQuality } from '../../quality/index.js';
 import type { PointIdentity } from '../../points/index.js';
 import { MessageBufferSync } from './buffer.js';
-import type { IPublishClient as IBufferPublishClient } from './buffer.js';
+import type { IPublishClient as IBufferPublishClient, BufferSyncConfig } from './buffer.js';
 import type { AgentLogger } from '../../logging/agent-logger.js';
 import { RustMqttPublishPlugin } from '../plugins/rust-mqtt.js';
 import type { NativeMqttPublishEngine, SubscriptionConfig } from '../napi/mqtt-engine.js';
@@ -100,10 +101,19 @@ type PayloadFormat = 'custom' | 'tags' | 'ecp' | 'ml';
 
 type PublishPayload = Record<string, unknown>;
 
+export interface DeviceIdentity {
+	name?: string;
+	manufacturer?: string;
+	model?: string;
+	firmware?: string;
+	protocol?: string;
+}
+
 export interface DeviceContext {
 	deviceUuid: string;
 	metadata?: Record<string, any>;
 	assetPath?: string | null;
+	device?: DeviceIdentity;
 }
 
 interface ProtocolMessage extends Record<string, unknown> {
@@ -143,6 +153,9 @@ interface TagPayload {
 	forecast_confidence?: number;
 	device_state?: unknown;
 	state_duration_seconds?: number;
+	assetUuid?: string;
+	assetName?: string;
+	assetType?: string;
 }
 
 type MlDtype = 'bool' | 'int' | 'float' | 'string' | 'error';
@@ -170,6 +183,9 @@ interface MlFeaturePayload {
 	dqUnitConfidence?: number;
 	dqIssueCodes?: string[];
 	provisionalPointId?: string;
+	assetUuid?: string;
+	assetName?: string;
+	assetType?: string;
 }
 
 interface RuntimeSnapshot {
@@ -320,12 +336,12 @@ export class PublishManager extends EventEmitter {
 			this.logger?.debug(`[SCHEMA_DECLARE_DIAG] consumer routing control frame: ${parsed.__control}`);
 
 			if (parsed.__control === 'device-schema') {
-				if (typeof parsed?.deviceName !== 'string' || !Array.isArray(parsed?.fields)) {
+				if (!Array.isArray(parsed?.fields)) {
 					this.logger?.debug(`[SCHEMA_DECLARE_DIAG] consumer dropped malformed device-schema payload for endpoint '${this.endpointName}'`);
 					return;
 				}
 				try {
-					this.schemaDriftDetector?.declareDeviceSchema(parsed.deviceName, parsed.fields);
+					this.schemaDriftDetector?.declareSchema(parsed.fields);
 				} catch (err) {
 					this.logger?.warn('Schema declaration failed', err, { source: this.endpointName });
 				}
@@ -343,10 +359,7 @@ export class PublishManager extends EventEmitter {
 		if (this.needStop) return;
 		if (this.publishing) {
 			this._totalSkippedReadings += messageCount;
-			this.logger?.debug('Consumer batch skipped: previous cycle still running', {
-				pendingCount: messageCount,
-				elapsedMs: this.publishingStartedAt > 0 ? Date.now() - this.publishingStartedAt : 0,
-			});
+	
 			return;
 		}
 		if (this.bindings.length === 0) return;
@@ -382,7 +395,7 @@ export class PublishManager extends EventEmitter {
 				try {
 					const intercepted = await this.liveDataInterceptor(messages, name);
 					if (Array.isArray(intercepted)) {
-						if (intercepted !== messages) messagesModified = true;
+						messagesModified = true;
 						messages = intercepted;
 					}
 				} catch (err) {
@@ -449,16 +462,6 @@ export class PublishManager extends EventEmitter {
 			const onlinePhases = await this.publishOnline(topic, data, msgId, baselineSize, messageCount, totalBytes, enriched, name, jsonString, jsonBytes, readingCount, messagesJson, messagesModified);
 			phaseMs.publishOnlineMs = performance.now() - onlineStart;
 
-			this.logger?.debug('Consumer cycle', {
-				component: LogComponents.devicePublish,
-				endpoint: name,
-				messages: messageCount,
-				batchMB: +(totalBytes / (1024 * 1024)).toFixed(2),
-				destinations: this.bindings.length,
-				parseMs: +parseMs.toFixed(1),
-				...(onlinePhases ? { persistMs: onlinePhases.persistMs, compressMs: onlinePhases.compressMs, routeMs: onlinePhases.routeMs } : {}),
-				totalMs: +(performance.now() - phaseStart).toFixed(1),
-			});
 		} finally {
 			this.publishing = false;
 			this.publishingStartedAt = 0;
@@ -514,8 +517,10 @@ export class PublishManager extends EventEmitter {
 	}
 
 	private async initSchemaDrift(): Promise<void> {
-		if (!isProLicensed()) {
-			this.logger?.debug(`Schema drift detection skipped for endpoint '${this.endpointName}' — requires active license`);
+		const rules = SchemaDriftRuleModel.getAll();
+		if (rules.length === 0) {
+			this.schemaDriftDetector = undefined;
+			this.driftAccumulator = [];
 			return;
 		}
 
@@ -526,7 +531,7 @@ export class PublishManager extends EventEmitter {
 			SchemaDriftModel,
 		);
 
-		this.schemaDriftDetector.setRules?.(SchemaDriftRuleModel.getAll());
+		this.schemaDriftDetector.setRules(rules);
 
 		if (this.eventBus) {
 			this.schemaDriftDetector.setDriftAlertHandler((event: DriftAlertEvent) => this.handleDriftAlert(event));
@@ -534,13 +539,11 @@ export class PublishManager extends EventEmitter {
 	}
 
 	/**
-	 * Applies a new drift_options config to the already-running detector,
-	 * without requiring an agent restart. Safe to call at any time: the Pro
-	 * package's SchemaDriftDetector has no dispose/cleanup method and no
-	 * timers/open handles (verified against its source) — discarding the old
-	 * instance and constructing a fresh one via initSchemaDrift() just works,
-	 * and its constructor synchronously reloads any already-learned baseline
-	 * from SchemaDriftModel, so a live reconfigure doesn't reset warmup.
+	 * Applies a new drift_options config to the detector. If rules exist the
+	 * detector is (re)created with the new options; if no rules are configured
+	 * the call is a no-op. Safe to call at any time — the detector has no
+	 * timers or open handles, so discarding and reconstructing just works, and
+	 * the constructor reloads any learned baseline from SchemaDriftModel.
 	 */
 	public async reconfigureSchemaDrift(driftOptions: DriftOptions | undefined): Promise<void> {
 		this.config.driftOptions = driftOptions;
@@ -548,12 +551,31 @@ export class PublishManager extends EventEmitter {
 	}
 
 	public reloadDriftRules(): void {
-		this.schemaDriftDetector?.setRules?.(SchemaDriftRuleModel.getAll());
+		const rules = SchemaDriftRuleModel.getAll();
+		if (rules.length === 0) {
+			if (this.schemaDriftDetector) {
+				this.logger?.info('Schema drift detection stopped — no rules configured', { endpoint: this.endpointName });
+				this.schemaDriftDetector = undefined;
+				this.driftAccumulator = [];
+			}
+			return;
+		}
+		if (!this.schemaDriftDetector) {
+			this.logger?.info('Schema drift detection started — rules configured', { endpoint: this.endpointName });
+			this.initSchemaDrift().catch((error) => {
+				this.logger?.warn('Schema drift init failed on rule reload', error, { source: this.endpointName });
+			});
+			return;
+		}
+		this.schemaDriftDetector.setRules(rules);
 	}
 
 	public setAnomalyService(service?: any): void {
 		this.anomalyService = service;
-		this.anomalyFeedSkipped = false;
+		this.logger?.info('[setAnomalyService] Manager received anomaly service', {
+			hasService: !!service,
+			endpoint: this.endpointName,
+		});
 	}
 
 	public setMaintenanceEnergyService(service?: any): void {
@@ -577,19 +599,19 @@ export class PublishManager extends EventEmitter {
 	private handleDriftAlert(event: DriftAlertEvent): void {
 		if (!this.eventBus) return;
 
-		const deviceLabel = event.device ?? this.config.name ?? this.protocol;
 		const rawField = event.fieldName ?? event.renameCandidateTo ?? 'unknown';
 		const severity = event.severity;
 
 		const fingerprint = createHash('sha256')
-			.update(`schema-drift:${event.endpointName}:${deviceLabel}:${event.driftType}:${rawField}`)
+			.update(`schema-drift:${event.endpointName}:${event.driftType}:${rawField}`)
 			.digest('hex')
 			.slice(0, 32);
 
-		const metric = stripFieldDevicePrefix(cleanDriftFieldName(rawField), deviceLabel);
+		const metric = cleanDriftFieldName(rawField);
 		const endpoint = cleanProtocolPipeName(event.endpointName);
+		const label = this.config.name ?? this.protocol;
 
-		let message = `${severity.toUpperCase()}: Schema drift on ${prettifyDriftDeviceId(deviceLabel)}`;
+		let message = `${severity.toUpperCase()}: Schema drift on ${label}`;
 		if (endpoint) message += ` ('${endpoint}')`;
 		message += '.';
 
@@ -609,7 +631,7 @@ export class PublishManager extends EventEmitter {
 			severity,
 			message,
 			fingerprint,
-			device_name: prettifyDriftDeviceId(deviceLabel),
+			device_name: label,
 			metadata: {
 				drift_type:     event.driftType,
 				drift_field:    metric,
@@ -923,30 +945,17 @@ export class PublishManager extends EventEmitter {
 
 	// --------------------------------------------------------------------------
 
-	private anomalyFeedSkipped = false;
-
 	private processAnomaly(messages: ProtocolMessage[], endpointName: string): ProtocolMessage[] {
 		if (!this.anomalyService) {
+			this.logger?.debug('Anomaly skipped: no service', { endpointName });
 			return messages;
 		}
 		if (typeof this.anomalyService.hasConfiguredMetrics === 'function' && !this.anomalyService.hasConfiguredMetrics()) {
-			return messages;
-		}
-		if (this.anomalyFeedSkipped) {
+			this.logger?.debug('Anomaly skipped: no configured metrics', { endpointName });
 			return messages;
 		}
 
 		this.feed.processBatch(messages, endpointName);
-
-		const feedCandidates = this.feed.getLastBatchCandidateCount();
-		const feedSkipped = this.feed.getLastBatchSkippedCount();
-		if (feedCandidates > 0 && feedSkipped === feedCandidates) {
-			this.anomalyFeedSkipped = true;
-			this.logger?.info('Anomaly feed: all metrics skipped — bypassing feed for this endpoint until config changes', {
-				endpointName,
-				skippedMetrics: feedCandidates,
-			});
-		}
 
 		return this.enricher.enrich(messages, endpointName) as ProtocolMessage[];
 	}
@@ -957,6 +966,7 @@ export class PublishManager extends EventEmitter {
 		const block: Record<string, unknown> = { deviceUuid: ctx.deviceUuid };
 		if (ctx.assetPath) block.assetPath = ctx.assetPath;
 		if (ctx.metadata && Object.keys(ctx.metadata).length > 0) block.metadata = ctx.metadata;
+		if (ctx.device) block.device = ctx.device;
 		return Object.keys(block).length > 1 ? block : undefined;
 	}
 
@@ -1309,6 +1319,16 @@ export class PublishManager extends EventEmitter {
 		};
 	}
 
+	private readAssetIdentityFields(message: ProtocolMessage): { assetUuid?: string; assetName?: string; assetType?: string } {
+		const ai = message.assetIdentity as { assetUuid?: string; assetName?: string; assetType?: string | null } | undefined;
+		if (!ai) return {};
+		return {
+			...(typeof ai.assetUuid === 'string' && { assetUuid: ai.assetUuid }),
+			...(typeof ai.assetName === 'string' && { assetName: ai.assetName }),
+			...(typeof ai.assetType === 'string' && { assetType: ai.assetType }),
+		};
+	}
+
 	/** Compact point-identity projection for the Live View activity-monitor path (see the
 	 *  activityMonitor.record() call site below) — reads message.pointIdentity (see
 	 *  src/points/interceptor.ts) when present. Unlike tag/ml payloads (mapTagPayload()/
@@ -1339,6 +1359,7 @@ export class PublishManager extends EventEmitter {
 		const unitFields = this.readNormalizedUnit(message);
 		const qualityFields = this.readQualityFields(message);
 		const anomalyFields = this.readAnomalyFields(message);
+		const assetFields = this.readAssetIdentityFields(message);
 
 		const quality = typeof message.quality === 'string' ? message.quality.toUpperCase() : undefined;
 		const hasError = message.error !== undefined
@@ -1347,8 +1368,6 @@ export class PublishManager extends EventEmitter {
 			|| message.qualityCode !== undefined;
 
 		if (hasError) {
-			// Only drop bad-quality readings when the subscription explicitly restricts quality.
-			// An empty qualities filter means "no restriction" — publish errors as error tags.
 			if (payloadFormat === 'ecp' && filterBadQuality) {
 				return null;
 			}
@@ -1358,7 +1377,7 @@ export class PublishManager extends EventEmitter {
 				rawName,
 				error: message.error ?? message.errorCode ?? message.qualityCode ?? 'READ_ERROR',
 			};
-			Object.assign(tag, unitFields, qualityFields, anomalyFields);
+			Object.assign(tag, unitFields, qualityFields, anomalyFields, assetFields);
 			if (provisionalPointId) tag.provisionalPointId = provisionalPointId;
 			return tag;
 		}
@@ -1375,13 +1394,13 @@ export class PublishManager extends EventEmitter {
 				value,
 				type: this.inferEcpType(value),
 			};
-			Object.assign(tag, unitFields, qualityFields, anomalyFields);
+			Object.assign(tag, unitFields, qualityFields, anomalyFields, assetFields);
 			if (provisionalPointId) tag.provisionalPointId = provisionalPointId;
 			return tag;
 		}
 
 		const tag: TagPayload = { name, rawName, value };
-		Object.assign(tag, unitFields, qualityFields, anomalyFields);
+		Object.assign(tag, unitFields, qualityFields, anomalyFields, assetFields);
 		if (provisionalPointId) tag.provisionalPointId = provisionalPointId;
 		return tag;
 	}
@@ -1453,6 +1472,7 @@ export class PublishManager extends EventEmitter {
 		Object.assign(feature, this.readAnomalyFields(message));
 		Object.assign(feature, this.readNormalizedUnit(message));
 		Object.assign(feature, this.readQualityFields(message));
+		Object.assign(feature, this.readAssetIdentityFields(message));
 		const provisionalPointId = (message.pointIdentity as PointIdentity | undefined)?.provisionalPointId;
 		if (provisionalPointId) feature.provisionalPointId = provisionalPointId;
 	}
@@ -2108,7 +2128,7 @@ export class PublishManager extends EventEmitter {
 		const receivedCount = this.stats.data.messagesReceived;
 		const ipcShed = this.consumer?.shedReadings ?? 0;
 
-		this.logger?.debug('[Metrics] Queue health report', {
+		this.logger?.debug('Queue health report', {
 			component: LogComponents.devicePublish,
 			endpoint: this.config.name || 'unknown',
 			totalReceived: receivedCount,
@@ -2341,7 +2361,7 @@ export class PublishManager extends EventEmitter {
 					}
 				}
 				const actRecordMs = performance.now() - actStart;
-				this.logger?.debug('Rust processAndPublish breakdown', {
+				this.logger?.debug('Rust publish pipeline', {
 					component: LogComponents.devicePublish,
 					endpointName,
 					bufPrepMs: +bufPrepMs.toFixed(1),
@@ -2487,17 +2507,19 @@ export class PublishManager extends EventEmitter {
 				filterBadQuality = true;
 			}
 			const subscriptionCompression = (binding.subscription.compression ?? null);
-
 			// ── Rust processAndPublish fast path ──
 			// Skip JS source filtering entirely — Rust filter_messages handles it via
 			// SubscriptionConfig fields. Activity recording + quality sampling also in Rust.
+			// Only when the destination is connected — offline destinations fall through
+			// to the JS path which routes to the durable buffer with backpressure tiers.
 			const isRustPlugin = binding.plugin instanceof RustMqttPublishPlugin;
-			
+
 			if (
 				this.rustMqttEngine &&
 				isRustPlugin &&
 				!binding.datasetPointKeys &&
-				binding.publisher.type !== 'noop'
+				binding.publisher.type !== 'noop' &&
+				binding.plugin.isConnected()
 			) {
 				if (!this._rustPathDiagLogged) this._rustPathDiagLogged = true;
 				const externalGroupName = this.normalizeExternalGroupName(endpointName);
@@ -2594,7 +2616,7 @@ export class PublishManager extends EventEmitter {
 				if (binding.publisher.id !== undefined) {
 					for (const record of allRecords) {
 						const pi = record.pointIdentity as PointIdentity | undefined;
-						const sourceName = this.readExternalNodeCandidate(record) ?? endpointName;
+						const sourceName = (typeof record.sourceEndpointName === 'string' && record.sourceEndpointName.trim()) || this.readExternalNodeCandidate(record) || endpointName;
 						const metric = pi?.normalizedName ?? this.resolveRecordMetric(record);
 						const pointKey = JSON.stringify([sourceName, metric]);
 						if (!allowedKeys.has(pointKey)) continue;
@@ -2617,11 +2639,18 @@ export class PublishManager extends EventEmitter {
 							value: record?.value ?? record?.rawValue ?? null,
 							unit: typeof record?.unit === 'string' ? record.unit : undefined,
 							quality: typeof record?.quality === 'string' ? record.quality : undefined,
+							qualityCode: typeof record?.qualityCode === 'string' ? record.qualityCode : undefined,
 							pointCount: allRecords.length,
 							...pointIdentityFields,
 							...(rulesVersion && { rulesVersion }),
 							...(rawObjectName && { rawObjectName }),
 							...(rawPointName && { rawPointName }),
+							...((record?.unitValue as UnitValue | undefined)?.converted
+								? { rawValue: (record.unitValue as UnitValue).rawValue, rawUnit: (record.unitValue as UnitValue).rawUnit }
+								: {}),
+							sourceTimestamp: typeof record?.timestamp === 'string' ? record.timestamp : undefined,
+							...this.readQualityFields(record),
+							...this.readAssetIdentityFields(record),
 						};
 						const eventKey = `${this.protocol}\0${sourceName}\0${metric}`;
 						if (eventRecordedPoints.has(eventKey)) {
@@ -2685,10 +2714,21 @@ export class PublishManager extends EventEmitter {
 					}
 					bufState.lastBufferedAt = now;
 
-					const { data, jsonString } = this.buildPayload(endpointName, routedMessages, payloadFormat, false, binding.datasetConfig);
-					const payload = jsonString || JSON.stringify(data);
+					const maxPayloadBytes = this.getMaxPayloadSizeBytes(binding.publisher);
 					const items = batchesByPlugin.get(binding.plugin) || [];
-					items.push({ topic: sourceTopic, payload, options: { qos: 1, destinationTopic } });
+					const work: ProtocolMessage[][] = [routedMessages];
+					while (work.length > 0) {
+						const chunk = work.pop()!;
+						const { data, jsonString } = this.buildPayload(endpointName, chunk, payloadFormat, false, binding.datasetConfig);
+						const payload = jsonString || JSON.stringify(data);
+						if (Buffer.byteLength(payload, 'utf-8') > maxPayloadBytes && chunk.length > 1) {
+							const mid = Math.ceil(chunk.length / 2);
+							work.push(chunk.slice(0, mid));
+							work.push(chunk.slice(mid));
+							continue;
+						}
+						items.push({ topic: sourceTopic, payload, options: { qos: 1, destinationTopic } });
+					}
 					batchesByPlugin.set(binding.plugin, items);
 					continue;
 				}
@@ -2707,14 +2747,15 @@ export class PublishManager extends EventEmitter {
 			const records = (minIntervalMs > 0 || binding.publisher.id !== undefined)
 				? this.collectTagRecords(bindingMessages)
 				: [];
-			const effectiveMessages = minIntervalMs > 0
+			const throttledMessages = minIntervalMs > 0
 				? this.filterMessagesForPublishInterval(bindingMessages, records, binding.subscription.id ?? null, endpointName, minIntervalMs)
 				: bindingMessages;
+			const effectiveMessages = throttledMessages;
 
-			// Subscriptions with per-binding filters (throttle, metric include/exclude)
-			// build their payload from a filtered subset of `messages`, so they can never
-			// safely share a compressedPayloadCache entry with another binding — make the
-			// key unique.
+			// Subscriptions with per-binding filters (throttle, metric include/exclude,
+			// unit conversions) build their payload from a filtered/transformed subset of
+			// `messages`, so they can never safely share a compressedPayloadCache entry
+			// with another binding — make the key unique.
 			const hasMetricFilter = (route?.includeMetrics?.length ?? 0) > 0 || (route?.excludeMetrics?.length ?? 0) > 0;
 			const hasPerBindingFilter = minIntervalMs > 0 || hasMetricFilter;
 			const cacheKey = hasPerBindingFilter
@@ -2769,7 +2810,7 @@ export class PublishManager extends EventEmitter {
 				const byPoint = new Map<string, { metric: string; sourceName: string; record: ProtocolMessage }>();
 				for (const record of records) {
 					const metric = this.resolveRecordMetric(record);
-					const sourceName = this.readExternalNodeCandidate(record) ?? endpointName;
+					const sourceName = (typeof record.sourceEndpointName === 'string' && record.sourceEndpointName.trim()) || this.readExternalNodeCandidate(record) || endpointName;
 					byPoint.set(JSON.stringify([sourceName, metric]), { metric, sourceName, record });
 				}
 				for (const [, { metric, sourceName, record }] of byPoint) {
@@ -2793,11 +2834,18 @@ export class PublishManager extends EventEmitter {
 						value: record?.value ?? record?.rawValue ?? null,
 						unit: typeof record?.unit === 'string' ? record.unit : undefined,
 						quality: typeof record?.quality === 'string' ? record.quality : undefined,
+						qualityCode: typeof record?.qualityCode === 'string' ? record.qualityCode : undefined,
 						pointCount: records.length,
 						...pointIdentityFields,
 						...(rulesVersion && { rulesVersion }),
 						...(rawObjectName && { rawObjectName }),
 						...(rawPointName && { rawPointName }),
+						...((record?.unitValue as UnitValue | undefined)?.converted
+							? { rawValue: (record.unitValue as UnitValue).rawValue, rawUnit: (record.unitValue as UnitValue).rawUnit }
+							: {}),
+						sourceTimestamp: typeof record?.timestamp === 'string' ? record.timestamp : undefined,
+						...this.readQualityFields(record),
+						...this.readAssetIdentityFields(record),
 					};
 
 					const eventKey = `${this.protocol}\0${sourceName}\0${metric}`;
@@ -2849,16 +2897,24 @@ export class PublishManager extends EventEmitter {
 		});
 	}
 
-	private ensureDestinationBuffer(destinationId: number, plugin: IPublishPlugin, destinationType: string): void {
+	private ensureDestinationBuffer(destinationId: number, plugin: IPublishPlugin, destinationType: string, destination?: PublisherRecord): void {
 		if (this.bufferByDestinationId.has(destinationId)) return;
 		if (destinationType === 'iotistica' || destinationType === 'noop') return;
+
+		const bufferCfg = (destination?.config_json as Record<string, unknown> | undefined)?.buffer as Partial<BufferSyncConfig> | undefined;
+		if (bufferCfg?.enabled === false) return;
+
 		const adapter = new PluginPublishAdapter(plugin);
 		const buffer = new MessageBufferSync(adapter, this.logger as AgentLogger | undefined, {
+			destinationId,
 			scopeEndpointName: `ext-dest-${destinationId}`,
-			maxBufferRecords: 50000,
-			maxFlushPerCycle: 1000,
-			flushTriggerThreshold: 1000,
-			skipCodecProcessing: true,
+			maxBufferRecords: bufferCfg?.maxBufferRecords ?? 50000,
+			maxFlushPerCycle: bufferCfg?.maxFlushPerCycle ?? 1000,
+			flushTriggerThreshold: bufferCfg?.flushTriggerThreshold ?? 1000,
+			flushBatchSize: bufferCfg?.flushBatchSize ?? 100,
+			maxRetries: bufferCfg?.maxRetries ?? 3,
+			ttlHours: bufferCfg?.ttlHours,
+			maxBufferMb: bufferCfg?.maxBufferMb,
 		});
 		buffer.start().catch(() => {});
 		this.bufferByDestinationId.set(destinationId, buffer);
@@ -2890,6 +2946,7 @@ export class PublishManager extends EventEmitter {
 				this.pluginByDestinationId.delete(id);
 				const buf = this.bufferByDestinationId.get(id);
 				if (buf) { buf.stop(); this.bufferByDestinationId.delete(id); }
+				this.getMessageBufferModel().then(m => m.deleteByDestination(id)).catch(() => {});
 			}
 		}
 
@@ -2922,7 +2979,7 @@ export class PublishManager extends EventEmitter {
 				this.pluginByDestinationId.set(subscription.publish_destination_id, { plugin, snapshot, name: destination.name, type: destination.type });
 				const oldBuf = this.bufferByDestinationId.get(subscription.publish_destination_id);
 				if (oldBuf) { oldBuf.stop(); this.bufferByDestinationId.delete(subscription.publish_destination_id); }
-				this.ensureDestinationBuffer(subscription.publish_destination_id, plugin, destination.type);
+				this.ensureDestinationBuffer(subscription.publish_destination_id, plugin, destination.type, destination);
 			}
 
 			const binding: HostBinding = { subscription, publisher: destination, plugin };
