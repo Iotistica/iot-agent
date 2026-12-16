@@ -10,8 +10,6 @@ import { migration as trimDriftLog } from './migrations/20261206020000_trim_drif
 import { migration as resetAnomalyBaselines } from './migrations/20261207010000_reset_anomaly_baselines.js';
 import { migration as assetPointBindings } from './migrations/20261211010000_asset_point_bindings.js';
 import { migration as assetTemplates } from './migrations/20261213010000_asset_templates.js';
-import { migration as migrateAssetMetrics } from './migrations/20261213020000_migrate_asset_metrics.js';
-import { migration as dropAssetMetrics } from './migrations/20261213030000_drop_asset_metrics.js';
 import { migration as assetTemplatePriorityEnabled } from './migrations/20261213040000_asset_template_priority_enabled.js';
 import { migration as createEquipmentTypes } from './migrations/20261213050000_create_equipment_types.js';
 import { migration as createUnitConversionRules } from './migrations/20261215010000_create_unit_conversion_rules.js';
@@ -29,8 +27,6 @@ export const nativeMigrations: NativeSqliteMigration[] = [
 	resetAnomalyBaselines,
 	assetPointBindings,
 	assetTemplates,
-	migrateAssetMetrics,
-	dropAssetMetrics,
 	assetTemplatePriorityEnabled,
 	createEquipmentTypes,
 	createUnitConversionRules,
