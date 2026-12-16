@@ -7,6 +7,11 @@ import type { NativeSqliteMigration } from '../migration-types.js';
  * a unique point_uuid are left in asset_metrics for manual resolution.
  */
 function up(db: DatabaseSync): void {
+	const tableExists = db.prepare(
+		"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'asset_metrics' LIMIT 1",
+	).get();
+	if (!tableExists) return;
+
 	const metrics = db.prepare(`
 		SELECT m.id, m.asset_id, m.device_uuid, m.endpoint_uuid, m.metric
 		FROM asset_metrics m
