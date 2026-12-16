@@ -534,6 +534,11 @@ export interface AgentSettingsMqttMonitor {
   password?: string
 }
 
+export interface PointNamingConfig {
+  preset: 'hierarchical' | 'topic' | 'device-scoped' | 'flat' | 'point-only' | 'custom'
+  customTemplate?: string
+}
+
 export interface AgentSettings {
   agent?: AgentSettingsInfo
   logging?: AgentSettingsLogging
@@ -542,6 +547,7 @@ export interface AgentSettings {
   runtime?: AgentSettingsRuntime
   anomalyDetection?: Record<string, unknown>
   mqttMonitor?: AgentSettingsMqttMonitor
+  pointNaming?: PointNamingConfig
 }
 
 // ── Edge anomaly tracking (events → incidents → alerts) ───────────────────────

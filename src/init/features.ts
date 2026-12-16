@@ -24,7 +24,7 @@ import { AgentUpdater } from '../update/updater.js';
 import { createCommandFeature, type CommandFeature } from '../commands/index.js';
 import { AgentFirewall } from '../network/firewall.js';
 import { CaptureEngine } from '../network/capture.js';
-import { setDevicePublish, setDiscoveryRulesScheduler, setFirewall, setCaptureEngine, setEventBus as setActionsEventBus, setAssetIdentityCache } from '../api/actions.js';
+import { setDevicePublish, setDiscoveryRulesScheduler, setFirewall, setCaptureEngine, setEventBus as setActionsEventBus, setAssetIdentityCache, setPointNamingConfigSetter } from '../api/actions.js';
 import { type CloudMqttClient } from '../mqtt/manager.js';
 import { agentTopic } from '../mqtt/topics.js';
 import { type StateManager } from '../core/state.js';
@@ -42,7 +42,8 @@ function composeInterceptors(...stages: LiveDataInterceptor[]): LiveDataIntercep
 }
 import { createUnitNormalizationInterceptor } from '../units/index.js';
 import { createDataQualityInterceptor } from '../quality/index.js';
-import { createPointNameNormalizationInterceptor } from '../points/index.js';
+import { createPointNameNormalizationInterceptor, DEFAULT_POINT_NAMING_CONFIG } from '../points/index.js';
+import type { PointNamingConfig } from '../points/index.js';
 import { AssetIdentityCache } from '../discovery/assets/identity-cache.js';
 import { createAssetIdentityInterceptor } from '../discovery/assets/interceptor.js';
 
@@ -745,9 +746,11 @@ export async function initFeatures(ctx: AgentInitContext): Promise<void> {
 	// .setEnabled can be captured for live toggling — see
 	// setupConfigEventListeners()'s enableUnitNormalization/
 	// enablePointNameNormalization handling in src/init/core.ts.
+	const namingConfig: PointNamingConfig = (targetState as any)?.config?.pointNaming ?? DEFAULT_POINT_NAMING_CONFIG;
 	const pointNameNormalizationInterceptor = createPointNameNormalizationInterceptor({
 		logger: agentLogger,
 		enabled: ctx.configManager!.getFeatures().enablePointNameNormalization,
+		namingConfig,
 	});
 	const unitNormalizationInterceptor = createUnitNormalizationInterceptor({
 		logger: agentLogger,
@@ -757,7 +760,9 @@ export async function initFeatures(ctx: AgentInitContext): Promise<void> {
 	ctx.normalizationToggles = {
 		setUnitNormalizationEnabled: unitNormalizationInterceptor.setEnabled,
 		setPointNameNormalizationEnabled: pointNameNormalizationInterceptor.setEnabled,
+		setPointNamingConfig: pointNameNormalizationInterceptor.setNamingConfig,
 	};
+	setPointNamingConfigSetter(pointNameNormalizationInterceptor.setNamingConfig);
 
 	const assetIdentityCache = new AssetIdentityCache();
 	try { assetIdentityCache.reload(); } catch { /* DB may not have assets yet */ }

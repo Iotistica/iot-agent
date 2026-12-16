@@ -358,6 +358,45 @@ async function deleteConversionRule(rule: UnitConversionRule) {
   }
 }
 
+// ── Point Naming ──────────────────────────────────────────────────────────────
+
+type PointNamingPreset = 'hierarchical' | 'topic' | 'device-scoped' | 'flat' | 'point-only' | 'custom'
+
+const POINT_NAMING_PRESETS: { value: PointNamingPreset; label: string; template: string; desc: string }[] = [
+  { value: 'hierarchical', label: 'Hierarchical', template: '{source}.{device}.{point}', desc: 'Dot-delimited hierarchy — the default' },
+  { value: 'topic', label: 'Topic', template: '{source}/{device}/{point}', desc: 'Slash-delimited — matches MQTT topic style' },
+  { value: 'device-scoped', label: 'Device-scoped', template: '{device}.{point}', desc: 'No source prefix — shorter names' },
+  { value: 'flat', label: 'Flat', template: '{device}_{point}', desc: 'Underscore-delimited, no hierarchy' },
+  { value: 'point-only', label: 'Point only', template: '{point}', desc: 'Raw point name only — no device or source' },
+  { value: 'custom', label: 'Custom', template: '', desc: 'Free-form template with {source}, {device}, {point}' },
+]
+
+function ensurePointNaming() {
+  if (!settings.value.pointNaming) settings.value.pointNaming = { preset: 'hierarchical' }
+}
+
+const selectedPreset = computed(() => settings.value.pointNaming?.preset ?? 'hierarchical')
+
+function setPointNamingPreset(preset: PointNamingPreset) {
+  ensurePointNaming()
+  settings.value.pointNaming!.preset = preset
+  if (preset !== 'custom') {
+    settings.value.pointNaming!.customTemplate = undefined
+  }
+}
+
+const namingPreview = computed(() => {
+  const cfg = settings.value.pointNaming ?? { preset: 'hierarchical' as PointNamingPreset }
+  const preset = POINT_NAMING_PRESETS.find((p) => p.value === cfg.preset)
+  const template = cfg.preset === 'custom' && cfg.customTemplate
+    ? cfg.customTemplate
+    : preset?.template ?? '{source}.{device}.{point}'
+  return template
+    .replace('{source}', 'opcua_server_1')
+    .replace('{device}', 'ahu_1')
+    .replace('{point}', 'zone_temp')
+})
+
 function setLogging<K extends keyof NonNullable<AgentSettings['logging']>>(
   key: K,
   val: NonNullable<AgentSettings['logging']>[K],
@@ -1016,6 +1055,49 @@ watch(activeTab, (tab) => {
                 />
               </div>
             </a-space>
+          </a-card>
+
+          <!-- Point Naming Convention -->
+          <a-card size="small" class="settings-card">
+            <template #title>Point Naming Convention</template>
+            <p style="margin: 0 0 16px; font-size: 13px; color: var(--text-secondary)">
+              Controls how normalized point names are built from source, device, and point segments.
+              Changing the preset triggers re-computation of new point names on next data arrival — existing cached mappings are not migrated.
+            </p>
+
+            <a-radio-group
+              :value="selectedPreset"
+              class="naming-presets"
+              @change="(e: any) => setPointNamingPreset(e.target.value)"
+            >
+              <div v-for="p in POINT_NAMING_PRESETS" :key="p.value" class="naming-preset-row">
+                <a-radio :value="p.value">
+                  <span class="naming-preset-label">{{ p.label }}</span>
+                  <span v-if="p.template" class="naming-preset-template">{{ p.template }}</span>
+                </a-radio>
+                <span class="naming-preset-desc">{{ p.desc }}</span>
+              </div>
+            </a-radio-group>
+
+            <div v-if="selectedPreset === 'custom'" style="margin-top: 12px; max-width: 480px">
+              <a-form-item label="Custom template" style="margin-bottom: 0">
+                <a-input
+                  :value="settings.pointNaming?.customTemplate ?? ''"
+                  placeholder="{source}.{device}.{point}"
+                  style="font-family: monospace; font-size: 13px"
+                  @change="(e: Event) => { ensurePointNaming(); settings.pointNaming!.customTemplate = (e.target as HTMLInputElement).value }"
+                />
+                <div style="font-size: 12px; color: var(--text-tertiary); margin-top: 4px">
+                  Available variables: <code>{source}</code>, <code>{device}</code>, <code>{point}</code>.
+                  Any separator character works (dot, slash, underscore, dash).
+                </div>
+              </a-form-item>
+            </div>
+
+            <div class="naming-preview">
+              <span class="naming-preview__label">Preview:</span>
+              <code class="naming-preview__value">{{ namingPreview }}</code>
+            </div>
           </a-card>
           <div v-if="hasRole('operator')" class="save-bar">
             <a-button :disabled="saving" @click="discard">Discard</a-button>
@@ -2027,6 +2109,49 @@ watch(activeTab, (tab) => {
 .settings-shell :deep(.ant-table-thead > tr > th) { background: var(--bg-table-header); font-weight: 650; font-size: 12px; }
 .settings-shell :deep(.ant-table-tbody > tr:hover > td) { background: var(--bg-table-hover); }
 .drift-alert-on__group { row-gap: 12px; }
+/* ── Point Naming ─────────────────────────────────────────────────────────── */
+.naming-presets { display: flex; flex-direction: column; gap: 2px; }
+.naming-presets :deep(.ant-radio-wrapper) { margin-inline-end: 0; }
+.naming-preset-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 0;
+}
+.naming-preset-label { font-weight: 600; font-size: 13px; }
+.naming-preset-template {
+  font-family: 'SF Mono', 'Cascadia Code', 'Fira Code', 'Consolas', monospace;
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--bg-code, rgba(0,0,0,.04));
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+.naming-preset-desc {
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+.naming-preview {
+  margin-top: 16px;
+  padding: 10px 14px;
+  background: var(--bg-code, rgba(0,0,0,.04));
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.naming-preview__label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.naming-preview__value {
+  font-family: 'SF Mono', 'Cascadia Code', 'Fira Code', 'Consolas', monospace;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
 /* ── State tab ──────────────────────────────────────────────────────────────── */
 .state-toolbar {
   display: flex;

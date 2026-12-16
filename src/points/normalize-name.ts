@@ -1,3 +1,6 @@
+import type { PointNamingConfig } from './types.js';
+import { POINT_NAMING_PRESETS } from './types.js';
+
 // Pre-suffix cap — leaves room for "_" + a 6-character collision suffix
 // within the overall 128-character normalized-name ceiling.
 const MAX_BASE_LENGTH = 120;
@@ -76,4 +79,44 @@ export function buildNormalizedPointName(
 	const deduped = parts.filter((p, i) => i === 0 || p !== parts[i - 1]);
 
 	return deduped.join('.').slice(0, MAX_NORMALIZED_NAME_LENGTH);
+}
+
+function resolveTemplate(config: PointNamingConfig): string {
+	if (config.preset === 'custom' && config.customTemplate) {
+		return config.customTemplate;
+	}
+	return POINT_NAMING_PRESETS[config.preset] ?? POINT_NAMING_PRESETS.hierarchical;
+}
+
+const TEMPLATE_PLACEHOLDER = /\{(source|device|point)\}/g;
+const REPEATED_SEPARATORS = /([./_])\1+/g;
+const TRIM_SEPARATORS = /^[./_]+|[./_]+$/g;
+
+export function buildNameFromTemplate(
+	config: PointNamingConfig,
+	rawSourceName: string | undefined,
+	rawDeviceName: string | undefined,
+	rawPointName: string,
+): string {
+	const template = resolveTemplate(config);
+	const sourcePart = rawSourceName ? normalizePointName(rawSourceName) : '';
+	const devicePart = rawDeviceName ? normalizePointName(rawDeviceName) : '';
+	const pointPart = normalizePointName(rawPointName);
+
+	if (!pointPart && !devicePart && !sourcePart) {
+		return '';
+	}
+
+	const vars: Record<string, string> = {
+		source: sourcePart,
+		device: devicePart,
+		point: pointPart,
+	};
+
+	const result = template
+		.replace(TEMPLATE_PLACEHOLDER, (_, key: string) => vars[key] ?? '')
+		.replace(REPEATED_SEPARATORS, '$1')
+		.replace(TRIM_SEPARATORS, '');
+
+	return result.slice(0, MAX_NORMALIZED_NAME_LENGTH);
 }

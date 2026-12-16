@@ -75,9 +75,14 @@ let firewall: AgentFirewall | undefined;
 let captureEngine: CaptureEngine | undefined;
 let eventBus: { submit: (event: AgentEventInput) => void } | undefined;
 let assetIdentityCache: { reload(): void } | undefined;
+let pointNamingConfigSetter: ((config: any) => void) | undefined;
 
 export function setAssetIdentityCache(cache: { reload(): void } | undefined): void {
 	assetIdentityCache = cache;
+}
+
+export function setPointNamingConfigSetter(setter: ((config: any) => void) | undefined): void {
+	pointNamingConfigSetter = setter;
 }
 
 export function reloadAssetIdentityCache(): void {
@@ -2963,7 +2968,7 @@ export const getSettings = async (): Promise<Record<string, any>> => {
 	}
 
 	const settings: Record<string, any> = {};
-	for (const key of ['logging', 'features', 'intervals', 'runtime', 'anomalyDetection', 'mqttMonitor']) {
+	for (const key of ['logging', 'features', 'intervals', 'runtime', 'anomalyDetection', 'mqttMonitor', 'pointNaming']) {
 		if (config[key] !== undefined) settings[key] = config[key];
 	}
 
@@ -3012,7 +3017,7 @@ export const getSettings = async (): Promise<Record<string, any>> => {
  * callers cannot accidentally overwrite endpoints or apps config.
  */
 export const updateSettings = async (patch: Record<string, any>): Promise<void> => {
-	const ALLOWED = new Set(['logging', 'features', 'intervals', 'runtime', 'anomalyDetection', 'mqttMonitor']);
+	const ALLOWED = new Set(['logging', 'features', 'intervals', 'runtime', 'anomalyDetection', 'mqttMonitor', 'pointNaming']);
 	await applyConfigUpdate((config) => {
 		for (const [key, value] of Object.entries(patch)) {
 			if (ALLOWED.has(key)) {
@@ -3020,6 +3025,9 @@ export const updateSettings = async (patch: Record<string, any>): Promise<void> 
 			}
 		}
 	});
+	if (patch.pointNaming && pointNamingConfigSetter) {
+		pointNamingConfigSetter(patch.pointNaming);
+	}
 };
 
 export const setTargetSyncEnabled = async (enabled: boolean): Promise<void> => {

@@ -18,6 +18,7 @@ import type { HttpClient } from '../lib/http-client.js';
 import type { LicenseService } from '../licensing/index.js';
 import type { EventBus } from '../events/event-bus.js';
 import type { AssetIdentityCache } from '../discovery/assets/identity-cache.js';
+import type { PointNamingConfig } from '../points/types.js';
 
 export interface AgentInitContext {
 	agent: {
@@ -52,6 +53,7 @@ export interface AgentInitContext {
 	normalizationToggles?: {
 		setUnitNormalizationEnabled: (enabled: boolean) => void;
 		setPointNameNormalizationEnabled: (enabled: boolean) => void;
+		setPointNamingConfig: (config: PointNamingConfig) => void;
 	};
 	assetIdentityCache?: AssetIdentityCache;
 }

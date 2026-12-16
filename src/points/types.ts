@@ -78,4 +78,25 @@ export interface PointIdentity {
 // v6: dot-delimited format (source.device.point) replaces underscore-flat
 // (device_point). Three-arg buildNormalizedPointName splits source from
 // device identity. All cached mappings under prior versions are recomputed.
-export const CURRENT_POINT_NAME_RULES_VERSION = 'pn-rules-v7';
+// v8: configurable naming template support.
+export const CURRENT_POINT_NAME_RULES_VERSION = 'pn-rules-v8';
+
+export type PointNamingPreset = 'hierarchical' | 'topic' | 'device-scoped' | 'flat' | 'point-only' | 'custom';
+
+export const POINT_NAMING_PRESETS: Record<PointNamingPreset, string> = {
+	'hierarchical': '{source}.{device}.{point}',
+	'topic': '{source}/{device}/{point}',
+	'device-scoped': '{device}.{point}',
+	'flat': '{device}_{point}',
+	'point-only': '{point}',
+	'custom': '{source}.{device}.{point}',
+};
+
+export interface PointNamingConfig {
+	preset: PointNamingPreset;
+	customTemplate?: string;
+}
+
+export const DEFAULT_POINT_NAMING_CONFIG: PointNamingConfig = {
+	preset: 'hierarchical',
+};

@@ -1,6 +1,6 @@
 import { getPointNameCatalog, type PointNameCatalog } from './catalog.js';
 import { normalizePointName } from './normalize-name.js';
-import type { Logger, PointIdentity } from './types.js';
+import type { Logger, PointIdentity, PointNamingConfig } from './types.js';
 
 interface ProtocolMessage extends Record<string, unknown> {
 	readings?: ProtocolMessage[];
@@ -22,9 +22,9 @@ const FLUSH_INTERVAL_MS = 5000;
  * via a periodic flush — never a synchronous DB call from this function's own
  * call stack.
  */
-export function createPointNameNormalizationInterceptor(opts: { logger?: Logger; enabled?: boolean } = {}) {
+export function createPointNameNormalizationInterceptor(opts: { logger?: Logger; enabled?: boolean; namingConfig?: PointNamingConfig } = {}) {
 	const catalog = getPointNameCatalog();
-	catalog.init(opts.logger);
+	catalog.init(opts.logger, opts.namingConfig);
 	let enabled = opts.enabled ?? true;
 	const seenEndpoints = new Set<string>();
 
@@ -71,6 +71,10 @@ export function createPointNameNormalizationInterceptor(opts: { logger?: Logger;
 
 	pointNameNormalizationInterceptor.setEnabled = (value: boolean): void => {
 		enabled = value;
+	};
+
+	pointNameNormalizationInterceptor.setNamingConfig = (config: PointNamingConfig): void => {
+		catalog.setNamingConfig(config);
 	};
 
 	return pointNameNormalizationInterceptor;

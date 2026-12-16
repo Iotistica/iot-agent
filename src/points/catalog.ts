@@ -1,9 +1,9 @@
 import { PointNameMappingsModel } from '../db/models/index.js';
 import type { PointNameMappingRecord } from '../db/models/index.js';
 import { computeProvisionalPointId, computeShortHash, naturalKey, scopeRawName, unscopeRawName } from './identity.js';
-import { buildNormalizedPointName} from './normalize-name.js';
-import { CURRENT_POINT_NAME_RULES_VERSION } from './types.js';
-import type { Logger, PointIdentity } from './types.js';
+import { buildNameFromTemplate } from './normalize-name.js';
+import { CURRENT_POINT_NAME_RULES_VERSION, DEFAULT_POINT_NAMING_CONFIG } from './types.js';
+import type { Logger, PointIdentity, PointNamingConfig } from './types.js';
 import { normalizeSourceSystem } from '../units/source-system.js';
 
 const MAX_ROWS_PER_FLUSH = 200;
@@ -61,6 +61,7 @@ class PointNameCatalog {
 	private nextRetryAtMs = 0;
 	private loaded = false;
 	private logger?: Logger;
+	private namingConfig: PointNamingConfig = DEFAULT_POINT_NAMING_CONFIG;
 
 	private metrics: CatalogMetrics = {
 		algorithmicCount: 0,
@@ -74,9 +75,14 @@ class PointNameCatalog {
 		overflowCount: 0,
 	};
 
-	init(logger?: Logger): void {
+	init(logger?: Logger, namingConfig?: PointNamingConfig): void {
 		this.logger = logger;
+		if (namingConfig) this.namingConfig = namingConfig;
 		this.reload();
+	}
+
+	setNamingConfig(config: PointNamingConfig): void {
+		this.namingConfig = config;
 	}
 
 	/** One synchronous DB read at agent-init time (never per-batch) — mirrors getUnitCatalog().init()'s lifecycle. */
@@ -177,7 +183,7 @@ class PointNameCatalog {
 
 	private computeNew(sourceSystem: string | null, endpointName: string, deviceKey: string, rawName: string, rawSourceName?: string, rawDeviceName?: string): InternalMapping {
 
-		const base = buildNormalizedPointName(rawSourceName, rawDeviceName, unscopeRawName(rawName));
+		const base = buildNameFromTemplate(this.namingConfig, rawSourceName, rawDeviceName, unscopeRawName(rawName));
 		const method: 'algorithmic' | 'unresolved' = base.length > 0 ? 'algorithmic' : 'unresolved';
 
 		if (method === 'algorithmic') this.metrics.algorithmicCount++;
