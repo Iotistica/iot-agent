@@ -1,17 +1,17 @@
-# Graph Report - iot-agent  (2026-12-15)
+# Graph Report - iot-agent  (2026-12-16)
 
 ## Corpus Check
-- 809 files · ~754,126 words
+- 809 files · ~754,926 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 17 file(s) not represented in the graph (top: (none) 11, .tmp-shm 2, .tmp-wal 2)
 
 ## Summary
-- 10844 nodes · 24337 edges · 362 communities (286 shown, 76 thin omitted)
-- Extraction: 92% EXTRACTED · 8% INFERRED · 0% AMBIGUOUS · INFERRED: 1838 edges (avg confidence: 0.86)
+- 10860 nodes · 24374 edges · 390 communities (306 shown, 84 thin omitted)
+- Extraction: 92% EXTRACTED · 8% INFERRED · 0% AMBIGUOUS · INFERRED: 1839 edges (avg confidence: 0.86)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `06eea780`
+- Built from commit: `3af70611`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -19,20 +19,20 @@
 - QuarantineStore
 - core/manager.ts
 - actions.ts
-- PublishManager
+- .collectRouteEntries
 - AnomalyView.vue
 - AppLayout.vue
 - ContainersView.vue
 - AssetsView.vue
 - SettingsView.vue
-- core/manager.ts
+- drift-presets.ts
 - buffer.rs
-- commands-e2e.integration.spec.ts
+- DeviceDrawer.vue
 - ActivityMonitorBridge
 - ModbusClient
-- AdapterManager
-- .debugSync
-- DiscoveryRulesView.vue
+- plugins/index.ts
+- plugins/types.ts
+- types/index.ts
 - core/index.ts
 - collection-utils.ts
 - DataExplorer.vue
@@ -46,7 +46,7 @@
 - AgentLogger
 - mod.rs
 - DestinationConfigFields.vue
-- DeviceDrawer.vue
+- LogsView.vue
 - detectors.ts
 - PointNameCatalog
 - DriftRuleDrawer.vue
@@ -75,7 +75,7 @@
 - models/index.ts
 - container-manager.ts
 - src/api/network.ts
-- state-reporter.ts
+- LogComponents
 - DashboardView.vue
 - DiscoveryDrawer.vue
 - CreateDatasetDrawer.vue
@@ -92,52 +92,52 @@
 - EngineInner
 - base-http-client.unit.spec.ts
 - memory.ts
-- canonical-address.ts
+- configured-point-resolver.ts
 - system/metrics.ts
-- publish-destinations.model.ts
+- UsersView.vue
 - index.js
 - data-explorer-point-key.ts
 - MarketplaceCatalog.vue
 - opcua/src/lib.rs
 - src/core.ts
 - core/src/formatter.rs
-- mqtt/adapter.ts
+- DiscoveryRulesView.vue
 - OfflineQueue
 - AnomalyDetectionService
 - anomaly/types.ts
-- MessageViewer.vue
+- MqttBrokerView.vue
 - CaptureTab.vue
 - mqtt/src/lib.rs
 - backup.ts
 - device-candidates.ts
-- .infoSync
+- .errorSync
 - ipc/src/lib.rs
 - point-identity-catalog.ts
 - BackupsView.vue
-- CloudSync
+- StateManager
 - DockerDriver
 - asset-identification.ts
 - PointsTable.vue
 - BaseOrchestratorDriver
-- .start
+- ipc-consumer.ts
 - cli/package.json
 - Logger
 - with
 - CustomUnitAliasesModel
-- mqtt/auth.ts
+- .reconcile
 - BaseProtocolAdapter
 - JobsFeature
 - units/index.ts
 - AnomalyStorageService
 - scripts
 - FetchHttpClient
-- iptables.ts
+- ResolveUnitModal.vue
 - docker-manager.ts
 - features.ts
 - commands/service.ts
 - NetworkView.vue
 - IOrchestratorDriver
-- DiscoveryRuleModel
+- DiscoveryRulesScheduler
 - BaseFeature
 - OPCUABrowser.vue
 - .discover
@@ -148,12 +148,12 @@
 - MqttUsersTab.vue
 - CaptureEngine
 - pipeline.service.ts
-- updater.ts
+- ref_path
 - help.ts
 - compilerOptions
 - with
 - dependencies
-- StatePoller
+- configured-points.unit.spec.ts
 - jobs/types.ts
 - AlertBus
 - ConfigManager
@@ -170,7 +170,7 @@
 - AgentFirewall
 - AdapterInitializer
 - TerminalView.vue
-- OpcuaNative
+- canonical-address.ts
 - buildCommands
 - build-agent-ci.yml
 - containers.ts
@@ -181,10 +181,10 @@
 - detection-runner.ts
 - activity.rs
 - downloadCsv
-- RecommendationPublishSettingsModel
-- .publishOnline
+- recommendation-publish-settings.model.ts
+- PublishManager
 - Phase 2 design: durable source-scoped point identity
-- ShellHandler
+- MessageViewer.vue
 - WireGuardManager
 - Iotistic Agent
 - admin/src/api/network.ts
@@ -198,18 +198,18 @@
 - forecaster.rs
 - MessageBufferSync
 - anomaly/buffer.ts
-- SourceConnectionFields.vue
+- decoders/index.ts
 - setup_remote_access.sh
 - HealthArbiter
 - AppMarketplaceModel
-- .resolveMqttPointIdentities
+- init/agent.ts
 - app.ts
 - install.sh
-- PublishDestinationsModel
+- commands-e2e.integration.spec.ts
 - schema-drift-rule.model.ts
 - ActivityEvent
 - DetectorRegistry
-- OpcuaStartupDiagnostics
+- FeatureInitializer
 - handleServiceMenu
 - overrides
 - apiRequest
@@ -217,16 +217,16 @@
 - docker
 - steps
 - CircularBuffer
-- plugin-loader.ts
+- capture.ts
 - jobs/monitor.ts
 - cusum.rs
-- MockHttpClient
+- BACnetDiscovery
 - load
 - Iotistica Agent
 - AlertManager
-- points/index.ts
+- points/catalog.ts
 - 🔐 MQTTS/TLS Setup
-- units/catalog.ts
+- normalization-health-tracker.ts
 - MetricConfig
 - graphify.yml
 - identity.ts
@@ -251,11 +251,11 @@
 - connectWs
 - DeviceModel
 - @playwright/test
-- unit-catalog.model.ts
+- api/mqtt.ts
 - resolveState
 - 🔍 Protocol Discovery
 - version
-- plugins/index.ts
+- opcua-shadow-evidence.unit.spec.ts
 - NativeIpcServer
 - OPC-UA Adapter
 - Modbus TCP/RTU Adapter
@@ -263,14 +263,14 @@
 - ref_node_assert
 - cleanup.sh
 - smoke.sh
-- opcua/discovery.ts
+- MqttDiscovery
 - upload-azure
 - test-provisioning-skip.sh
 - opcua/package.json
 - SKILL.md
 - configured-points.unit.spec.ts
 - .record_impl
-- DiscoveryService
+- configured-point-verifier.ts
 - src/api/ml-datasets.ts
 - AgentModel
 - 🔀 IPC Pub/Sub Routing
@@ -295,25 +295,25 @@
 - test-wireguard-client.sh
 - Main Functions
 - 🔄 Cloud Sync Reliability
-- drift-labels.ts
+- src/api/events.ts
 - Unified Event System
 - verify_ci
 - mqtt/package.json
 - IoTistic CPU profiling — Raspberry Pi to Windows
-- MQTT Device-Write Commands
+- codec.ts
 - ewma.rs
-- opcua-device-identification.test.ts
+- point-identity-catalog.ts
 - NativeIpcServer
-- utils/network.ts
+- startMemoryMonitoring
 - commands/license.ts
-- IPublishPlugin
+- IPublishClient
 - GitHub Actions → Raspberry Pi deployment
 - PULL_REQUEST_TEMPLATE.md
 - env
 - .get_latest_points_paginated_impl
 - UnitConversionRulesModel
 - confidence-policy.ts
-- AgentIncidentModel
+- alerts/incident-correlator.ts
 - docker-image-usage.ts
 - AgentState
 - expected_range.rs
@@ -323,37 +323,61 @@
 - Security Policy
 - RetryManager
 - src/api/anomaly.ts
-- AgentInstance
+- FetchHttpClient
 - update-runner.sh
 - publish-formatter.ts
-- asset-classification.ts
-- IProtocolAdapter
+- MqttRouter
+- capture.unit.spec.ts
 - ipc-core
 - IPC Core — Shared Rust Crate
 - sigmoid_default
 - DiscoveryRunModel
 - iqr.rs
-- SchemaDriftModel
+- AzureIotClient
 - NativeAnomalyEngine
-- retry-policy.ts
+- CredentialManager
 - asset-template.model.ts
 - MqttUserModel
 - build-payload-point-name.unit.spec.ts
-- interfaces.ts
+- validation.ts
 - publish/index.d.ts
-- StateReporter
+- SchemaViewer.vue
 - publish-core
 - DbBackupServiceModule
 - build-payload-quality.unit.spec.ts
 - build-payload-anomaly.unit.spec.ts
+- MessageIdGenerator
+- DeviceMetrics
+- IncidentCorrelator
 - jobs/types.ts
+- marketplace-categories.model.ts
+- image-update.ts
+- EndpointOutputModel
+- MlDatasetModel
 - anomaly/package.json
+- DiscoveryBlocklistModel
 - shared/http-client.ts
+- AwsIotClient
 - schema-drift-rule-template.model.ts
+- GcpIotClient
+- Rust OPC UA Subscriber (`modules/opcua/src/lib.rs`)
+- timescaledb.integration.spec.ts
+- getHealthPayload
 - seasonality.rs
 - EquipmentTypeModel
 - points/catalog.ts
+- timescaledb.unit.spec.ts
+- install-unit-generation.unit.spec.ts
 - compilerOptions
+- api/license.ts
+- schema.ts
+- restartAgent
+- 🎯 Quick Start
+- update.ts
+- SparklineChart.vue
+- submitEditAlias
+- loadConversionRules
+- ensureCanonicalUnitsLoaded
 - anomaly
 
 ## God Nodes (most connected - your core abstractions)
@@ -373,12 +397,12 @@
   docs/phase2-point-identity-design.md → src/points/catalog.ts
 - `Phase 2C-4: internal resolution` --references--> `PublishManager`  [INFERRED]
   docs/phase2c-point-identity-integration-design.md → src/publish/core/manager.ts
-- `Routing Rules (`route` object)` --references--> `deviceName()`  [INFERRED]
-  docs/agent-reference.md → admin/src/views/DataExplorer.vue
+- `10. Legacy compatibility and preservation` --references--> `DeviceDataPoint`  [INFERRED]
+  docs/phase2c3-trusted-protocol-evidence-design.md → src/plugins/types.ts
+- `2. Current lifecycle and trust boundaries` --references--> `DeviceDataPoint`  [INFERRED]
+  docs/phase2c3-trusted-protocol-evidence-design.md → src/plugins/types.ts
 - `Transactions and concurrency` --references--> `transact()`  [INFERRED]
   docs/phase2-point-identity-design.md → src/db/sqlite.ts
-- `System Metrics Collection` --references--> `getTopProcesses()`  [INFERRED]
-  docs/agent-reference.md → src/system/metrics.ts
 
 ## Import Cycles
 - 2-file cycle: `modules/anomaly/src/buffer.rs -> modules/anomaly/src/lib.rs -> modules/anomaly/src/buffer.rs`
@@ -387,27 +411,27 @@
 - 2-file cycle: `modules/publish/src/formatter.rs -> modules/publish/src/lib.rs -> modules/publish/src/formatter.rs`
 - 3-file cycle: `modules/anomaly/src/buffer.rs -> modules/anomaly/src/lib.rs -> modules/anomaly/src/detectors/mod.rs -> modules/anomaly/src/buffer.rs`
 
-## Communities (362 total, 76 thin omitted)
+## Communities (390 total, 84 thin omitted)
 
 ### Community 1 - "core/manager.ts"
 Cohesion: 0.02
-Nodes (62): Protocol, Reading, BasePublishPlugin, EventSource, isEventSource(), IPublishClient, MessageBufferSyncOptions, DeviceConfig (+54 more)
+Nodes (101): 5. MQTT Engine → `mqtt-publish.node`, mqtt, createJsonPayload(), serializePayload(), MqttConnectOptions, MqttPayload, Protocol, Reading (+93 more)
 
 ### Community 2 - "actions.ts"
 Cohesion: 0.02
-Nodes (160): addEndpoint(), addService(), anomalyMetricResultKey(), applyConfigUpdate(), approveImageUpdate(), browseOPCUAAddressSpace(), buildDockerOptions(), checkForUpdate() (+152 more)
+Nodes (168): addEndpoint(), addService(), AgentInstance, anomalyMetricResultKey(), applyConfigUpdate(), approveImageUpdate(), browseOPCUAAddressSpace(), buildDockerOptions() (+160 more)
 
-### Community 3 - "PublishManager"
-Cohesion: 0.10
-Nodes (7): JS Code That Remains (Cannot Move Yet), Subscription/Binding Model, PublishManager, matches(), matchesMetric(), matchesSource(), CompressionInfo
+### Community 3 - ".collectRouteEntries"
+Cohesion: 0.15
+Nodes (7): JS Code That Remains (Cannot Move Yet), Subscription/Binding Model, matches(), matchesMetric(), matchesSource(), CompressionInfo, PublishFormatter
 
 ### Community 4 - "AnomalyView.vue"
 Cohesion: 0.02
 Nodes (116): BUILTIN_ANOMALY_TEMPLATES, BuiltinAnomalyTemplate, DetectionMethod, SeasonalityPattern, activeCategories, activeTab, advancedOpen, badActors (+108 more)
 
 ### Community 5 - "AppLayout.vue"
-Cohesion: 0.02
-Nodes (124): vue-router@^4.5.0, authApi, AuthUser, UserRole, agentStarting, ApiError, client, deviceApi (+116 more)
+Cohesion: 0.03
+Nodes (90): vue-router@^4.5.0, authApi, AuthUser, agentStarting, ApiError, client, deviceApi, DeviceInfo (+82 more)
 
 ### Community 6 - "ContainersView.vue"
 Cohesion: 0.02
@@ -415,75 +439,75 @@ Nodes (85): actionInFlight, addSvcDrawerOpen, addSvcForm, addSvcSaving, addSvcSe
 
 ### Community 7 - "AssetsView.vue"
 Cohesion: 0.02
-Nodes (100): @ant-design/icons-vue@^7.0.1, AssetIdentificationPreview, AssetIdentificationRule, assetsApi, AssetSignalData, AssetTemplateCreateData, AssetTemplateData, AssetTemplateSignals (+92 more)
+Nodes (98): AssetIdentificationPreview, AssetIdentificationRule, assetsApi, AssetSignalData, AssetTemplateCreateData, AssetTemplateData, AssetTemplateSignals, templatesApi (+90 more)
 
 ### Community 8 - "SettingsView.vue"
 Cohesion: 0.02
-Nodes (111): licenseApi, LicenseState, LicenseStatus, LicenseTier, settingsApi, updateApi, UpdateCheckResult, UpdateTriggerResult (+103 more)
+Nodes (94): activeTab, addConversionFrom, addConversionOpen, addConversionSaving, addConversionSourceSystem, addConversionTo, ALERT_FREQUENCY_OPTIONS, alertConfig (+86 more)
 
-### Community 9 - "core/manager.ts"
-Cohesion: 0.03
-Nodes (46): 5. MQTT Engine → `mqtt-publish.node`, ADVANCED_DRIFT_DEFAULTS, DriftOptionsInner, SENSITIVITY_LEVELS, SENSITIVITY_PRESETS, SensitivityFields, SensitivityLevel, compactedReaders (+38 more)
+### Community 9 - "drift-presets.ts"
+Cohesion: 0.25
+Nodes (6): ADVANCED_DRIFT_DEFAULTS, DriftOptionsInner, SENSITIVITY_LEVELS, SENSITIVITY_PRESETS, SensitivityFields, SensitivityLevel
 
 ### Community 10 - "buffer.rs"
 Cohesion: 0.06
 Nodes (48): AdmissionDecision, BufferInner, BufferRecord, BufferStats, can_accept_impl(), checkpoint_if_due(), civil_from_days(), cleanup_expired_impl() (+40 more)
 
-### Community 11 - "commands-e2e.integration.spec.ts"
-Cohesion: 0.09
-Nodes (19): CommandDeduplicator, DedupEntry, CommandDestination, createCommandFeature(), readConfigFromEnv(), MqttCommandConsumer, CommandResultPublisher, CommandService (+11 more)
+### Community 11 - "DeviceDrawer.vue"
+Cohesion: 0.03
+Nodes (66): addEntry(), assetPath, close(), copiedUuid, Device, emit, loadingPoints, metadataEntries (+58 more)
 
 ### Community 12 - "ActivityMonitorBridge"
 Cohesion: 0.05
-Nodes (10): ActivityEvent, ActivityMonitorBridge, CompressionSnapshot, loadNativeBinding(), NativeActivityMonitor, NativeBinding, PointHistorySample, PointStats (+2 more)
+Nodes (11): ActivityEvent, activityMonitor, ActivityMonitorBridge, CompressionSnapshot, loadNativeBinding(), NativeActivityMonitor, NativeBinding, PointHistorySample (+3 more)
 
 ### Community 13 - "ModbusClient"
-Cohesion: 0.08
-Nodes (5): ModbusAdapter, pollLoop(), ModbusClient, ModbusDevice, ModbusRegister
+Cohesion: 0.07
+Nodes (9): MetricsConfig, MetricsSummary, ModbusAdapter, pollLoop(), ModbusClient, ModbusAdapterConfig, ModbusDevice, ModbusRegister (+1 more)
 
-### Community 14 - "AdapterManager"
-Cohesion: 0.12
-Nodes (6): ISocketServer, AdapterFeatures, AdapterManager, MqttShadowOptions, OpcuaShadowOptions, getEventLoopDelayMs()
-
-### Community 15 - ".debugSync"
-Cohesion: 0.04
-Nodes (35): bacstack@^0.0.1-beta.14, modbus-serial@^8.0.17, bacstack, modbus-serial, detectOrchestrator(), attachLogsToContainer(), startAutoReconciliation(), BACNET_INPUT_OBJECT_TYPES (+27 more)
-
-### Community 16 - "DiscoveryRulesView.vue"
+### Community 14 - "plugins/index.ts"
 Cohesion: 0.03
-Nodes (65): discoveryApi, discoveryBlocklistApi, DiscoveryOptions, discoveryRulesApi, bacnet, BACnetParams, buildParamsJson(), close() (+57 more)
+Nodes (40): Phase 2B standalone version 1 contract, 8. Verified field flows and proposed attachment boundary, isRustOpcuaAvailable(), loadBinding(), loadOpcuaBinding(), NodeConfig, OpcuaBinding, OpcuaNative (+32 more)
+
+### Community 15 - "plugins/types.ts"
+Cohesion: 0.03
+Nodes (59): BACnetConfig, ConfigManagerEvents, FeatureToggles, IntervalConfig, LoggingConfig, ModbusConfig, ModbusConnectionConfig, MQTTConfig (+51 more)
+
+### Community 16 - "types/index.ts"
+Cohesion: 0.03
+Nodes (86): anomalyApi, BadActor, BaselineProgress, DriftAlertType, DriftOptions, driftRulesApi, ProtocolOutput, RESOLUTION_REASON_LABELS (+78 more)
 
 ### Community 17 - "core/index.ts"
 Cohesion: 0.04
-Nodes (38): AgentManager, AgentInfo, ApiTlsConfig, AzurePublishingConfig, IotisticaPublishingConfig, KeyExchangeRequest, KeyExchangeResponse, MqttBrokerConfig (+30 more)
+Nodes (37): AgentManager, AgentInfo, ApiTlsConfig, AzurePublishingConfig, IotisticaPublishingConfig, KeyExchangeRequest, KeyExchangeResponse, MqttBrokerConfig (+29 more)
 
 ### Community 18 - "collection-utils.ts"
-Cohesion: 0.07
-Nodes (24): InvalidNetworkNameError, Network, NetworkImpl, ComposeNetworkConfig, DockerNetwork, DockerNetworkConfig, DockerNetworkInspectInfo, normalizeLabels() (+16 more)
+Cohesion: 0.09
+Nodes (13): InvalidNetworkNameError, Network, NetworkImpl, ComposeNetworkConfig, DockerNetwork, DockerNetworkConfig, DockerNetworkInspectInfo, normalizeLabels() (+5 more)
 
 ### Community 19 - "DataExplorer.vue"
 Cohesion: 0.02
-Nodes (112): acquisitionBufferLabel, activateTab(), activeSavedView, activeTab, allFilteredPoints, applyHealth(), applyWsData(), badAnyQuality() (+104 more)
+Nodes (110): acquisitionBufferLabel, activateTab(), activeSavedView, activeTab, applyHealth(), applyWsData(), badAnyQuality(), badDataQuality() (+102 more)
 
 ### Community 20 - ".warnSync"
-Cohesion: 0.13
-Nodes (7): _connectIotisticaMqtt(), AgentUpdater, compareVersions(), detectBinaryVersion(), execAsync, isValidVersion(), verifyCommandSignature()
+Cohesion: 0.07
+Nodes (15): modbus-serial@^8.0.17, modbus-serial, runIndividualDetectors(), detectOrchestrator(), attachLogsToContainer(), startAutoReconciliation(), buildAnomalyMessage(), initAnomalyDetection() (+7 more)
 
 ### Community 21 - "opcua/adapter.ts"
 Cohesion: 0.03
-Nodes (42): ProtocolAlarmModel, AdapterConfig, ConsoleLogger, OpcuaReadingEvidence, resolveUnitFromDescription(), createOPCUASession(), OPCUADeviceClient, OPCUADeviceClientOptions (+34 more)
+Nodes (37): zod@^3.22.0, zod, DiscoveryPoint, OpcuaReadingEvidence, resolveUnitFromDescription(), createOPCUASession(), OPCUADeviceClient, OPCUADeviceClientOptions (+29 more)
 
 ### Community 22 - "DestinationsView.vue"
-Cohesion: 0.04
-Nodes (45): destinationsApi, TestResult, ALL_DESTINATION_TYPES, bufferConfig, canTest, close(), CONFIG_TEMPLATES, defaultType (+37 more)
+Cohesion: 0.03
+Nodes (73): destinationsApi, TestResult, settingsApi, ALL_DESTINATION_TYPES, bufferConfig, canTest, close(), CONFIG_TEMPLATES (+65 more)
 
 ### Community 23 - "Publish Pipeline — Rust Migration Status"
-Cohesion: 0.14
-Nodes (13): 1. IPC Consumer → `ipc.node`, 3. Publish Formatter → `publish.node`, 4. Activity Monitor → `publish.node`, Current State (as of 2026-12-02), Data Flow (Current), Deleted in Phase 1, Next Migration Steps, Non-goals (+5 more)
+Cohesion: 0.12
+Nodes (15): 1. IPC Consumer → `ipc.node`, 2. Buffer Store → `publish.node`, 3. Publish Formatter → `publish.node`, 4. Activity Monitor → `publish.node`, Current State (as of 2026-12-02), Data Flow (Current), Deleted in Phase 1, Next Migration Steps (+7 more)
 
 ### Community 24 - "EndpointModel"
-Cohesion: 0.08
-Nodes (19): Discovery and source configuration, removeEndpoint(), replaceEndpoint(), BlockedDevice, DiscoveryBlocklistModel, DuplicateEndpointConnectionError, Endpoint, EndpointModel (+11 more)
+Cohesion: 0.15
+Nodes (6): Discovery and source configuration, removeEndpoint(), replaceEndpoint(), DuplicateEndpointConnectionError, EndpointModel, DiscoveryStore
 
 ### Community 25 - "SchemaDriftDetector"
 Cohesion: 0.05
@@ -494,8 +518,8 @@ Cohesion: 0.07
 Nodes (22): backoff_ms(), Batcher, batcher_take(), BatchPayload, build_json_array(), connect_to_socket(), CONTROL_MARKER, flush_batch() (+14 more)
 
 ### Community 27 - "AgentLogger"
-Cohesion: 0.03
-Nodes (62): mqtt, DeviceAPIConstructOpts, isHealthCheckPath(), isSilentDebugPath(), logging(), setLogger(), DockerContainerInfo, DockerStateSyncContext (+54 more)
+Cohesion: 0.04
+Nodes (49): setLocalLogBackend(), createCommandFeature(), readConfigFromEnv(), MqttCommandConsumer, CommandResultPublisher, DeviceState, DockerOpsContext, DEFAULT_POLICY (+41 more)
 
 ### Community 28 - "mod.rs"
 Cohesion: 0.13
@@ -505,17 +529,17 @@ Nodes (14): DEFAULT_MAD_THRESHOLD, MAD_SCALE_FACTOR, MADDetector, DEFAULT_MAD_EP
 Cohesion: 0.27
 Nodes (9): cfg, emit, getMaxPayloadSizeValue(), handleUnitChange(), maxPayloadSizeUnit, props, set(), setIn() (+1 more)
 
-### Community 30 - "DeviceDrawer.vue"
-Cohesion: 0.04
-Nodes (53): LogLevel, LogMessage, logsApi, LogsFilter, LogSourceType, addEntry(), assetPath, close() (+45 more)
+### Community 30 - "LogsView.vue"
+Cohesion: 0.09
+Nodes (27): LogLevel, LogMessage, logsApi, LogsFilter, LogSourceType, autoRefresh, clearFilters(), componentOptions (+19 more)
 
 ### Community 31 - "detectors.ts"
-Cohesion: 0.12
-Nodes (18): binaryConfidence(), CONFIDENCE_STRATEGY, exponentialConfidence(), getConfidence(), clearDetectorsState(), CompositeWithMAD, CompositeWithZScore, createExpectedRangeOverrideResult() (+10 more)
+Cohesion: 0.09
+Nodes (22): binaryConfidence(), CONFIDENCE_STRATEGY, exponentialConfidence(), getConfidence(), BaseDetector, clearDetectorsState(), CompositeWithMAD, CompositeWithZScore (+14 more)
 
 ### Community 32 - "PointNameCatalog"
-Cohesion: 0.18
-Nodes (5): baseKey(), PointNameCatalog, scopeRawName(), Logger, PointIdentity
+Cohesion: 0.17
+Nodes (6): baseKey(), PointNameCatalog, scopeRawName(), unscopeRawName(), createPointNameNormalizationInterceptor(), pointNameNormalizationInterceptor()
 
 ### Community 33 - "DriftRuleDrawer.vue"
 Cohesion: 0.04
@@ -523,47 +547,47 @@ Nodes (47): adaptivePromotionBatches, adaptivePromotionMinElapsedMs, adaptiveRet
 
 ### Community 35 - "PointPickerModal.vue"
 Cohesion: 0.06
-Nodes (45): pointCatalogApi, PointCatalogEntry, PointCatalogSearchResult, PointCatalogSource, allVisibleChecked, catalogSources, checkedKeys, configuredPoints (+37 more)
+Nodes (44): pointCatalogApi, PointCatalogEntry, PointCatalogSearchResult, PointCatalogSource, allVisibleChecked, catalogSources, checkedKeys, configuredPoints (+36 more)
 
 ### Community 36 - "EnergyTab.vue"
-Cohesion: 0.02
-Nodes (97): anomalyApi, BadActor, BaselineProgress, DriftAlertType, DriftOptions, driftRulesApi, ProtocolOutput, RESOLUTION_REASON_LABELS (+89 more)
+Cohesion: 0.04
+Nodes (47): energyApi, assets, availableMetricOptions, buildConfig(), close(), DAYS, dutyCycle, DutyCycleForm (+39 more)
 
 ### Community 37 - "SubscriptionDrawer.vue"
-Cohesion: 0.03
-Nodes (74): subscriptionsApi, blankForm(), blankRoute(), buildIotisticaTopic(), close(), COMPRESSIONS, connSummary(), customIntervalUnit (+66 more)
+Cohesion: 0.04
+Nodes (48): subscriptionsApi, blankForm(), blankRoute(), buildIotisticaTopic(), close(), COMPRESSIONS, connSummary(), customIntervalUnit (+40 more)
 
 ### Community 38 - "fixtures.ts"
-Cohesion: 0.10
-Nodes (24): createCompleteConfigScenario(), createConfigUpdateScenario(), createEmptyDeviceState(), createETagCachedScenario(), createFirstBootScenario(), createMockAgentInfo(), createMockDeviceState(), createMockFetchResponse() (+16 more)
+Cohesion: 0.06
+Nodes (29): sinon, HttpResponse, createCompleteConfigScenario(), createConfigUpdateScenario(), createEmptyDeviceState(), createETagCachedScenario(), createFirstBootScenario(), createMockAgentInfo() (+21 more)
 
 ### Community 39 - "BACnetAdapter"
-Cohesion: 0.04
-Nodes (39): BACnet write data types, Protocol support, Writable-point allowlist, BACnetAdapter, pollTick(), BACnetClient, BACnetReadResult, OBJECT_TYPE_MAP (+31 more)
+Cohesion: 0.03
+Nodes (52): Architecture, BACnet write data types, Command schema, Enabling it, MQTT Device-Write Commands, MQTT topics, Point name rules, Protocol support (+44 more)
 
 ### Community 40 - "CloudLogBackend"
-Cohesion: 0.06
-Nodes (11): CloudLogBackend, LocalLogBackend, LogSampler, SamplingRates, LogSpool, SpoolConfig, AckCursor, DroppedLogSummary (+3 more)
+Cohesion: 0.05
+Nodes (19): CloudLogBackend, LocalLogBackend, LogSampler, SamplingRates, LogSpool, AckCursor, DroppedLogSummary, LogMessage (+11 more)
 
 ### Community 41 - "OPCUAAdapter"
-Cohesion: 0.09
-Nodes (12): OPCUAAdapter, flushCoalescingBuffer(), processChunk(), commitSession(), isCurrent(), read(), readNamespaceArray(), retry() (+4 more)
+Cohesion: 0.06
+Nodes (18): OPCUAAdapter, flushCoalescingBuffer(), processChunk(), commitSession(), isCurrent(), read(), readNamespaceArray(), retry() (+10 more)
 
 ### Community 42 - "CloudMqttClient"
-Cohesion: 0.07
-Nodes (7): MqttPayload, serializePayload(), CloudMqttClient, MqttRouter, SubscriptionHandler, initMessageIdGenerator(), MessageIdGenerator
+Cohesion: 0.12
+Nodes (3): _connectIotisticaMqtt(), MqttPayload, CloudMqttClient
 
 ### Community 43 - "volume-manager.ts"
-Cohesion: 0.09
-Nodes (29): buildContainerSecurityOptions(), createNetwork(), ResourceRecreationAttemptError, acquireNetworkLock(), checkNetworkCollisions(), create(), ensureAgentNetwork(), get() (+21 more)
+Cohesion: 0.10
+Nodes (28): buildContainerSecurityOptions(), ResourceRecreationAttemptError, acquireNetworkLock(), checkNetworkCollisions(), create(), ensureAgentNetwork(), get(), getAll() (+20 more)
 
 ### Community 44 - "RetryManager"
-Cohesion: 0.15
-Nodes (18): ContainerSecurityPolicyError, DEFAULT_PIDS_LIMIT, hostConfigMatchesPolicy(), MAX_PIDS_LIMIT, permissionFailureHint(), resolveContainerSecurityPolicy(), ResolvedSecurityPolicy, markServiceAsError() (+10 more)
+Cohesion: 0.11
+Nodes (25): AppStep, ContainerSecurityPolicyError, DEFAULT_PIDS_LIMIT, hostConfigMatchesPolicy(), MAX_PIDS_LIMIT, permissionFailureHint(), resolveContainerSecurityPolicy(), ResolvedSecurityPolicy (+17 more)
 
 ### Community 45 - "Agent"
-Cohesion: 0.09
-Nodes (4): Agent, AgentLifecycle, setMemoryLogger(), stopMemoryLeakSimulation()
+Cohesion: 0.07
+Nodes (3): Agent, configureAnomalyFeed(), AgentLifecycle
 
 ### Community 46 - "MaintenanceTab.vue"
 Cohesion: 0.04
@@ -574,8 +598,8 @@ Cohesion: 0.05
 Nodes (47): eventsApi, RESOLUTION_REASON_LABELS, ResolutionReason, AgentAlert, AgentEvent, AgentIncident, SOURCE_LABELS, SOURCE_OPTIONS (+39 more)
 
 ### Community 48 - "runtime.ts"
-Cohesion: 0.09
-Nodes (28): licenseService(), createHttpClient(), bootstrapLicense(), attempt(), EMBEDDED_LICENSE_PUBLIC_KEY, getLicensePublicKey(), envEnabled(), getLicenseService() (+20 more)
+Cohesion: 0.10
+Nodes (26): bootstrapLicense(), attempt(), BootstrapOptions, EMBEDDED_LICENSE_PUBLIC_KEY, getLicensePublicKey(), envEnabled(), initLicensing(), isProLicensed() (+18 more)
 
 ### Community 49 - "lib/errors.ts"
 Cohesion: 0.06
@@ -587,51 +611,51 @@ Nodes (66): activeProtocol, activeTab, bulkDisable(), bulkDisableRules(), bulkDi
 
 ### Community 51 - "package.json"
 Cohesion: 0.05
-Nodes (51): author, description, devDependencies, eslint@^8.57.1, jest@^29.0.0, rimraf@^5.0.10, ts-jest@^29.0.0, ts-node@^10.0.0 (+43 more)
+Nodes (52): author, description, devDependencies, eslint@^8.57.1, jest@^29.0.0, rimraf@^5.0.10, sinon@^21.0.0, ts-jest@^29.0.0 (+44 more)
 
 ### Community 52 - "CreateViewDrawer.vue"
 Cohesion: 0.10
 Nodes (21): CreateViewInput, SavedView, viewsApi, canSave, description, DisplayPoint, displayPoints, emit (+13 more)
 
 ### Community 53 - "MqttAdapter"
-Cohesion: 0.10
-Nodes (5): MqttAdapter, isCurrent(), MqttDevice, MqttSelector, runtime()
+Cohesion: 0.05
+Nodes (20): AUTO_METRICS_SKIP_KEYS, MQTT_UNIT_TO_CANONICAL, MqttAdapter, isCurrent(), MqttReadingEvidence, MqttSelectorToken, MqttTraversal, MqttBrokerClient (+12 more)
 
 ### Community 54 - "AnomalyFeed"
 Cohesion: 0.11
 Nodes (14): DeviceStateHistoryModel, CanonicalDeviceState, extractRawDeviceState(), extractStateField(), fallbackStateForProtocol(), FAULT_TOKENS, IDLE_TOKENS, normalizeDeviceState() (+6 more)
 
 ### Community 55 - "ContainerManager"
-Cohesion: 0.06
-Nodes (6): ContainerManager, getManagerStatus(), normalizeValue(), stableStringify(), StateManager, cloneDeep()
+Cohesion: 0.08
+Nodes (3): ContainerManager, ImageUpdateStatus, cloneDeep()
 
 ### Community 56 - "models/index.ts"
-Cohesion: 0.04
-Nodes (40): 2. Buffer Store → `publish.node`, clearSchemaDriftBaselines(), BufferAdmissionDecision, BufferStats, MessageBufferRecord, MessageBufferRow, CustomUnitAliasRecord, DataExplorerViewModel (+32 more)
+Cohesion: 0.05
+Nodes (35): clearSchemaDriftBaselines(), BufferAdmissionDecision, BufferStats, MessageBufferRecord, MessageBufferRow, DataExplorerViewModel, DataExplorerViewRecord, DeviceStateHistoryRecord (+27 more)
 
 ### Community 57 - "container-manager.ts"
-Cohesion: 0.06
-Nodes (45): AppStep, ContainerManagerEvents, DeviceApp, DeviceState, DockerOpsContext, downloadImage(), pauseContainer(), removeContainer() (+37 more)
+Cohesion: 0.07
+Nodes (37): ContainerManagerEvents, DeviceApp, createNetwork(), createVolume(), downloadImage(), pauseContainer(), removeContainer(), removeNetwork() (+29 more)
 
 ### Community 58 - "src/api/network.ts"
-Cohesion: 0.14
-Nodes (17): getCaptureEngine(), getFirewall(), persistFirewallMode(), attachCaptureHandler(), authenticate(), parseCookie(), decodePacket(), firewallModeUpdateQueue (+9 more)
+Cohesion: 0.09
+Nodes (20): getFirewall(), persistFirewallMode(), decodePacket(), firewallModeUpdateQueue, getDockerPorts(), getSystemPorts(), isSystemFirewallRuleAction(), networkRouter (+12 more)
 
-### Community 59 - "state-reporter.ts"
-Cohesion: 0.05
-Nodes (21): CompressionStats, FetchHttpClient, HttpClient, HttpClientOptions, HttpError, CloudLogBackendConfig, PublishMode, StateReporterDeps (+13 more)
+### Community 59 - "LogComponents"
+Cohesion: 0.04
+Nodes (47): DeviceAPI, AgentState, StateReconcilerEvents, EndpointChange, ConnectionHealth, ConnectionMonitor, ConnectionMonitorEvents, ConnectionState (+39 more)
 
 ### Community 60 - "DashboardView.vue"
-Cohesion: 0.03
-Nodes (66): CanonicalUnit, CustomUnitAlias, dashboardApi, DashboardStats, NetworkBandwidth, NormalizationHealth, NormalizationIssue, NormalizationIssueSummary (+58 more)
+Cohesion: 0.05
+Nodes (35): alertColumns, alertRowProps(), alertsTotal, cpuHistory, error, fmtCompact(), fmtThroughput(), incidentStats (+27 more)
 
 ### Community 61 - "DiscoveryDrawer.vue"
 Cohesion: 0.05
 Nodes (42): addAll(), addDevice(), addedThisSession, adding, addingAll, awaitingBackgroundResult, backgroundRuleUuid, blockedFingerprints (+34 more)
 
 ### Community 62 - "CreateDatasetDrawer.vue"
-Cohesion: 0.03
-Nodes (68): CreateMlDatasetInput, datasetsApi, MlDataset, bestPointName(), canSave, description, DisplayPoint, displayPoints (+60 more)
+Cohesion: 0.06
+Nodes (37): CreateMlDatasetInput, datasetsApi, MlDataset, bestPointName(), canSave, description, DisplayPoint, displayPoints (+29 more)
 
 ### Community 63 - "steps"
 Cohesion: 0.05
@@ -647,11 +671,11 @@ Nodes (20): sourceCheck(), CheckDefinition, CheckFn, valueCheck(), buildCompactI
 
 ### Community 67 - "health-check.ts"
 Cohesion: 0.11
-Nodes (12): HealthCheckExecutor, HealthCheckManager, StepExecutorContext, ContainerHealth, ExecHealthCheck, HealthCheck, HealthCheckResult, HealthStatus (+4 more)
+Nodes (12): HealthCheckConfig, HealthCheckExecutor, HealthCheckManager, ContainerHealth, ExecHealthCheck, HealthCheck, HealthCheckResult, HealthStatus (+4 more)
 
 ### Community 68 - "PrivateEvidenceRegistry"
-Cohesion: 0.07
-Nodes (39): Phase 2C-3A implementation status, AddressProtocol, CanonicalAddressInput, Binding, copyObserved(), isObject(), isRecord(), Observation (+31 more)
+Cohesion: 0.09
+Nodes (31): Phase 2C-3A implementation status, MqttShadowOptions, AddressProtocol, Binding, copyObserved(), isObject(), isRecord(), Observation (+23 more)
 
 ### Community 69 - "iotctl.ts"
 Cohesion: 0.17
@@ -662,40 +686,40 @@ Cohesion: 0.19
 Nodes (12): BatchConfig, BatchResult, BatchTiming, core_err(), DatasetConfig, from_core_result(), ProcessedChunk, PublishFormatter (+4 more)
 
 ### Community 71 - "timescaledb.ts"
-Cohesion: 0.07
-Nodes (25): pg@^8.22.0, pg, coerceValue(), CustomPayload, detectProtocolFromTopic(), isTagsPayload(), isTransientError(), KNOWN_PROTOCOLS (+17 more)
+Cohesion: 0.10
+Nodes (19): coerceValue(), CustomPayload, detectProtocolFromTopic(), isTagsPayload(), isTransientError(), KNOWN_PROTOCOLS, normalizeQuality(), pickNonEmptyString() (+11 more)
 
 ### Community 72 - "sqlite.ts"
-Cohesion: 0.06
-Nodes (50): 11. Proposed regression matrix, 12. Unresolved decisions and risks, 13. Explicit approval gates, 1. Executive summary, 2. Verified implementation and baseline, 3. Phase 2B execution verification, 4. Proposed internal catalog contract, 5. SQLite lifecycle, transaction and concurrency (+42 more)
+Cohesion: 0.05
+Nodes (40): 11. Proposed regression matrix, 12. Unresolved decisions and risks, 13. Explicit approval gates, 1. Executive summary, 2. Verified implementation and baseline, 3. Phase 2B execution verification, 4. Proposed internal catalog contract, 5. SQLite lifecycle, transaction and concurrency (+32 more)
 
 ### Community 73 - "EngineInner"
 Cohesion: 0.08
 Nodes (12): calculate_severity(), DEFAULT_RATE_CHANGE_THRESHOLD_PERCENT, generate_severity_reason(), AnomalyEngine, create_alert(), EngineInner, get_methods_to_run(), is_uuid_like() (+4 more)
 
 ### Community 75 - "memory.ts"
-Cohesion: 0.12
-Nodes (37): bytesToMB(), calculateExternalGrowthRate(), calculateHeapGrowthRate(), calculateHeapTotalGrowthRate(), calculateMallocedGrowthRate(), calculateSurvivorGrowthRate(), canAttemptRestart(), detectLeakPattern() (+29 more)
+Cohesion: 0.09
+Nodes (24): canAttemptRestart(), gcMetrics, getEventLoopDelayMs(), getGCTypeName(), getLeakConfig(), getRestartPolicyStatus(), getSimulationStatus(), getSurvivorMonotonicTolerance() (+16 more)
 
-### Community 76 - "canonical-address.ts"
-Cohesion: 0.04
-Nodes (85): addAssetPointBindings(), getAdapterManager(), ConfiguredPointRow, ConfiguredPointWithSource, findAssociatedDevice(), getAllConfiguredPointsCached(), getConfiguredPointRows(), getConfiguredPointsPaginated() (+77 more)
+### Community 76 - "configured-point-resolver.ts"
+Cohesion: 0.09
+Nodes (21): CanonicalAddressResult, OpcuaAddressInput, bacnetInput(), buildCanonicalInput(), createIdentities(), CreateIdentitiesResult, EndpointInput, EndpointResolution (+13 more)
 
 ### Community 77 - "system/metrics.ts"
-Cohesion: 0.12
-Nodes (28): bytesToMb(), configureAnomalyFeed(), exec, ExtendedMetrics, getContainerMemory(), getCpuCores(), getCpuTemp(), getCpuUsage() (+20 more)
+Cohesion: 0.09
+Nodes (35): systeminformation@^5.31.7, systeminformation, getFirewallInterfaceOptions(), getNetworkInterfaces(), NetworkInterfaceInfo, NetworkInterfaceOption, bytesToMb(), configureAnomalyFeed() (+27 more)
 
-### Community 78 - "publish-destinations.model.ts"
-Cohesion: 0.20
-Nodes (13): getSettings(), AgentRow, DestinationType, PublishDestinationRecord, PublishDestinationRow, decryptData(), decryptDeviceRecord(), encryptData() (+5 more)
+### Community 78 - "UsersView.vue"
+Cohesion: 0.06
+Nodes (36): UserRole, Session, sessionsApi, User, usersApi, activeTab, bulkActivate(), bulkActivating (+28 more)
 
 ### Community 79 - "index.js"
 Cohesion: 0.05
 Nodes (3): { existsSync, readFileSync }, isMusl(), { join }
 
 ### Community 80 - "data-explorer-point-key.ts"
-Cohesion: 0.10
-Nodes (30): ActivityEvent, connectStatsWebSocket(), ExplorerHealth, pipelineApi, PipelineOverview, PointsPage, PointStats, SubscriptionActivity (+22 more)
+Cohesion: 0.09
+Nodes (34): ActivityEvent, connectStatsWebSocket(), ExplorerHealth, pipelineApi, PipelineOverview, PointsPage, PointStats, SubscriptionActivity (+26 more)
 
 ### Community 81 - "MarketplaceCatalog.vue"
 Cohesion: 0.08
@@ -713,9 +737,13 @@ Nodes (35): agentPullTargetState(), agentState(), agentUpdate(), bufferStatus(),
 Cohesion: 0.10
 Nodes (36): AnomalyFields, apply_asset_identity(), apply_enrichment_fields(), attach_ml_enrichment(), build_compact_issue_codes(), build_custom_envelope(), build_ml_envelope(), build_tags_envelope() (+28 more)
 
-### Community 85 - "mqtt/adapter.ts"
-Cohesion: 0.08
-Nodes (15): AUTO_METRICS_SKIP_KEYS, MQTT_UNIT_TO_CANONICAL, MqttSelectorToken, MqttTraversal, MqttBrokerClient, MqttBrokerClientHandlers, coerceType(), isBinaryPayload() (+7 more)
+### Community 85 - "DiscoveryRulesView.vue"
+Cohesion: 0.06
+Nodes (30): activeTab, bulkDisable(), bulkDisabling, bulkEnable(), bulkEnabling, columns, deleting, drawerOpen (+22 more)
+
+### Community 86 - "OfflineQueue"
+Cohesion: 0.15
+Nodes (3): OfflineQueueModel, OfflineQueueRecord, OfflineQueue
 
 ### Community 87 - "AnomalyDetectionService"
 Cohesion: 0.04
@@ -723,11 +751,11 @@ Nodes (21): getMetricConfig(), MetricMatchContext, parseBufferKey(), resolveSour
 
 ### Community 88 - "anomaly/types.ts"
 Cohesion: 0.07
-Nodes (21): estimateStorageOverhead(), getBaselineKey(), getTimeSlot(), getTimeSlotCount(), AnomalyDefaults, AnomalySimulationConfig, AnomalySimulationService, DEFAULT_ANOMALY_CONFIG (+13 more)
+Nodes (25): estimateStorageOverhead(), getBaselineKey(), getTimeSlot(), getTimeSlotCount(), AnomalyDefaults, AnomalySimulationConfig, AnomalySimulationService, CompositeBaseline (+17 more)
 
-### Community 89 - "MessageViewer.vue"
-Cohesion: 0.03
-Nodes (67): BrokerMetrics, BrokerStatus, CompressionSnapshot, FlatTopic, HistoryEntry, HistoryListEntry, JSONSchema, mqttApi (+59 more)
+### Community 89 - "MqttBrokerView.vue"
+Cohesion: 0.08
+Nodes (22): collapsedSet, emit, localCollapsed, props, sorted, toggle(), activeTab, connected (+14 more)
 
 ### Community 90 - "CaptureTab.vue"
 Cohesion: 0.05
@@ -742,67 +770,71 @@ Cohesion: 0.17
 Nodes (20): createDbBackup(), DbBackupInfo, DbBackupMetadata, DbVerificationResult, ensureDir(), formatTimestampForFile(), getDefaultBackupDir(), getIntegrityCheck() (+12 more)
 
 ### Community 93 - "device-candidates.ts"
-Cohesion: 0.11
-Nodes (31): zod, previewOPCUADevices(), DeviceCandidateResult, DeviceCandidateStrategy, DeviceCandidateStrategySchema, DiscoveryObject, DiscoveryPoint, DiscoverySnapshot (+23 more)
+Cohesion: 0.14
+Nodes (25): previewOPCUADevices(), DeviceCandidateResult, DeviceCandidateStrategy, DeviceCandidateStrategySchema, generateDeviceCandidates(), objectPathKey(), parseTemplate(), patternDevice() (+17 more)
 
-### Community 94 - ".infoSync"
-Cohesion: 0.05
-Nodes (18): setAgent(), setConfigManager(), setUpdater(), createOrchestratorDriver(), initBufferDatabase(), buildAnomalyMessage(), configureAnomalyFeed(), initAnomalyDetection() (+10 more)
+### Community 94 - ".errorSync"
+Cohesion: 0.09
+Nodes (15): initVpnActions(), createOrchestratorDriver(), initBufferDatabase(), createLogger(), ShellMqttClient, execAsync, spawnAsync(), TailscaleManager (+7 more)
 
 ### Community 95 - "ipc/src/lib.rs"
 Cohesion: 0.06
 Nodes (31): BatchSender, WriteMsg, Batch, Data, Stop, broadcast_frame(), CLIENT_STALL_TIMEOUT, ClientState (+23 more)
 
 ### Community 96 - "point-identity-catalog.ts"
-Cohesion: 0.13
-Nodes (26): Phase 2C-2 implementation and review limits, IdentityResult, AliasRow, CatalogEvidenceVerifier, CatalogReason, CatalogResult, identity(), IdentityRow (+18 more)
+Cohesion: 0.27
+Nodes (11): Phase 2C-2 implementation and review limits, identity(), isProtocol(), nonempty(), PointIdentityCatalog, resolved(), sameScope(), unresolved() (+3 more)
 
 ### Community 97 - "BackupsView.vue"
 Cohesion: 0.08
 Nodes (21): Backup, backups, BackupSchedule, columns, confirmDelete(), confirmRestore(), createBackup(), creating (+13 more)
 
+### Community 98 - "StateManager"
+Cohesion: 0.11
+Nodes (4): getManagerStatus(), normalizeValue(), stableStringify(), StateManager
+
 ### Community 99 - "DockerDriver"
 Cohesion: 0.08
-Nodes (15): SecurityPolicySummary, ServiceSecurityConfig, DockerDriver, AppConfig, ContainerMetrics, CurrentState, HealthCheckType, HealthProbe (+7 more)
+Nodes (15): ServiceSecurityConfig, DockerDriver, DriverFactoryConfig, AppConfig, ContainerMetrics, CurrentState, HealthCheckType, HealthProbe (+7 more)
 
 ### Community 100 - "asset-identification.ts"
-Cohesion: 0.09
-Nodes (21): AssetClassification, AssetCandidate, AssetDiscoveryObject, AssetDiscoveryPoint, AssetDiscoverySnapshot, AssetIdentificationContext, AssetIdentificationResult, AssetIdentificationRule (+13 more)
+Cohesion: 0.08
+Nodes (29): AssetClassification, AssetTypeMatch, ClassifiablePoint, classifyAsset(), options(), AssetCandidate, AssetDiscoveryObject, AssetDiscoveryPoint (+21 more)
 
 ### Community 101 - "PointsTable.vue"
 Cohesion: 0.10
 Nodes (25): parsedPoints, columns, detailFor(), expandedKeys, filtered, loadPinned(), pinnedNames, pinnedStorageKey() (+17 more)
 
-### Community 103 - ".start"
-Cohesion: 0.08
-Nodes (13): RuntimeSnapshot, HeartbeatManager, DeviceState, CONNECTED, CONNECTING, DISCONNECTED, ERROR, DeviceStats (+5 more)
+### Community 103 - "ipc-consumer.ts"
+Cohesion: 0.29
+Nodes (5): createNativeIpcConsumer(), IpcConsumerConfig, loadIpcConsumerBinding(), NativeIpcConsumerBinding, NativeIpcConsumerInstance
 
 ### Community 104 - "cli/package.json"
 Cohesion: 0.09
 Nodes (23): bin, iotctl, dependencies, undici@^7.28.0, description, devDependencies, @types/node@^22.19.7, typescript@^5.9.3 (+15 more)
 
 ### Community 105 - "Logger"
-Cohesion: 0.09
-Nodes (6): loadNativeBinding(), NativeIpcBinding, NativeIpcInstance, RustSocketServer, writeStr(), SocketOutput
+Cohesion: 0.07
+Nodes (8): loadNativeBinding(), NativeIpcBinding, NativeIpcInstance, RustSocketServer, writeStr(), ConsoleLogger, Logger, SocketOutput
 
 ### Community 106 - "with"
 Cohesion: 0.08
 Nodes (26): with, build-args, cache-from, cache-to, cleanup, context, creds, driver-opts (+18 more)
 
 ### Community 107 - "CustomUnitAliasesModel"
-Cohesion: 0.25
-Nodes (3): CustomUnitAliasesModel, UnitAliasesModel, suggestCanonicalUnits()
+Cohesion: 0.15
+Nodes (7): CustomUnitAliasesModel, mapDefinitionRow(), UnitAliasesModel, UnitDefinitionRecord, UnitDefinitionsModel, suggestCanonicalUnits(), UnitSuggestion
 
-### Community 108 - "mqtt/auth.ts"
-Cohesion: 0.07
-Nodes (27): BACnetConfig, ConfigManagerEvents, FeatureToggles, IntervalConfig, LoggingConfig, ModbusConfig, ModbusConnectionConfig, MQTTConfig (+19 more)
+### Community 108 - ".reconcile"
+Cohesion: 0.28
+Nodes (6): buildAclContent(), contentHash(), execFileAsync, MqttFileAuthReconciler, readExistingHash(), writeAtomic()
 
 ### Community 109 - "BaseProtocolAdapter"
 Cohesion: 0.06
-Nodes (28): 10. Legacy compatibility and preservation, 11. Catalog, SQLite, admission and contention blockers, 12. Proposed test matrix, 13. Proposed implementation slices and review gates, 14. Operational risks, diagnostics and rollback, 15. Verification performed for this design, 16. Open decisions and explicit approval gate, 1. Executive summary and scope (+20 more)
+Nodes (25): 10. Legacy compatibility and preservation, 11. Catalog, SQLite, admission and contention blockers, 12. Proposed test matrix, 13. Proposed implementation slices and review gates, 14. Operational risks, diagnostics and rollback, 15. Verification performed for this design, 16. Open decisions and explicit approval gate, 1. Executive summary and scope (+17 more)
 
 ### Community 110 - "JobsFeature"
-Cohesion: 0.19
+Cohesion: 0.22
 Nodes (3): FeatureLogger, JobsFeature, JobExecutionData
 
 ### Community 111 - "units/index.ts"
@@ -813,25 +845,29 @@ Nodes (17): getUnitCatalog(), convertUnit(), ConvertUnitResult, createUnitNormal
 Cohesion: 0.08
 Nodes (25): scripts, build, build:admin, clean, copy:db-assets, copy:pipeline-assets, dev, dev:admin (+17 more)
 
-### Community 115 - "iptables.ts"
-Cohesion: 0.09
-Nodes (21): getSystemPorts(), castArray(), isENOENT(), exec, safeRename(), touch(), writeAndSyncFile(), writeFileAtomic() (+13 more)
+### Community 115 - "ResolveUnitModal.vue"
+Cohesion: 0.06
+Nodes (29): CanonicalUnit, CustomUnitAlias, dashboardApi, DashboardStats, NetworkBandwidth, NormalizationHealth, NormalizationIssue, NormalizationIssueSummary (+21 more)
 
 ### Community 116 - "docker-manager.ts"
-Cohesion: 0.11
-Nodes (22): dockerode, DockerAuthConfig, DockerContainerInfo, mapDockerStateToServiceState(), syncStateFromDocker(), checkImageUpdate(), getRemoteDigest(), imageRepository() (+14 more)
+Cohesion: 0.14
+Nodes (18): DockerAuthConfig, DockerContainerInfo, DockerContainerInfo, DockerStateSyncContext, ManagedContainerSummary, mapDockerStateToServiceState(), syncStateFromDocker(), ensureSocketDir() (+10 more)
 
 ### Community 117 - "features.ts"
-Cohesion: 0.04
-Nodes (50): AgentEventInput, setAssetIdentityCache(), setCaptureEngine(), setDiscoveryRulesScheduler(), setEventBus(), setFirewall(), setLocalLogBackend(), DeviceAPI (+42 more)
+Cohesion: 0.06
+Nodes (28): setAssetIdentityCache(), setDiscoveryRulesScheduler(), setPointNamingConfigSetter(), CommandFeature, BackupScheduler, bufferDbPath, bufferWalCheckpointIfDue(), closeBufferDatabase() (+20 more)
 
 ### Community 118 - "commands/service.ts"
-Cohesion: 0.17
-Nodes (15): CommandError, CommandErrorCode, CommandResultStatus, CommandServiceConfig, WriteCommand, WriteCommandSchema, checkExpiry(), parseCommand() (+7 more)
+Cohesion: 0.11
+Nodes (21): CommandDeduplicator, DedupEntry, CommandError, CommandService, tryExtractCommandId(), withTimeout(), CommandErrorCode, CommandResult (+13 more)
 
 ### Community 119 - "NetworkView.vue"
 Cohesion: 0.06
 Nodes (35): activeTab, applyFirewallMode(), drawerOpen, editingRule, firewallColumns, firewallData, firewallDisableConfirmationOpen, firewallIsActive (+27 more)
+
+### Community 121 - "DiscoveryRulesScheduler"
+Cohesion: 0.19
+Nodes (4): AgentEventInput, DiscoveryRule, DiscoveryRuleModel, DiscoveryRulesScheduler
 
 ### Community 122 - "BaseFeature"
 Cohesion: 0.16
@@ -842,40 +878,36 @@ Cohesion: 0.03
 Nodes (85): TopicNode, ConfiguredPoint, ConfiguredPointsPage, ConfiguredPointWithSource, DeviceCandidateStrategy, DeviceDiscoveryPreview, OPCUABrowseNode, OPCUADeviceIdentification (+77 more)
 
 ### Community 124 - ".discover"
-Cohesion: 0.14
-Nodes (7): 7. Protocol evidence matrix, node-opcua-client, browseHierarchicalReferences(), collectOpcuaDeviceSnapshot(), identifyDevices(), OPCUADiscovery, scanRecursive()
+Cohesion: 0.06
+Nodes (23): 7. Protocol evidence matrix, node-opcua-client@^2.170.1, node-opcua-client, MetadataModel, browseHierarchicalReferences(), collectOpcuaDeviceSnapshot(), identifyDevices(), cacheKey() (+15 more)
 
 ### Community 125 - "steps"
 Cohesion: 0.06
 Nodes (34): concurrency, cancel-in-progress, group, env, ACCT, FORCE_JAVASCRIPT_ACTIONS_TO_NODE24, GH_REPO, GH_TOKEN (+26 more)
 
 ### Community 126 - "capture.ts"
-Cohesion: 0.08
-Nodes (19): ArpPacketInfo, CapturedPacket, CaptureFilter, CaptureStatus, IP_PROTOCOL_NAMES, ParsedCapturePayload, WELL_KNOWN_PORTS, FramedMessage (+11 more)
+Cohesion: 0.15
+Nodes (9): CapturedPacket, FlowId, FlowState, TcpAssembler, TcpAssemblerOptions, TcpStreamHandler, CloseEvent, DataEvent (+1 more)
 
 ### Community 127 - "OpcUaReader"
 Cohesion: 0.13
 Nodes (9): ALLOWED_CHUNKS, OpcUaReader, CONNECTION_MSG_TYPES, MESSAGE_TYPE_NAMES, MIN_MESSAGE_SIZES, OpcuaDecoder, OpcuaDecoderConfig, STATUS_CODE_NAMES (+1 more)
 
 ### Community 128 - "forecaster.ts"
-Cohesion: 0.09
-Nodes (25): calculatePredictionConfidence(), calculateTrendDirection(), calculateTrendStrength(), calculateTrendThreshold(), EMA_PREDICTOR_LOOKBACK, EMAPredictor, estimateLinearTimeToThreshold(), estimateLinearTimeToThresholdResult() (+17 more)
+Cohesion: 0.08
+Nodes (24): calculatePredictionConfidence(), calculateTrendDirection(), calculateTrendStrength(), calculateTrendThreshold(), EMA_PREDICTOR_LOOKBACK, EMAPredictor, estimateLinearTimeToThreshold(), estimateLinearTimeToThresholdResult() (+16 more)
 
 ### Community 129 - "MqttUsersTab.vue"
 Cohesion: 0.10
 Nodes (17): columns, confirmDelete(), createForm, createOpen, creating, deleteUser(), deleting, load() (+9 more)
 
-### Community 130 - "CaptureEngine"
-Cohesion: 0.07
-Nodes (10): CommandFeature, InitializedFeatures, CaptureEngine, CaptureInterfaceError, CaptureStartOptions, createLogger(), createPcapHeader(), createPcapRecord() (+2 more)
-
 ### Community 131 - "pipeline.service.ts"
-Cohesion: 0.10
-Nodes (16): pendingTransforms, pipelineEvents, PipelineService, DeviceFilterConfig, PIPELINE_ALLOWED_NODE_TYPES, PipelineFlow, PipelineFlowNode, PipelineInConfig (+8 more)
+Cohesion: 0.11
+Nodes (14): pendingTransforms, pipelineEvents, PipelineService, DeviceFilterConfig, PIPELINE_ALLOWED_NODE_TYPES, PipelineFlow, PipelineFlowNode, PipelineInConfig (+6 more)
 
-### Community 132 - "updater.ts"
-Cohesion: 0.07
-Nodes (36): clearCodecCaches(), createJsonPayload(), createMsgpackPayload(), decodeCache, decodeHexId(), decodeUuid(), deserializePayload(), encodeCache (+28 more)
+### Community 132 - "ref_path"
+Cohesion: 0.06
+Nodes (31): node-pty, SpoolConfig, AclEntry, buildPasswdContent(), ContainerManager, EndpointMqttAuth, FileAuthOptions, generateMosquittoHash() (+23 more)
 
 ### Community 133 - "help.ts"
 Cohesion: 0.25
@@ -890,32 +922,32 @@ Cohesion: 0.09
 Nodes (23): with, build-args, cache-from, cache-to, context, creds, fetch-depth, file (+15 more)
 
 ### Community 136 - "dependencies"
-Cohesion: 0.08
-Nodes (24): dependencies, bcryptjs@^3.0.3, dockerode@^4.0.2, express@^4.18.2, @influxdata/influxdb-client@~1.33.2, mqtt@^5.14.1, mqtt-pattern@^2.0.0, msgpack-lite@^0.1.26 (+16 more)
+Cohesion: 0.10
+Nodes (21): dependencies, bcryptjs@^3.0.3, dockerode@^4.0.2, express@^4.18.2, @influxdata/influxdb-client@~1.33.2, mqtt@^5.14.1, mqtt-pattern@^2.0.0, msgpack-lite@^0.1.26 (+13 more)
 
-### Community 137 - "StatePoller"
-Cohesion: 0.18
-Nodes (5): StatePoller, AsyncLock, CircuitBreaker, poller(), makePoller()
+### Community 137 - "configured-points.unit.spec.ts"
+Cohesion: 0.09
+Nodes (11): ConfiguredEndpoint, configuredPointsRouter, router, AdminSessionModel, parseRow(), User, UserModel, UserRole (+3 more)
 
 ### Community 138 - "jobs/types.ts"
-Cohesion: 0.23
-Nodes (5): JobEngine, ActionCommandInput, ActionHandlerInput, ActionResult, JobAction
+Cohesion: 0.22
+Nodes (6): JobEngine, ActionCommandInput, ActionHandlerInput, ActionResult, JobAction, JobResult
 
 ### Community 139 - "AlertBus"
-Cohesion: 0.11
-Nodes (25): AlertBus, ALERT_THRESHOLDS, IncidentCorrelator, SEVERITY_RANK, wireAdapterAlerts(), wireConnectionAlerts(), ContainerEvent, wireContainerAlerts() (+17 more)
+Cohesion: 0.15
+Nodes (24): AlertBus, wireAdapterAlerts(), wireConnectionAlerts(), ContainerEvent, wireContainerAlerts(), ApiKeyRotatedEvent, wireCredentialAlerts(), mapOpcUaSeverity() (+16 more)
 
 ### Community 140 - "ConfigManager"
-Cohesion: 0.08
-Nodes (6): ConfigManager, ConfigReconciliationResult, ConfigStep, DeviceConfig, ProtocolAdapterDevice, deepEqual()
+Cohesion: 0.07
+Nodes (8): ConfigManager, ConfigReconciliationResult, ConfigStep, DeviceConfig, ProtocolAdapterDevice, DiscoveryOptionsBuilder, initBrokerMonitor(), deepEqual()
 
 ### Community 141 - "BaseMqttClient"
-Cohesion: 0.08
-Nodes (5): Publish timeout → fast offline detection, BaseMqttClient, current(), onCloseLike(), AzureIotClient
+Cohesion: 0.13
+Nodes (3): BaseMqttClient, current(), onCloseLike()
 
 ### Community 142 - "normalizeSourceSystem"
-Cohesion: 0.15
-Nodes (5): UnitCatalog, keyFor(), NormalizationHealthTracker, normalizeSourceSystem(), Logger
+Cohesion: 0.14
+Nodes (12): CustomUnitAliasRecord, UnitAliasRecord, UnitConversionRuleRecord, seedUnitCatalog(), UnitCatalog, normalizeSourceSystem(), Logger, SeedUnitAlias (+4 more)
 
 ### Community 143 - "compilerOptions"
 Cohesion: 0.05
@@ -942,28 +974,28 @@ Cohesion: 0.12
 Nodes (3): ActivityMonitor, CompressionInput, now_ms()
 
 ### Community 149 - "OPC UA Architecture — Subscriber, IPC, and Publish Pipeline Wiring"
-Cohesion: 0.07
-Nodes (28): Adapter Start, AdapterManager — OPC UA Adapter Lifecycle (`src/plugins/index.ts`), client_handle Gotcha (opcua-rs 0.12), Config Assembly (`initDevicePublish()`, line ~290), Connection Flow, Data Change Callback (lines 605–670), Database Tables, DeviceConfig Schema (`src/publish/core/types.ts`) (+20 more)
+Cohesion: 0.08
+Nodes (23): Adapter Start, AdapterManager — OPC UA Adapter Lifecycle (`src/plugins/index.ts`), Config Assembly (`initDevicePublish()`, line ~290), Connection Flow, Database Tables, DeviceConfig Schema (`src/publish/core/types.ts`), DevicePublish Initialization (`src/init/features.ts`), Diagnostic Logging (added for clients=0 investigation) (+15 more)
 
 ### Community 150 - "DecodedPacket"
-Cohesion: 0.07
-Nodes (30): ABORT_REASONS, BacnetDecoder, BVLC_FUNCTIONS, CONFIRMED_SERVICES, decodeObjectIdentifier(), ERROR_CLASSES, ERROR_CODES, OBJECT_TYPES (+22 more)
+Cohesion: 0.11
+Nodes (19): ABORT_REASONS, BacnetDecoder, BVLC_FUNCTIONS, CONFIRMED_SERVICES, decodeObjectIdentifier(), ERROR_CLASSES, ERROR_CODES, OBJECT_TYPES (+11 more)
 
 ### Community 151 - "AgentFirewall"
-Cohesion: 0.07
-Nodes (24): CreateFirewallRule, FirewallRule, FirewallRuleAction, FirewallRuleModel, FirewallRuleRow, UpdateFirewallRule, validateAction(), Rule (+16 more)
+Cohesion: 0.06
+Nodes (29): CreateFirewallRule, FirewallRule, FirewallRuleAction, FirewallRuleModel, FirewallRuleRow, UpdateFirewallRule, validateAction(), castArray() (+21 more)
 
 ### Community 152 - "AdapterInitializer"
-Cohesion: 0.16
-Nodes (12): Callback Wiring, Event-Driven Reload (`src/init/adapters.ts`), Events Listened (set up in `setupEndpointAutoReloadListener()`), Fixed: IPC clients=0 on Fresh Container, Fixes Applied, Full Reload (`_fullReload()`), Root Cause — Race Between discovery-complete and reconciliation-complete, Startup Sequence (`src/init/features.ts`) (+4 more)
+Cohesion: 0.15
+Nodes (11): Callback Wiring, Event-Driven Reload (`src/init/adapters.ts`), Events Listened (set up in `setupEndpointAutoReloadListener()`), Fixed: IPC clients=0 on Fresh Container, Fixes Applied, Full Reload (`_fullReload()`), Root Cause — Race Between discovery-complete and reconciliation-complete, Symptom (+3 more)
 
 ### Community 153 - "TerminalView.vue"
 Cohesion: 0.06
-Nodes (39): dependencies, ant-design-vue@^4.2.6, axios@^1.7.9, device-agent@file:.., vue@^3.5.13, @xterm/addon-fit@^0.11.0, @xterm/addon-web-links@^0.12.0, @xterm/xterm@^6.0.0 (+31 more)
+Nodes (39): dependencies, @ant-design/icons-vue@^7.0.1, ant-design-vue@^4.2.6, axios@^1.7.9, device-agent@file:.., vue@^3.5.13, @xterm/addon-fit@^0.11.0, @xterm/addon-web-links@^0.12.0 (+31 more)
 
-### Community 154 - "OpcuaNative"
+### Community 154 - "canonical-address.ts"
 Cohesion: 0.13
-Nodes (7): isRustOpcuaAvailable(), loadBinding(), loadOpcuaBinding(), NodeConfig, OpcuaBinding, OpcuaNative, SubscriberConfig
+Nodes (31): AddressProvenance, bacnet(), BacnetAddressInput, bacnetTypeNumbers, bacnetTypes, canonicalizeAddress(), canonicalizeModbusAddresses(), integer() (+23 more)
 
 ### Community 155 - "buildCommands"
 Cohesion: 0.30
@@ -978,24 +1010,24 @@ Cohesion: 0.08
 Nodes (26): categoriesApi, ContainerApp, ContainerMetricsResponse, containersApi, ContainerService, DeployAppForm, DeployServiceForm, DockerConfig (+18 more)
 
 ### Community 158 - "volume.ts"
-Cohesion: 0.11
-Nodes (9): createVolume(), removeVolume(), ComposeVolumeConfig, DockerVolume, DockerVolumeConfig, LabelObject, Volume, VolumeImpl (+1 more)
+Cohesion: 0.10
+Nodes (10): dockerode, ComposeVolumeConfig, DockerVolume, DockerVolumeConfig, LabelObject, Volume, VolumeImpl, omitBy() (+2 more)
 
 ### Community 159 - "ref_node_sqlite"
-Cohesion: 0.06
-Nodes (26): columnExists(), loadSqlAsset(), loadTemplateSql(), tableExists(), NativeSqliteMigration, migration, up(), migration (+18 more)
+Cohesion: 0.07
+Nodes (24): columnExists(), loadSqlAsset(), loadTemplateSql(), tableExists(), NativeSqliteMigration, migration, up(), migration (+16 more)
 
 ### Community 160 - "BrokerMonitorService"
 Cohesion: 0.08
-Nodes (10): initBrokerMonitor(), BrokerMetrics, BrokerMonitorService, walk(), BrokerStatus, JSONSchema, RateSample, SchemaGenerator (+2 more)
+Nodes (9): BrokerMetrics, BrokerMonitorService, walk(), BrokerStatus, JSONSchema, RateSample, SchemaGenerator, TopicHistoryEntry (+1 more)
 
 ### Community 161 - "Publish Pipeline Architecture"
 Cohesion: 0.06
-Nodes (30): Activity Monitor, Backlog Cap (Anti-OOM), Bounded Batch Size (Anti-Snowball), buildPayload() — CAUTION: Format Mismatch, Common Failure Modes, Compression Options, Destination offline detection gap, End-to-End Data Flow (+22 more)
+Nodes (31): Activity Monitor, Backlog Cap (Anti-OOM), Bounded Batch Size (Anti-Snowball), buildPayload() — CAUTION: Format Mismatch, Common Failure Modes, Compression Options, Destination offline detection gap, Durable Buffer (Message Retry) (+23 more)
 
 ### Community 162 - "detection-runner.ts"
-Cohesion: 0.13
-Nodes (17): getMethodsToRun(), runDetectionMethods(), RunDetectionMethodsInput, RunDetectionMethodsResult, runFusionDetection(), runIndividualDetectors(), DEFAULT_DETECTOR_WEIGHTS, detectWithFusion() (+9 more)
+Cohesion: 0.14
+Nodes (16): getMethodsToRun(), runDetectionMethods(), RunDetectionMethodsInput, RunDetectionMethodsResult, runFusionDetection(), DEFAULT_DETECTOR_WEIGHTS, detectWithFusion(), FusionConfig (+8 more)
 
 ### Community 163 - "activity.rs"
 Cohesion: 0.09
@@ -1003,27 +1035,31 @@ Nodes (22): EVICTION_HEADROOM, ExplorerHealth, fast_parse2(), fast_parse3(), fas
 
 ### Community 164 - "downloadCsv"
 Cohesion: 0.11
-Nodes (19): browsePath(), matchesDataExplorerView(), deviceName(), downloadCsv(), exportViewCsv(), originalName(), pointDisplayNames, pointName() (+11 more)
+Nodes (20): browsePath(), deviceName(), downloadCsv(), exportViewCsv(), originalName(), pointDisplayNames, pointName(), sourceName() (+12 more)
 
-### Community 166 - ".publishOnline"
-Cohesion: 0.11
-Nodes (5): Durable Buffer (Message Retry), CloudSync state reports, Endpoint telemetry, Recommended Behavior by Flow, PublishStats
+### Community 165 - "recommendation-publish-settings.model.ts"
+Cohesion: 0.23
+Nodes (7): getRecommendationPublishSettings(), updateRecommendationPublishSettings(), DEFAULTS, RecommendationPublishModule, RecommendationPublishSettings, RecommendationPublishSettingsModel, RecommendationPublishSettingsRow
+
+### Community 166 - "PublishManager"
+Cohesion: 0.08
+Nodes (4): Buffer Flush Fix (loadBindings in manager.ts), Endpoint telemetry, PublishManager, PublishDestinationInfo
 
 ### Community 167 - "Phase 2 design: durable source-scoped point identity"
 Cohesion: 0.10
 Nodes (21): 10. Regression plan and required fixtures, 11. Risks and unresolved decisions, 1. Executive summary, 2. Current lifecycle and findings, 3. Existing identity dependency map, 4. Proposed additive SQLite schema, 5. Canonical protocol addresses, 6. Legacy reconciliation (+13 more)
 
-### Community 168 - "ShellHandler"
-Cohesion: 0.17
-Nodes (6): MqttPayload, ShellMqttClient, ShellCommand, ShellHandler, ShellHandlerOptions, verifyCommandSignature()
+### Community 168 - "MessageViewer.vue"
+Cohesion: 0.08
+Nodes (23): copyUuid(), activeTab, compression, compressionApplied, copied, copy(), displayMessage, effectiveText (+15 more)
 
 ### Community 169 - "WireGuardManager"
 Cohesion: 0.24
 Nodes (3): NetworkRouteManager, execAsync, WireGuardManager
 
 ### Community 170 - "Iotistic Agent"
-Cohesion: 0.06
-Nodes (33): Anomaly Detection (Edge AI), Applications, Architecture, Basic Example, Building, CLI Tool - iotctl, Composition Steps, Contributing (+25 more)
+Cohesion: 0.07
+Nodes (28): Applications, Architecture, Basic Example, Building, Composition Steps, Contributing, Development, 🐳 Docker Integration (+20 more)
 
 ### Community 171 - "admin/src/api/network.ts"
 Cohesion: 0.09
@@ -1046,43 +1082,43 @@ Cohesion: 0.06
 Nodes (39): calculate_prediction_confidence(), calculate_trend_direction(), calculate_trend_strength(), calculate_trend_threshold(), EMA_PREDICTOR_LOOKBACK, estimate_time_to_threshold(), FLOAT_EPSILON, ForecastCadenceState (+31 more)
 
 ### Community 180 - "MessageBufferSync"
-Cohesion: 0.08
-Nodes (25): Buffering trigger, Destination Offline Buffer (src/publish/core/buffer.ts), Drain loop (`drainBufferedMessages`), Flush concurrency, Key config (`MessageBufferSync`), Key files, Reconnect flush chain, 1. Durable MQTT message spool (+17 more)
+Cohesion: 0.07
+Nodes (28): Buffering trigger, Destination Offline Buffer (src/publish/core/buffer.ts), Drain loop (`drainBufferedMessages`), Flush concurrency, Key config (`MessageBufferSync`), Key files, Publish timeout → fast offline detection, Reconnect flush chain (+20 more)
 
 ### Community 181 - "anomaly/buffer.ts"
 Cohesion: 0.11
 Nodes (22): calculateSeverity(), createAnomalyAlert(), createId(), addToBuffer(), addValue(), getBufferStats(), getIQR(), getMAD() (+14 more)
 
-### Community 182 - "SourceConnectionFields.vue"
-Cohesion: 0.13
-Nodes (13): emit, get(), modelOptions, onModelChange(), props, selectedModel, selectedVendor, set() (+5 more)
+### Community 182 - "decoders/index.ts"
+Cohesion: 0.15
+Nodes (11): DnsDecoder, RCODES, RECORD_TYPES, HttpDecoder, DecoderRegistry, getDecoderRegistry(), PacketMeta, ProtocolDecoder (+3 more)
 
 ### Community 183 - "setup_remote_access.sh"
 Cohesion: 0.45
 Nodes (14): check_requirements(), configure_cloud_server(), configure_cloud_sshd(), generate_ssh_key(), main(), print_banner(), print_error(), print_info() (+6 more)
 
 ### Community 185 - "AppMarketplaceModel"
-Cohesion: 0.26
-Nodes (4): MarketplaceImage, AppMarketplaceModel, TemplateRow, template
+Cohesion: 0.30
+Nodes (3): MarketplaceImage, AppMarketplaceModel, template
 
-### Community 186 - ".resolveMqttPointIdentities"
-Cohesion: 0.15
-Nodes (5): hasOpcuaReadingEvidence(), matchesOpcuaConfiguration(), OpcuaIdentityState, MqttReadingEvidence, OpcuaNamespaceEvidence
+### Community 186 - "init/agent.ts"
+Cohesion: 0.16
+Nodes (18): isOpcuaFlow, logger, initAgent(), initializeAgentManager(), initializeCloudLogging(), initializeVpnReconnection(), normalizeOptionalEnvValue(), initAgentSync() (+10 more)
 
 ### Community 188 - "app.ts"
-Cohesion: 0.15
-Nodes (21): setHealthReporter(), agent, alertBus, gracefulShutdown(), hasSystemdWatchdog(), health, markFatalAndRecover(), stopWatchdog (+13 more)
+Cohesion: 0.12
+Nodes (23): setHealthReporter(), agent, alertBus, gracefulShutdown(), hasSystemdWatchdog(), health, markFatalAndRecover(), registerRuntimeHealthSubsystems() (+15 more)
 
 ### Community 189 - "install.sh"
 Cohesion: 0.18
 Nodes (23): build_rust_modules(), configure_mosquitto_file_auth(), generate_password(), generate_systemd_unit(), has_interactive_tty(), install_docker_if_needed(), install_mosquitto_if_needed(), install_rust_toolchain() (+15 more)
 
-### Community 191 - "PublishDestinationsModel"
-Cohesion: 0.18
-Nodes (11): Rust IPC (`src/core/napi/socket-server.ts`), ensureSocketDestination(), removeSocketDestination(), socketDestinationName(), socketPath(), PublishDestinationsModel, mockCreate, mockGetById (+3 more)
+### Community 191 - "commands-e2e.integration.spec.ts"
+Cohesion: 0.06
+Nodes (39): Rust IPC (`src/core/napi/socket-server.ts`), CommandDestination, ensureSocketDestination(), removeSocketDestination(), socketDestinationName(), socketPath(), Agent, AgentRow (+31 more)
 
 ### Community 192 - "schema-drift-rule.model.ts"
-Cohesion: 0.35
+Cohesion: 0.31
 Nodes (3): parseRow(), SchemaDriftRuleModel, DriftRuleConfig
 
 ### Community 193 - "ActivityEvent"
@@ -1093,13 +1129,13 @@ Nodes (4): ActivityEvent, EventRing, PaginatedResult, PointsCache
 Cohesion: 0.23
 Nodes (7): ALL_METHODS, DEFAULT_FUSION_THRESHOLD, default_weights(), FusionResult, HARD_DETECTORS, run_fusion(), SOFT_DETECTORS
 
-### Community 195 - "OpcuaStartupDiagnostics"
-Cohesion: 0.18
-Nodes (5): blankRecord(), DiagnosableSession, fmt(), OpcuaDeviceDiagnosticRecord, OpcuaStartupDiagnostics
+### Community 195 - "FeatureInitializer"
+Cohesion: 0.13
+Nodes (4): setCaptureEngine(), setDevicePublish(), setFirewall(), FeatureInitializer
 
 ### Community 196 - "handleServiceMenu"
-Cohesion: 0.13
-Nodes (20): addService(), approveImageUpdate(), cloneService(), confirmRemoveService(), deployTemplate(), deployTemplateAsNewApp(), emptyService(), envToRows() (+12 more)
+Cohesion: 0.14
+Nodes (18): addService(), approveImageUpdate(), cloneService(), confirmRemoveService(), emptyService(), envToRows(), formatLines(), getImageUpdate() (+10 more)
 
 ### Community 197 - "overrides"
 Cohesion: 0.14
@@ -1125,25 +1161,21 @@ Nodes (12): steps, steps, steps, id, if, name, run, shell (+4 more)
 Cohesion: 0.19
 Nodes (8): CircularBuffer, test_basic_add_and_stats(), test_circular_wrap(), test_mad(), test_median_even(), test_median_odd(), test_recent_values(), test_reset_flag()
 
-### Community 203 - "plugin-loader.ts"
-Cohesion: 0.16
-Nodes (8): BUILT_IN_PROTOCOLS, EXTERNAL_PLUGIN_API_VERSION, ExternalPluginContext, ExternalPluginDefinition, ExternalPluginModule, PluginLoader, ExternalPluginManifest, ProtocolAdapterStarter
+### Community 203 - "capture.ts"
+Cohesion: 0.13
+Nodes (10): ArpPacketInfo, CaptureFilter, CaptureStatus, IP_PROTOCOL_NAMES, ParsedCapturePayload, WELL_KNOWN_PORTS, FramedMessage, ProtocolFramer (+2 more)
 
 ### Community 204 - "jobs/monitor.ts"
-Cohesion: 0.33
+Cohesion: 0.25
 Nodes (6): CloudJob, JobsConfig, JobsOptions, JobStatusUpdate, JobDocument, JobsMqttClient
 
 ### Community 205 - "cusum.rs"
 Cohesion: 0.17
 Nodes (7): CACHE_MAX_SIZE, CUSUMDetector, CusumState, DEFAULT_CUSUM_SLACK_FACTOR, DEFAULT_CUSUM_THRESHOLD, EVICTION_FRACTION, EVICTION_THRESHOLD
 
-### Community 206 - "MockHttpClient"
-Cohesion: 0.11
-Nodes (5): sinon@^21.0.0, sinon, reconcileVolumesForApp(), HttpResponse, MockHttpClient
-
 ### Community 207 - "load"
-Cohesion: 0.40
-Nodes (11): buildAdvancedConfig(), cleanPorts(), confirmDeployTarget(), deploy(), load(), parseLines(), rowsToEnv(), saveAppDetails() (+3 more)
+Cohesion: 0.31
+Nodes (13): buildAdvancedConfig(), cleanPorts(), confirmDeployTarget(), deploy(), deployTemplate(), deployTemplateAsNewApp(), load(), parseLines() (+5 more)
 
 ### Community 208 - "Iotistica Agent"
 Cohesion: 0.09
@@ -1153,29 +1185,29 @@ Nodes (23): Admin UI, Admin UI, Agent, Agent Startup Phases, Architecture, CLI (
 Cohesion: 0.16
 Nodes (5): AlertManager, hash16(), AlertManager, AnomalyAlert, AnomalySeverity
 
-### Community 210 - "points/index.ts"
-Cohesion: 0.23
-Nodes (10): CatalogMetrics, attachIdentity(), createPointNameNormalizationInterceptor(), pointNameNormalizationInterceptor(), ProtocolMessage, buildNormalizedPointName(), COMBINING_MARKS, normalizePointName() (+2 more)
+### Community 210 - "points/catalog.ts"
+Cohesion: 0.18
+Nodes (17): CatalogMetrics, getPointNameCatalog(), InternalMapping, ProtocolMessage, buildNameFromTemplate(), buildNormalizedPointName(), COMBINING_MARKS, normalizePointName() (+9 more)
 
 ### Community 211 - "🔐 MQTTS/TLS Setup"
 Cohesion: 0.09
 Nodes (22): 1. Generate CA Certificate (Self-Signed), 2. Configure Mosquitto Broker, 3. Store CA Certificate in API Database, 4. Verify API Sends CA Certificate, 5. Agent Applies TLS Options, Architecture Flow, Check Agent Database, Check Agent Logs (+14 more)
 
-### Community 212 - "units/catalog.ts"
+### Community 212 - "normalization-health-tracker.ts"
 Cohesion: 0.20
-Nodes (11): seedUnitCatalog(), getNormalizationHealthTracker(), NormalizationHealthSummary, NormalizationIssueSummary, resetNormalizationHealthTrackerForTests(), TrackedIssue, SeedUnitAlias, SeedUnitDefinition (+3 more)
+Nodes (7): getNormalizationHealthTracker(), keyFor(), NormalizationHealthSummary, NormalizationHealthTracker, NormalizationIssueSummary, resetNormalizationHealthTrackerForTests(), TrackedIssue
 
 ### Community 213 - "MetricConfig"
-Cohesion: 0.19
-Nodes (14): sigmoid(), BaseDetector, CUSUMDetector, EWMADetector, ExpectedRangeDetector, hasZScoreBaseline(), IQRDetector, MADDetector (+6 more)
+Cohesion: 0.39
+Nodes (7): sigmoid(), hasZScoreBaseline(), scaleAwareEpsilon(), DetectionResult, DetectorBaseline, MetricConfig, StatisticalBuffer
 
 ### Community 214 - "graphify.yml"
 Cohesion: 0.09
 Nodes (22): concurrency, cancel-in-progress, group, env, GRAPHIFY_OUT, jobs, update-graph, name (+14 more)
 
 ### Community 215 - "identity.ts"
-Cohesion: 0.23
-Nodes (10): Backend limitations and follow-up, Point picker identity limitations, PointCatalogEntry, pointCatalogRouter, computeProvisionalPointId(), computeShortHash(), naturalKey(), RFC-4122 (+2 more)
+Cohesion: 0.30
+Nodes (8): resetPointNameCatalogForTests(), computeProvisionalPointId(), computeShortHash(), naturalKey(), RFC-4122, uuidv5(), mockedModel, mockedModel
 
 ### Community 216 - "doAction"
 Cohesion: 0.67
@@ -1202,8 +1234,8 @@ Cohesion: 0.22
 Nodes (9): version, on, push, workflow_dispatch, tags, description, required, type (+1 more)
 
 ### Community 224 - "MessageBufferModel"
-Cohesion: 0.19
-Nodes (3): mapRow(), MessageBufferModel, native()
+Cohesion: 0.18
+Nodes (4): getBufferStatusPayload(), mapRow(), MessageBufferModel, native()
 
 ### Community 225 - "BacnetPropertyId"
 Cohesion: 0.22
@@ -1230,8 +1262,8 @@ Cohesion: 0.20
 Nodes (8): concurrency, cancel-in-progress, group, env, FORCE_JAVASCRIPT_ACTIONS_TO_NODE24, jobs, name, build-deb.sh script
 
 ### Community 231 - "asset-preview.ts"
-Cohesion: 0.11
-Nodes (24): AssetMetricModel, AssetModel, AssetSignalData, AssetTemplate, AssetTemplateRow, AssetTemplateSignals, asRule(), assetConfirmRequestSchema (+16 more)
+Cohesion: 0.05
+Nodes (49): addAssetPointBindings(), getAdapterManager(), ConfiguredPointRow, ConfiguredPointWithSource, findAssociatedDevice(), getAllConfiguredPointsCached(), getConfiguredPointRows(), getConfiguredPointsPaginated() (+41 more)
 
 ### Community 233 - "JobStatus"
 Cohesion: 0.25
@@ -1241,9 +1273,17 @@ Nodes (8): JobStatus, CANCELED, FAILED, IN_PROGRESS, QUEUED, REJECTED, SUCCEEDED
 Cohesion: 0.24
 Nodes (13): cancelPacketFlush(), captureWsUrl(), clearCapture(), connectWs(), disconnectWs(), formatCaptureInterface(), handleInterfaceChange(), loadInterfaces() (+5 more)
 
+### Community 235 - "DeviceModel"
+Cohesion: 0.15
+Nodes (9): DeviceModel, agentLogger, config(), create(), inspect(), logger, send(), listener() (+1 more)
+
 ### Community 236 - "@playwright/test"
 Cohesion: 0.06
 Nodes (16): __dirname, STORAGE_STATE, pages, mockApi(), devDependencies, @playwright/test@^1.65.0, typescript@^5.7.2, vite@^6.0.11 (+8 more)
+
+### Community 237 - "api/mqtt.ts"
+Cohesion: 0.13
+Nodes (15): BrokerMetrics, BrokerStatus, CompressionSnapshot, FlatTopic, HistoryEntry, HistoryListEntry, mqttApi, emit (+7 more)
 
 ### Community 238 - "resolveState"
 Cohesion: 0.33
@@ -1257,9 +1297,9 @@ Nodes (7): Best Practices, Configuration, Discovered Device Storage, Discovery F
 Cohesion: 0.33
 Nodes (6): version, tag, version, name, outputs, runs-on
 
-### Community 241 - "plugins/index.ts"
-Cohesion: 0.06
-Nodes (28): 8. Verified field flows and proposed attachment boundary, deleteDevice(), getDevice(), getDevices(), setDeviceEnabled(), updateDevice(), Device, deviceNameSuffix() (+20 more)
+### Community 241 - "opcua-shadow-evidence.unit.spec.ts"
+Cohesion: 0.20
+Nodes (5): good, MockClient, start(), tick(), waitForCount()
 
 ### Community 243 - "OPC-UA Adapter"
 Cohesion: 0.11
@@ -1274,8 +1314,8 @@ Cohesion: 0.12
 Nodes (17): 10) Update And Maintenance Workflows, 11) Observability And Diagnostics, 12) Simulation And Testing Support, 13) Extensibility, 1) Device Onboarding And Lifecycle, 2) Application And Service Management, 3) Industrial And IoT Protocol Coverage, 4) Data Collection And Telemetry (+9 more)
 
 ### Community 246 - "ref_node_assert"
-Cohesion: 0.07
-Nodes (14): mergePinnedDataExplorerPoints(), builtInTabs, DataExplorerTabs, restoreDataExplorerTabs(), sampleApps, sampleConfig, sampleDisabledConfig, snapshot (+6 more)
+Cohesion: 0.06
+Nodes (18): mergePinnedDataExplorerPoints(), builtInTabs, DataExplorerTabs, restoreDataExplorerTabs(), getLocalLanNetworks(), ipv6NetworkCidr(), LocalLanNetworks, RFC-1918 (+10 more)
 
 ### Community 247 - "cleanup.sh"
 Cohesion: 0.70
@@ -1284,10 +1324,6 @@ Nodes (4): ok(), cleanup.sh script, skip(), warn()
 ### Community 248 - "smoke.sh"
 Cohesion: 0.70
 Nodes (4): auth(), fail(), smoke.sh script, step()
-
-### Community 249 - "opcua/discovery.ts"
-Cohesion: 0.12
-Nodes (13): MetadataModel, OPCUADeviceIdentification, cacheKey(), clearDiscoveryCache(), computeStructuralHash(), DiscoveryCache, DiscoveryCacheEntry, FolderCacheEntry (+5 more)
 
 ### Community 250 - "upload-azure"
 Cohesion: 0.40
@@ -1306,24 +1342,24 @@ Cohesion: 0.13
 Nodes (14): Admin UI, Authenticate and call API, Build, CLI via docker exec, Deploy, Full smoke test, Gotchas, Key API endpoints (+6 more)
 
 ### Community 254 - "configured-points.unit.spec.ts"
-Cohesion: 0.05
-Nodes (40): express, ConfiguredEndpoint, configuredPointsRouter, getConfiguredPointsTotal(), dataExplorerViewsRouter, SavedViewResponse, getClientIP(), isLocalhost() (+32 more)
+Cohesion: 0.06
+Nodes (45): express, getCaptureEngine(), attachCaptureHandler(), authenticate(), parseCookie(), getConfiguredPointsTotal(), dataExplorerViewsRouter, SavedViewResponse (+37 more)
 
 ### Community 255 - ".record_impl"
 Cohesion: 0.29
 Nodes (3): is_leap(), ms_to_iso(), RecordParams
 
-### Community 256 - "DiscoveryService"
-Cohesion: 0.11
-Nodes (3): DiscoveryOptionsBuilder, DiscoveryService, IDiscovery
+### Community 256 - "configured-point-verifier.ts"
+Cohesion: 0.18
+Nodes (12): CANONICAL_ADDRESS_VERSION, CanonicalAddressInput, MqttAddressInput, ConfiguredPointVerifier, EndpointRow, isVerifierEvidence(), VerifierEvidence, CatalogEvidenceRequest (+4 more)
 
 ### Community 257 - "src/api/ml-datasets.ts"
 Cohesion: 0.12
-Nodes (15): DatasetResponse, isValidPointKey(), mlDatasetsRouter, normalizeAndDedupKeys(), normalizePointKey(), VALID_MISSING_VALUES, VALID_NORMALIZATIONS, VALID_OUTLIER_METHODS (+7 more)
+Nodes (16): Backend limitations and follow-up, Point picker identity limitations, DatasetResponse, isValidPointKey(), mlDatasetsRouter, normalizeAndDedupKeys(), normalizePointKey(), VALID_MISSING_VALUES (+8 more)
 
 ### Community 259 - "🔀 IPC Pub/Sub Routing"
-Cohesion: 0.14
-Nodes (14): Alarm forwarder — BAD quality only across all protocols, Analytics sink — all protocols, light 500 ms throttle, Architecture, AWS sink — OPC-UA, exclude noisy test device, cap at 200 points/message, Azure sink — Modbus temperature/humidity, GOOD quality, 5 s throttle, Connection Lifecycle, Dashboard — GOOD quality only, named devices, multi-protocol, Examples (+6 more)
+Cohesion: 0.15
+Nodes (13): Alarm forwarder — BAD quality only across all protocols, Analytics sink — all protocols, light 500 ms throttle, Architecture, AWS sink — OPC-UA, exclude noisy test device, cap at 200 points/message, Azure sink — Modbus temperature/humidity, GOOD quality, 5 s throttle, Connection Lifecycle, Dashboard — GOOD quality only, named devices, multi-protocol, Examples (+5 more)
 
 ### Community 260 - "jobs"
 Cohesion: 0.14
@@ -1362,8 +1398,8 @@ Cohesion: 0.31
 Nodes (10): extractRawDeviceState(), extractStateField(), fallbackStateForProtocol(), FAULT_TOKENS, IDLE_TOKENS, normalizeDeviceState(), normalizeNumericState(), normalizeStringState() (+2 more)
 
 ### Community 279 - "modbus/adapter.ts"
-Cohesion: 0.04
-Nodes (39): pLimit(), DeviceMetrics, MetricsConfig, MetricsSummary, ByteOrder, ABCD, BADC, CDAB (+31 more)
+Cohesion: 0.06
+Nodes (34): ByteOrder, ABCD, BADC, CDAB, DCBA, Endianness, BIG, LITTLE (+26 more)
 
 ### Community 288 - "Main Functions"
 Cohesion: 0.20
@@ -1373,9 +1409,9 @@ Nodes (10): API Reference, Events, `executeStep(step, options?): Promise<void>`,
 Cohesion: 0.18
 Nodes (11): Circuit Breaker Protection, 🔄 Cloud Sync Reliability, Combined Protection, Configuration, Dynamic Configuration Updates, Error Counter Capping, How It Works, Monitoring (+3 more)
 
-### Community 291 - "drift-labels.ts"
-Cohesion: 0.36
-Nodes (5): cleanDriftFieldName(), cleanProtocolPipeName(), KNOWN_DEVICE_ACRONYMS, prettifyDriftDeviceId(), stripFieldDevicePrefix()
+### Community 291 - "src/api/events.ts"
+Cohesion: 0.14
+Nodes (12): AgentAlertRow, ANOMALY_SOURCES, eventsRouter, stripDeviceUuidSuffix(), VALID_RESOLUTION_REASONS, withPrettyDeviceName(), AgentAlertModel, cleanDriftFieldName() (+4 more)
 
 ### Community 292 - "Unified Event System"
 Cohesion: 0.13
@@ -1393,29 +1429,25 @@ Nodes (12): devDependencies, @napi-rs/cli@^2.18.0, @napi-rs/cli, main, name, nap
 Cohesion: 0.25
 Nodes (7): 1. On Raspberry Pi: verify watchdog is off, 2. On Raspberry Pi: create profiler script (once), 3. On Raspberry Pi: enable Inspector and capture, 4. On Windows PowerShell: copy to Downloads, 5. On Windows: verify and upload, 6. Restore watchdog after testing, IoTistic CPU profiling — Raspberry Pi to Windows
 
-### Community 296 - "MQTT Device-Write Commands"
-Cohesion: 0.18
-Nodes (10): Architecture, Command schema, Enabling it, MQTT Device-Write Commands, MQTT topics, Point name rules, Result schema, Security note (+2 more)
+### Community 296 - "codec.ts"
+Cohesion: 0.25
+Nodes (15): clearCodecCaches(), decodeCache, decodeHexId(), decodeUuid(), deserializePayload(), encodeCache, encodeHexId(), encodeIfUuid() (+7 more)
 
 ### Community 297 - "ewma.rs"
 Cohesion: 0.15
 Nodes (8): CACHE_MAX_SIZE, DEFAULT_EWMA_ALPHA, DEFAULT_EWMA_THRESHOLD, EVICTION_FRACTION, EVICTION_THRESHOLD, EWMADetector, EwmaState, MIN_EWMA_SAMPLES
 
-### Community 298 - "opcua-device-identification.test.ts"
-Cohesion: 0.33
-Nodes (5): config, good, id(), makeSession(), ref()
+### Community 298 - "point-identity-catalog.ts"
+Cohesion: 0.15
+Nodes (15): IdentityResult, MAX_MQTT_FIELD_IDENTITIES, AliasRow, CatalogReason, CatalogResult, IdentityRow, isBusy(), PointAddress (+7 more)
 
-### Community 300 - "utils/network.ts"
-Cohesion: 0.38
-Nodes (10): autoDetectLocalSubnets(), getNetworkErrorType(), intToIpv4(), ipv4ToInt(), isConnectionRefused(), isDnsError(), isNetworkUnreachable(), isRetryableNetworkError() (+2 more)
+### Community 300 - "startMemoryMonitoring"
+Cohesion: 0.37
+Nodes (17): bytesToMB(), calculateExternalGrowthRate(), calculateHeapGrowthRate(), calculateHeapTotalGrowthRate(), calculateMallocedGrowthRate(), calculateSurvivorGrowthRate(), detectLeakPattern(), getAdaptiveExternalThreshold() (+9 more)
 
 ### Community 301 - "commands/license.ts"
 Cohesion: 0.52
 Nodes (6): licenseActivate(), licenseApplyToken(), licenseStatus(), licenseTrial(), post(), printStatus()
-
-### Community 302 - "IPublishPlugin"
-Cohesion: 0.08
-Nodes (3): Buffer Flush Fix (loadBindings in manager.ts), PluginPublishAdapter, IPublishPlugin
 
 ### Community 303 - "GitHub Actions → Raspberry Pi deployment"
 Cohesion: 0.29
@@ -1437,9 +1469,9 @@ Nodes (4): filtered_metrics(), PaginationOpts, quality_filters_and_stats_include
 Cohesion: 0.39
 Nodes (4): unitCheck(), assessUnitConfidence(), UNIT_PROVENANCE_CONFIDENCE, UnitProvenance
 
-### Community 309 - "AgentIncidentModel"
-Cohesion: 0.06
-Nodes (27): escalateSeverity(), AgentAlertRow, AgentEventRow, AgentIncidentRow, EventSource, ResolutionReason, clearAnomalyBaselines(), getAnomalyBaselines() (+19 more)
+### Community 309 - "alerts/incident-correlator.ts"
+Cohesion: 0.13
+Nodes (8): ALERT_THRESHOLDS, escalateSeverity(), SEVERITY_RANK, AgentIncidentRow, EventSource, AgentEventInsert, AgentEventModel, AgentIncidentModel
 
 ### Community 310 - "docker-image-usage.ts"
 Cohesion: 0.47
@@ -1470,16 +1502,16 @@ Cohesion: 0.50
 Nodes (3): Reporting a Vulnerability, Security Policy, Supported Versions
 
 ### Community 317 - "RetryManager"
-Cohesion: 0.15
-Nodes (4): isRetryableError(), RetryManager, assertRestartAllowed(), RetryStateModel
+Cohesion: 0.11
+Nodes (5): isRetryableError(), RetryManager, assertRestartAllowed(), StepExecutorContext, RetryStateModel
 
 ### Community 322 - "publish-formatter.ts"
-Cohesion: 0.14
-Nodes (8): BatchConfig, BatchResult, BatchTiming, DatasetConfig, NativePublishFormatter, ProcessedChunk, PublishFormatter, SerializeResult
+Cohesion: 0.18
+Nodes (7): BatchConfig, BatchResult, BatchTiming, DatasetConfig, NativePublishFormatter, ProcessedChunk, SerializeResult
 
-### Community 323 - "asset-classification.ts"
-Cohesion: 0.33
-Nodes (8): AssetTypeMatch, ClassifiablePoint, classifyAsset(), options(), AssetSignal, AssetTemplate, DEFAULT_ASSET_TEMPLATES, normalizeSignal()
+### Community 325 - "capture.unit.spec.ts"
+Cohesion: 0.18
+Nodes (7): CaptureInterfaceError, CaptureStartOptions, createLogger(), createPcapHeader(), createPcapRecord(), decodeFrame(), packet29
 
 ### Community 327 - "ipc-core"
 Cohesion: 0.67
@@ -1497,21 +1529,37 @@ Nodes (8): exponential_confidence(), exponential_confidence_default(), sigmoid()
 Cohesion: 0.31
 Nodes (3): DEFAULT_IQR_MULTIPLIER, IQRDetector, SIGMOID_NORMALIZED_THRESHOLD
 
-### Community 336 - "retry-policy.ts"
-Cohesion: 0.50
-Nodes (4): isAuthError(), isRetryableHttpError(), RetryableError, RetryPolicyConfig
+### Community 339 - "MqttUserModel"
+Cohesion: 0.27
+Nodes (4): MqttUser, MqttUserModel, MqttUserRow, parseRow()
 
-### Community 341 - "interfaces.ts"
-Cohesion: 0.29
-Nodes (7): systeminformation@^5.31.7, systeminformation, getFirewallInterfaceOptions(), getNetworkInterfaces(), NetworkInterfaceInfo, NetworkInterfaceOption, SystemMetrics
+### Community 341 - "validation.ts"
+Cohesion: 0.23
+Nodes (10): isEmpty(), isObject(), checkBooleanish(), checkFalsey(), CheckIntOptions, checkTruthy(), FALSEY, TRUTHY (+2 more)
+
+### Community 344 - "SchemaViewer.vue"
+Cohesion: 0.24
+Nodes (7): JSONSchema, fieldCount, fields, flattenSchema(), props, SchemaField, TYPE_COLORS
 
 ### Community 346 - "publish-core"
 Cohesion: 0.67
 Nodes (3): mqtt-publish, publish, publish-core
 
+### Community 350 - "MessageIdGenerator"
+Cohesion: 0.22
+Nodes (3): createMsgpackPayload(), initMessageIdGenerator(), MessageIdGenerator
+
 ### Community 354 - "jobs/types.ts"
-Cohesion: 0.11
-Nodes (17): ActionCommandInputSchema, ActionHandlerInputSchema, ActionType, RUN_COMMAND, RUN_HANDLER, JobActionSchema, JobCondition, JobConditionSchema (+9 more)
+Cohesion: 0.12
+Nodes (16): ActionCommandInputSchema, ActionHandlerInputSchema, ActionType, RUN_COMMAND, RUN_HANDLER, JobActionSchema, JobCondition, JobConditionSchema (+8 more)
+
+### Community 355 - "marketplace-categories.model.ts"
+Cohesion: 0.31
+Nodes (4): getMarketplaceCategories(), CategoryRow, MarketplaceCategoriesModel, MarketplaceCategory
+
+### Community 356 - "image-update.ts"
+Cohesion: 0.54
+Nodes (5): checkImageUpdate(), getRemoteDigest(), imageRepository(), isDigestPinned(), localDigestFor()
 
 ### Community 361 - "anomaly/package.json"
 Cohesion: 0.17
@@ -1521,37 +1569,93 @@ Nodes (12): devDependencies, @napi-rs/cli@^2.18.0, @napi-rs/cli, main, name, nap
 Cohesion: 0.18
 Nodes (4): CompressionStats, HttpClientOptions, HttpError, HttpResponse
 
+### Community 365 - "schema-drift-rule-template.model.ts"
+Cohesion: 0.35
+Nodes (4): DriftRuleTemplate, parseRow(), SchemaDriftRuleTemplateModel, TemplateRow
+
+### Community 367 - "Rust OPC UA Subscriber (`modules/opcua/src/lib.rs`)"
+Cohesion: 0.33
+Nodes (6): client_handle Gotcha (opcua-rs 0.12), Data Change Callback (lines 605–670), Library, MonitoredItem Struct (subscription.rs), Rust OPC UA Subscriber (`modules/opcua/src/lib.rs`), Subscription Flow (`do_subscribe_arc()`, ~line 448–845)
+
+### Community 368 - "timescaledb.integration.spec.ts"
+Cohesion: 0.33
+Nodes (3): pg@^8.22.0, pg, DB_CONFIG
+
+### Community 369 - "getHealthPayload"
+Cohesion: 0.60
+Nodes (6): getHealthPayload(), getHealthReportPayload(), getHealthReportSafe(), getLifecycleStateSafe(), getReadinessPayload(), getReadinessSafe()
+
 ### Community 370 - "seasonality.rs"
 Cohesion: 0.33
 Nodes (9): get_minimum_samples(), get_time_slot(), get_time_slot_count(), test_day_night(), test_hourly(), test_minimum_samples(), test_none_returns_minus_one(), test_slot_counts() (+1 more)
 
 ### Community 373 - "points/catalog.ts"
-Cohesion: 0.19
-Nodes (10): mapRow(), PointNameMappingsModel, getPointNameCatalog(), InternalMapping, resetPointNameCatalogForTests(), mockedModel, mockedModel, mockedModel (+2 more)
+Cohesion: 0.23
+Nodes (5): mapRow(), PointNameMappingsModel, mockedModel, mockedModel, mockedModel
+
+### Community 374 - "timescaledb.unit.spec.ts"
+Cohesion: 0.33
+Nodes (3): mockEnd, mockPoolOn, mockQuery
+
+### Community 375 - "install-unit-generation.unit.spec.ts"
+Cohesion: 0.60
+Nodes (5): buildTestPreamble(), generateUnit(), INSTALL_SH, runBash(), validateOnly()
 
 ### Community 376 - "compilerOptions"
 Cohesion: 0.22
 Nodes (8): compilerOptions, module, moduleResolution, noEmit, strict, target, types, include
 
+### Community 377 - "api/license.ts"
+Cohesion: 0.40
+Nodes (4): licenseApi, LicenseState, LicenseStatus, LicenseTier
+
+### Community 378 - "schema.ts"
+Cohesion: 0.60
+Nodes (4): effectiveSchema, generateArraySchema(), generateObjectSchema(), generateSchema()
+
+### Community 379 - "restartAgent"
+Cohesion: 0.40
+Nodes (5): confirmRestart(), load(), pollReadiness(), provision(), restartAgent()
+
+### Community 380 - "🎯 Quick Start"
+Cohesion: 0.40
+Nodes (5): Anomaly Detection (Edge AI), CLI Tool - iotctl, Identifying assets, 🎯 Quick Start, Simulation Mode
+
+### Community 381 - "update.ts"
+Cohesion: 0.50
+Nodes (3): updateApi, UpdateCheckResult, UpdateTriggerResult
+
+### Community 384 - "submitEditAlias"
+Cohesion: 0.67
+Nodes (3): closeEditAlias(), loadCustomAliases(), submitEditAlias()
+
+### Community 385 - "loadConversionRules"
+Cohesion: 0.67
+Nodes (3): deleteConversionRule(), loadConversionRules(), submitAddConversion()
+
+### Community 386 - "ensureCanonicalUnitsLoaded"
+Cohesion: 0.67
+Nodes (3): ensureCanonicalUnitsLoaded(), openAddConversion(), openEditAlias()
+
 ## Knowledge Gaps
-- **94 isolated node(s):** `PATH`, `Append`, `Delete`, `Flush`, `Insert` (+89 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 4192 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **76 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+- **94 isolated node(s):** `CONNECTED`, `CONNECTING`, `DISCONNECTED`, `ERROR`, `Append` (+89 more)
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 4197 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **84 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `vue` connect `AppLayout.vue` to `MqttUsersTab.vue`, `AnomalyView.vue`, `ContainersView.vue`, `AssetsView.vue`, `SettingsView.vue`, `DiscoveryRulesView.vue`, `useSystemStats.ts`, `DataExplorer.vue`, `PointDetailsDrawer.vue`, `DestinationsView.vue`, `TerminalView.vue`, `DestinationConfigFields.vue`, `DeviceDrawer.vue`, `containers.ts`, `DriftRuleDrawer.vue`, `PointPickerModal.vue`, `EnergyTab.vue`, `SubscriptionDrawer.vue`, `MaintenanceTab.vue`, `AlertsView.vue`, `SourcesView.vue`, `CreateViewDrawer.vue`, `SourceConnectionFields.vue`, `DashboardView.vue`, `DiscoveryDrawer.vue`, `CreateDatasetDrawer.vue`, `data-explorer-point-key.ts`, `MarketplaceCatalog.vue`, `MessageViewer.vue`, `CaptureTab.vue`, `BackupsView.vue`, `PointsTable.vue`, `NetworkView.vue`, `OPCUABrowser.vue`?**
-  _High betweenness centrality (0.180) - this node is a cross-community bridge._
+- **Why does `vue` connect `AppLayout.vue` to `MqttUsersTab.vue`, `AnomalyView.vue`, `ContainersView.vue`, `AssetsView.vue`, `SettingsView.vue`, `DeviceDrawer.vue`, `types/index.ts`, `useSystemStats.ts`, `DataExplorer.vue`, `PointDetailsDrawer.vue`, `DestinationsView.vue`, `TerminalView.vue`, `DestinationConfigFields.vue`, `containers.ts`, `LogsView.vue`, `DriftRuleDrawer.vue`, `PointPickerModal.vue`, `EnergyTab.vue`, `SubscriptionDrawer.vue`, `MessageViewer.vue`, `MaintenanceTab.vue`, `AlertsView.vue`, `SourcesView.vue`, `CreateViewDrawer.vue`, `DashboardView.vue`, `DiscoveryDrawer.vue`, `CreateDatasetDrawer.vue`, `UsersView.vue`, `data-explorer-point-key.ts`, `MarketplaceCatalog.vue`, `DiscoveryRulesView.vue`, `SchemaViewer.vue`, `MqttBrokerView.vue`, `CaptureTab.vue`, `BackupsView.vue`, `PointsTable.vue`, `api/mqtt.ts`, `ResolveUnitModal.vue`, `NetworkView.vue`, `OPCUABrowser.vue`, `SparklineChart.vue`?**
+  _High betweenness centrality (0.165) - this node is a cross-community bridge._
 - **Are the 4 inferred relationships involving `getDatabase()` (e.g. with `2. Verified implementation and baseline` and `4. Proposed internal catalog contract`) actually correct?**
   _`getDatabase()` has 4 INFERRED edges - model-reasoned connections that need verification._
-- **What connects `PATH`, `Append`, `Delete` to the rest of the system?**
+- **What connects `CONNECTED`, `CONNECTING`, `DISCONNECTED` to the rest of the system?**
   _94 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `core/manager.ts` be split into smaller, more focused modules?**
-  _Cohesion score 0.02009592617327424 - nodes in this community are weakly interconnected._
-- **Why does `AgentLogger` connect `AgentLogger` to `DiscoveryService`, `QuarantineStore`, `actions.ts`, `CaptureEngine`, `updater.ts`, `core/manager.ts`, `core/manager.ts`, `jobs/types.ts`, `commands-e2e.integration.spec.ts`, `ConfigManager`, `BaseMqttClient`, `AdapterManager`, `.debugSync`, `StatePoller`, `core/index.ts`, `.warnSync`, `AgentFirewall`, `EndpointModel`, `detection-runner.ts`, `.infoSync`, `ShellHandler`, `WireGuardManager`, `CloudMqttClient`, `RetryManager`, `Agent`, `runtime.ts`, `MessageBufferSync`, `anomaly/buffer.ts`, `ContainerManager`, `HealthArbiter`, `container-manager.ts`, `src/api/network.ts`, `state-reporter.ts`, `app.ts`, `RetryManager`, `PublishDestinationsModel`, `DevicePublish`, `health-check.ts`, `sqlite.ts`, `plugin-loader.ts`, `jobs/monitor.ts`, `memory.ts`, `publish-destinations.model.ts`, `OfflineQueue`, `AnomalyDetectionService`, `anomaly/types.ts`, `backup.ts`, `.infoSync`, `CloudSync`, `DockerDriver`, `BaseOrchestratorDriver`, `mqtt/auth.ts`, `BaseProtocolAdapter`, `AnomalyStorageService`, `plugins/index.ts`, `FetchHttpClient`, `docker-manager.ts`, `features.ts`, `commands/service.ts`, `opcua/discovery.ts`, `capture.ts`, `.discover`, `configured-points.unit.spec.ts`?**
-  _High betweenness centrality (0.127) - this node is a cross-community bridge._
+  _Cohesion score 0.01562582345191041 - nodes in this community are weakly interconnected._
+- **Why does `AgentLogger` connect `AgentLogger` to `QuarantineStore`, `core/manager.ts`, `actions.ts`, `CaptureEngine`, `ref_path`, `jobs/types.ts`, `ConfigManager`, `BaseMqttClient`, `plugins/index.ts`, `plugins/types.ts`, `core/index.ts`, `.warnSync`, `AgentFirewall`, `EndpointModel`, `detection-runner.ts`, `.infoSync`, `CloudLogBackend`, `codec.ts`, `CloudMqttClient`, `WireGuardManager`, `RetryManager`, `Agent`, `runtime.ts`, `MessageBufferSync`, `anomaly/buffer.ts`, `ContainerManager`, `HealthArbiter`, `container-manager.ts`, `init/agent.ts`, `LogComponents`, `app.ts`, `RetryManager`, `commands-e2e.integration.spec.ts`, `DevicePublish`, `capture.unit.spec.ts`, `sqlite.ts`, `capture.ts`, `jobs/monitor.ts`, `AzureIotClient`, `BACnetDiscovery`, `memory.ts`, `CredentialManager`, `OfflineQueue`, `AnomalyDetectionService`, `anomaly/types.ts`, `.errorSync`, `StateManager`, `DockerDriver`, `MqttDiscovery`, `BaseOrchestratorDriver`, `.reconcile`, `AwsIotClient`, `GcpIotClient`, `AnomalyStorageService`, `FetchHttpClient`, `.createLogger`, `docker-manager.ts`, `features.ts`, `commands/service.ts`, `DiscoveryRulesScheduler`, `BaseFeature`, `.discover`, `configured-points.unit.spec.ts`?**
+  _High betweenness centrality (0.121) - this node is a cross-community bridge._
 - **Are the 4 inferred relationships involving `PublishManager` (e.g. with `Anomaly, persistence, publishing and views` and `Phase 2C-4: internal resolution`) actually correct?**
   _`PublishManager` has 4 INFERRED edges - model-reasoned connections that need verification._
 - **Should `actions.ts` be split into smaller, more focused modules?**
-  _Cohesion score 0.02204464039680353 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.020289713700434083 - nodes in this community are weakly interconnected._
