@@ -467,8 +467,8 @@ build_rust_modules() {
     MODULES_DIR="$1"
 
     if [ ! -f "$MODULES_DIR/Cargo.toml" ]; then
-        echo "Warning: modules/Cargo.toml not found, skipping Rust module build"
-        return 0
+        echo "✗ Error: modules/Cargo.toml not found — Rust source is required to build native modules"
+        exit 1
     fi
 
     echo ""
@@ -1200,11 +1200,7 @@ echo ""
         echo "✓ Agent built successfully"
 
         # Build Rust native modules (IPC, OPC UA, publish, MQTT, anomaly)
-        if [ -d /opt/iotistic/agent/modules ]; then
-            build_rust_modules /opt/iotistic/agent/modules
-        else
-            echo "Warning: modules/ directory not found, skipping Rust module build"
-        fi
+        build_rust_modules /opt/iotistic/agent/modules
 
         # Build web admin UI
         if [ -d /opt/iotistic/agent/admin ]; then
@@ -1271,29 +1267,10 @@ echo ""
             echo "✓ Native modules compiled for aarch64"
         fi
 
-        # Verify Rust native modules load; rebuild from source if they don't.
-        # Tarballs are architecture-specific but a mismatch (e.g. generic tarball
-        # deployed on armhf) requires a local Rust compilation.
-        if [ -d /opt/iotistic/agent/modules ]; then
-            RUST_MODULES_OK=yes
-            for _node_file in modules/ipc/ipc.node modules/adapters/opcua/opcua.node modules/publish/publish.node modules/publish/mqtt/mqtt-publish.node modules/anomaly/anomaly.node; do
-                if [ ! -f "/opt/iotistic/agent/$_node_file" ]; then
-                    echo "  Missing: $_node_file"
-                    RUST_MODULES_OK=no
-                elif ! (cd /opt/iotistic/agent && node -e "require('./$_node_file')" > /dev/null 2>&1); then
-                    echo "  Failed to load: $_node_file"
-                    RUST_MODULES_OK=no
-                fi
-            done
-
-            if [ "$RUST_MODULES_OK" = "no" ]; then
-                echo ""
-                echo "Rust native modules missing or incompatible with this architecture — rebuilding from source..."
-                build_rust_modules /opt/iotistic/agent/modules
-            else
-                echo "✓ Rust native modules verified"
-            fi
-        fi
+        # Build Rust native modules from source.
+        # Native .node binaries are always compiled locally to match the target
+        # architecture (ARM64, x86_64, etc.).
+        build_rust_modules /opt/iotistic/agent/modules
 
         # Verify admin UI is included in the tarball
         if [ -d /opt/iotistic/agent/admin/dist ]; then
