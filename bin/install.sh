@@ -1267,10 +1267,27 @@ echo ""
             echo "✓ Native modules compiled for aarch64"
         fi
 
-        # Build Rust native modules from source.
-        # Native .node binaries are always compiled locally to match the target
-        # architecture (ARM64, x86_64, etc.).
-        build_rust_modules /opt/iotistic/agent/modules
+        # Verify pre-compiled Rust native modules from the tarball.
+        # The tarball ships architecture-specific .node binaries built in CI.
+        # If any are missing or fail to load, rebuild everything from source.
+        RUST_MODULES_OK=yes
+        for _node_file in modules/ipc/ipc.node modules/adapters/opcua/opcua.node modules/publish/publish.node modules/publish/mqtt/mqtt-publish.node modules/anomaly/anomaly.node; do
+            if [ ! -f "/opt/iotistic/agent/$_node_file" ]; then
+                echo "  Missing: $_node_file"
+                RUST_MODULES_OK=no
+            elif ! (cd /opt/iotistic/agent && node -e "require('./$_node_file')" > /dev/null 2>&1); then
+                echo "  Failed to load: $_node_file"
+                RUST_MODULES_OK=no
+            fi
+        done
+
+        if [ "$RUST_MODULES_OK" = "yes" ]; then
+            echo "✓ Rust native modules verified"
+        else
+            echo ""
+            echo "Pre-compiled Rust modules missing or incompatible — rebuilding from source..."
+            build_rust_modules /opt/iotistic/agent/modules
+        fi
 
         # Verify admin UI is included in the tarball
         if [ -d /opt/iotistic/agent/admin/dist ]; then
