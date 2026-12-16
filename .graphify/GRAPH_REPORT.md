@@ -1,7 +1,7 @@
 # Graph Report - iot-agent  (2026-12-16)
 
 ## Corpus Check
-- 809 files · ~754,926 words
+- 809 files · ~754,826 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 17 file(s) not represented in the graph (top: (none) 11, .tmp-shm 2, .tmp-wal 2)
 
@@ -11,7 +11,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `3af70611`
+- Built from commit: `bc143f77`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -1638,7 +1638,7 @@ Cohesion: 0.67
 Nodes (3): ensureCanonicalUnitsLoaded(), openAddConversion(), openEditAlias()
 
 ## Knowledge Gaps
-- **94 isolated node(s):** `CONNECTED`, `CONNECTING`, `DISCONNECTED`, `ERROR`, `Append` (+89 more)
+- **94 isolated node(s):** `PATH`, `CONNECTED`, `CONNECTING`, `DISCONNECTED`, `ERROR` (+89 more)
   These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 4197 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
 - **84 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
@@ -1646,15 +1646,15 @@ Nodes (3): ensureCanonicalUnitsLoaded(), openAddConversion(), openEditAlias()
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `vue` connect `AppLayout.vue` to `MqttUsersTab.vue`, `AnomalyView.vue`, `ContainersView.vue`, `AssetsView.vue`, `SettingsView.vue`, `DeviceDrawer.vue`, `types/index.ts`, `useSystemStats.ts`, `DataExplorer.vue`, `PointDetailsDrawer.vue`, `DestinationsView.vue`, `TerminalView.vue`, `DestinationConfigFields.vue`, `containers.ts`, `LogsView.vue`, `DriftRuleDrawer.vue`, `PointPickerModal.vue`, `EnergyTab.vue`, `SubscriptionDrawer.vue`, `MessageViewer.vue`, `MaintenanceTab.vue`, `AlertsView.vue`, `SourcesView.vue`, `CreateViewDrawer.vue`, `DashboardView.vue`, `DiscoveryDrawer.vue`, `CreateDatasetDrawer.vue`, `UsersView.vue`, `data-explorer-point-key.ts`, `MarketplaceCatalog.vue`, `DiscoveryRulesView.vue`, `SchemaViewer.vue`, `MqttBrokerView.vue`, `CaptureTab.vue`, `BackupsView.vue`, `PointsTable.vue`, `api/mqtt.ts`, `ResolveUnitModal.vue`, `NetworkView.vue`, `OPCUABrowser.vue`, `SparklineChart.vue`?**
-  _High betweenness centrality (0.165) - this node is a cross-community bridge._
+  _High betweenness centrality (0.181) - this node is a cross-community bridge._
 - **Are the 4 inferred relationships involving `getDatabase()` (e.g. with `2. Verified implementation and baseline` and `4. Proposed internal catalog contract`) actually correct?**
   _`getDatabase()` has 4 INFERRED edges - model-reasoned connections that need verification._
-- **What connects `CONNECTED`, `CONNECTING`, `DISCONNECTED` to the rest of the system?**
+- **What connects `PATH`, `CONNECTED`, `CONNECTING` to the rest of the system?**
   _94 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `core/manager.ts` be split into smaller, more focused modules?**
   _Cohesion score 0.01562582345191041 - nodes in this community are weakly interconnected._
 - **Why does `AgentLogger` connect `AgentLogger` to `QuarantineStore`, `core/manager.ts`, `actions.ts`, `CaptureEngine`, `ref_path`, `jobs/types.ts`, `ConfigManager`, `BaseMqttClient`, `plugins/index.ts`, `plugins/types.ts`, `core/index.ts`, `.warnSync`, `AgentFirewall`, `EndpointModel`, `detection-runner.ts`, `.infoSync`, `CloudLogBackend`, `codec.ts`, `CloudMqttClient`, `WireGuardManager`, `RetryManager`, `Agent`, `runtime.ts`, `MessageBufferSync`, `anomaly/buffer.ts`, `ContainerManager`, `HealthArbiter`, `container-manager.ts`, `init/agent.ts`, `LogComponents`, `app.ts`, `RetryManager`, `commands-e2e.integration.spec.ts`, `DevicePublish`, `capture.unit.spec.ts`, `sqlite.ts`, `capture.ts`, `jobs/monitor.ts`, `AzureIotClient`, `BACnetDiscovery`, `memory.ts`, `CredentialManager`, `OfflineQueue`, `AnomalyDetectionService`, `anomaly/types.ts`, `.errorSync`, `StateManager`, `DockerDriver`, `MqttDiscovery`, `BaseOrchestratorDriver`, `.reconcile`, `AwsIotClient`, `GcpIotClient`, `AnomalyStorageService`, `FetchHttpClient`, `.createLogger`, `docker-manager.ts`, `features.ts`, `commands/service.ts`, `DiscoveryRulesScheduler`, `BaseFeature`, `.discover`, `configured-points.unit.spec.ts`?**
-  _High betweenness centrality (0.121) - this node is a cross-community bridge._
+  _High betweenness centrality (0.110) - this node is a cross-community bridge._
 - **Are the 4 inferred relationships involving `PublishManager` (e.g. with `Anomaly, persistence, publishing and views` and `Phase 2C-4: internal resolution`) actually correct?**
   _`PublishManager` has 4 INFERRED edges - model-reasoned connections that need verification._
 - **Should `actions.ts` be split into smaller, more focused modules?**
