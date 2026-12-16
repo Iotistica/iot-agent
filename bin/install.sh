@@ -1472,7 +1472,13 @@ EOF
     if [ -z "${AGENT_CPU_QUOTA:-}" ]; then
         AGENT_CPU_QUOTA="100%"
     fi
-    AGENT_STARTUP_TIMEOUT="${AGENT_STARTUP_TIMEOUT:-300}"
+    # ARM devices (Pi, etc.) need longer startup — DB integrity checks and
+    # migrations are significantly slower on low-power hardware.
+    if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "armv7l" ]; then
+        AGENT_STARTUP_TIMEOUT="${AGENT_STARTUP_TIMEOUT:-600}"
+    else
+        AGENT_STARTUP_TIMEOUT="${AGENT_STARTUP_TIMEOUT:-300}"
+    fi
 
     # Validate all resource/timeout values before generating the unit file.
     validate_systemd_memory "AGENT_MEMORY_LIMIT" "$AGENT_MEMORY_LIMIT" || exit 1

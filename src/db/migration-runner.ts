@@ -103,21 +103,17 @@ function ensureMigrationTables(db: DatabaseSync): void {
 function acquireMigrationLock(db: DatabaseSync, logger?: AgentLogger): void {
 	ensureMigrationTables(db);
 
-	if (process.env.FORCE_MIGRATION_UNLOCK === 'true') {
-		logger?.warnSync('Force unlocking migration lock (FORCE_MIGRATION_UNLOCK=true)', {
-			component: LogComponents.database,
-			message: 'This should only be used for manual recovery after agent crash',
-		});
-		db.prepare(`UPDATE ${MIGRATION_LOCK_TABLE} SET is_locked = 0 WHERE "index" = ?`).run(MIGRATION_LOCK_INDEX);
-	}
-
 	transact(db, () => {
 		const row = db
 			.prepare(`SELECT is_locked FROM ${MIGRATION_LOCK_TABLE} WHERE "index" = ?`)
 			.get(MIGRATION_LOCK_INDEX) as { is_locked?: number } | undefined;
 
 		if (row?.is_locked) {
-			throw new Error('Migration lock is held by another process');
+			// SQLite is process-local and systemd runs a single instance — a held
+			// lock always means the previous process was killed mid-migration.
+			logger?.warnSync('Clearing stale migration lock from previous crash', {
+				component: LogComponents.database,
+			});
 		}
 
 		db.prepare(`UPDATE ${MIGRATION_LOCK_TABLE} SET is_locked = 1 WHERE "index" = ?`).run(MIGRATION_LOCK_INDEX);
