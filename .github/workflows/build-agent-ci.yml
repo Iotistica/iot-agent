@@ -303,7 +303,7 @@ jobs:
               set -euo pipefail
               apt-get update -qq
               apt-get install -y -qq --no-install-recommends \
-                build-essential pkg-config libssl-dev curl
+                build-essential pkg-config libssl-dev curl ca-certificates
               curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
               . /root/.cargo/env
               MODULES='ipc adapters/opcua publish publish/mqtt anomaly'
