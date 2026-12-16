@@ -1,17 +1,17 @@
 # Graph Report - iot-agent  (2026-12-16)
 
 ## Corpus Check
-- 810 files · ~756,881 words
+- 810 files · ~756,863 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 17 file(s) not represented in the graph (top: (none) 11, .tmp-shm 2, .tmp-wal 2)
 
 ## Summary
-- 10881 nodes · 24403 edges · 377 communities (305 shown, 72 thin omitted)
+- 10881 nodes · 24399 edges · 377 communities (305 shown, 72 thin omitted)
 - Extraction: 92% EXTRACTED · 8% INFERRED · 0% AMBIGUOUS · INFERRED: 1848 edges (avg confidence: 0.86)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `ae60beed`
+- Built from commit: `eabbc2f0`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -1626,7 +1626,7 @@ Nodes (5): Anomaly Detection (Edge AI), CLI Tool - iotctl, Identifying assets, �
 
 ## Knowledge Gaps
 - **94 isolated node(s):** `ABCD`, `BADC`, `CDAB`, `DCBA`, `Append` (+89 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 4209 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 4211 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
 - **72 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
@@ -1641,7 +1641,7 @@ _Questions this graph is uniquely positioned to answer:_
 - **Should `QuarantineStore` be split into smaller, more focused modules?**
   _Cohesion score 0.08333333333333333 - nodes in this community are weakly interconnected._
 - **Why does `AgentLogger` connect `AgentLogger` to `QuarantineStore`, `init.ts`, `actions.ts`, `CaptureEngine`, `mqtt/auth.ts`, `jobs/types.ts`, `ConfigManager`, `BaseMqttClient`, `plugins/index.ts`, `bacnet/discovery.ts`, `core/index.ts`, `.warnSync`, `opcua/adapter.ts`, `AgentFirewall`, `logging/types.ts`, `detectors.ts`, `detection-runner.ts`, `.infoSync`, `codec.ts`, `WireGuardManager`, `CloudMqttClient`, `anomaly/service.ts`, `Agent`, `MessageBufferSync`, `anomaly/buffer.ts`, `ContainerManager`, `HealthArbiter`, `container-manager.ts`, `init/agent.ts`, `mqtt/manager.ts`, `app.ts`, `commands-e2e.integration.spec.ts`, `DevicePublish`, `core/manager.ts`, `health-check.ts`, `sqlite.ts`, `capture.ts`, `jobs/monitor.ts`, `memory.ts`, `CredentialManager`, `OfflineQueue`, `AnomalyDetectionService`, `anomaly/types.ts`, `opcua/discovery.ts`, `ShellHandler`, `CloudSync`, `DockerDriver`, `MqttDiscovery`, `BaseOrchestratorDriver`, `plugins/index.ts`, `AnomalyStorageService`, `FetchHttpClient`, `docker-manager.ts`, `commands/service.ts`, `DiscoveryService`, `.discover`, `configured-points.unit.spec.ts`?**
-  _High betweenness centrality (0.123) - this node is a cross-community bridge._
+  _High betweenness centrality (0.122) - this node is a cross-community bridge._
 - **Are the 4 inferred relationships involving `PublishManager` (e.g. with `Anomaly, persistence, publishing and views` and `Phase 2C-4: internal resolution`) actually correct?**
   _`PublishManager` has 4 INFERRED edges - model-reasoned connections that need verification._
 - **Should `init.ts` be split into smaller, more focused modules?**
