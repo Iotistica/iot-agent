@@ -263,6 +263,62 @@ jobs:
               npm rebuild better-sqlite3 node-pty @serialport/bindings-cpp
             "
 
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            modules/target
+          key: ${{ runner.os }}-cargo-${{ matrix.arch }}-${{ hashFiles('modules/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-${{ matrix.arch }}-
+
+      - name: Build Rust native modules (x86_64)
+        if: matrix.arch == 'x86_64'
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq --no-install-recommends libssl-dev pkg-config
+          MODULES="ipc adapters/opcua publish publish/mqtt anomaly"
+          for mod in $MODULES; do
+            echo "Building modules/$mod..."
+            cd "${{ github.workspace }}/modules/$mod"
+            npm ci
+            npm run build
+            strip --strip-unneeded *.node 2>/dev/null || true
+            node -e "require('./' + require('./package.json').main)"
+            echo "✓ $(basename *.node)"
+          done
+
+      - name: Build Rust native modules (ARM64)
+        if: matrix.arch == 'arm64'
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}":/app \
+            -w /app/modules \
+            --platform linux/arm64 \
+            node:24-slim bash -c "
+              set -euo pipefail
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends \
+                build-essential pkg-config libssl-dev curl
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+              . /root/.cargo/env
+              MODULES='ipc adapters/opcua publish publish/mqtt anomaly'
+              for mod in \$MODULES; do
+                echo \"Building modules/\$mod...\"
+                cd /app/modules/\$mod
+                npm ci
+                npm run build
+                strip --strip-unneeded *.node 2>/dev/null || true
+                node -e \"require('./' + require('./package.json').main)\"
+                echo \"✓ \$(basename *.node)\"
+                cd /app/modules
+              done
+            "
+
       - name: Build Admin UI
         working-directory: ./admin
         run: npm ci --legacy-peer-deps && npm run build
@@ -282,7 +338,12 @@ jobs:
 
           tar -czf /tmp/artifacts/agent-${SHA}-${ARCH}.tar.gz \
             -C "${{ github.workspace }}" \
-            dist/ package.json package-lock.json node_modules/ bin/ admin/dist/
+            dist/ package.json package-lock.json node_modules/ bin/ admin/dist/ \
+            modules/ipc/ipc.node modules/ipc/package.json \
+            modules/adapters/opcua/opcua.node modules/adapters/opcua/package.json \
+            modules/publish/publish.node modules/publish/package.json \
+            modules/publish/mqtt/mqtt-publish.node modules/publish/mqtt/package.json \
+            modules/anomaly/anomaly.node modules/anomaly/package.json
 
           cd /tmp/artifacts
           sha256sum agent-${SHA}-${ARCH}.tar.gz > agent-${SHA}-${ARCH}.tar.gz.sha256
