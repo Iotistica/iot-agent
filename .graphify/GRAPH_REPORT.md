@@ -1,7 +1,7 @@
-# Graph Report - iot-agent  (2026-12-16)
+# Graph Report - iot-agent  (2026-12-17)
 
 ## Corpus Check
-- 810 files · ~756,863 words
+- 810 files · ~756,880 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 17 file(s) not represented in the graph (top: (none) 11, .tmp-shm 2, .tmp-wal 2)
 
@@ -11,7 +11,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `eabbc2f0`
+- Built from commit: `cd79b049`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -1641,7 +1641,7 @@ _Questions this graph is uniquely positioned to answer:_
 - **Should `QuarantineStore` be split into smaller, more focused modules?**
   _Cohesion score 0.08333333333333333 - nodes in this community are weakly interconnected._
 - **Why does `AgentLogger` connect `AgentLogger` to `QuarantineStore`, `init.ts`, `actions.ts`, `CaptureEngine`, `mqtt/auth.ts`, `jobs/types.ts`, `ConfigManager`, `BaseMqttClient`, `plugins/index.ts`, `bacnet/discovery.ts`, `core/index.ts`, `.warnSync`, `opcua/adapter.ts`, `AgentFirewall`, `logging/types.ts`, `detectors.ts`, `detection-runner.ts`, `.infoSync`, `codec.ts`, `WireGuardManager`, `CloudMqttClient`, `anomaly/service.ts`, `Agent`, `MessageBufferSync`, `anomaly/buffer.ts`, `ContainerManager`, `HealthArbiter`, `container-manager.ts`, `init/agent.ts`, `mqtt/manager.ts`, `app.ts`, `commands-e2e.integration.spec.ts`, `DevicePublish`, `core/manager.ts`, `health-check.ts`, `sqlite.ts`, `capture.ts`, `jobs/monitor.ts`, `memory.ts`, `CredentialManager`, `OfflineQueue`, `AnomalyDetectionService`, `anomaly/types.ts`, `opcua/discovery.ts`, `ShellHandler`, `CloudSync`, `DockerDriver`, `MqttDiscovery`, `BaseOrchestratorDriver`, `plugins/index.ts`, `AnomalyStorageService`, `FetchHttpClient`, `docker-manager.ts`, `commands/service.ts`, `DiscoveryService`, `.discover`, `configured-points.unit.spec.ts`?**
-  _High betweenness centrality (0.122) - this node is a cross-community bridge._
+  _High betweenness centrality (0.123) - this node is a cross-community bridge._
 - **Are the 4 inferred relationships involving `PublishManager` (e.g. with `Anomaly, persistence, publishing and views` and `Phase 2C-4: internal resolution`) actually correct?**
   _`PublishManager` has 4 INFERRED edges - model-reasoned connections that need verification._
 - **Should `init.ts` be split into smaller, more focused modules?**
