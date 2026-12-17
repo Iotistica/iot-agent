@@ -2,7 +2,12 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { NativeSqliteMigration } from '../migration-types.js';
 
 function up(db: DatabaseSync): void {
-	db.exec(`ALTER TABLE asset_point_bindings ADD COLUMN provisional_point_id TEXT`);
+	const hasColumn = db.prepare(`
+		SELECT 1 FROM pragma_table_info('asset_point_bindings') WHERE name = 'provisional_point_id'
+	`).get();
+	if (!hasColumn) {
+		db.exec(`ALTER TABLE asset_point_bindings ADD COLUMN provisional_point_id TEXT`);
+	}
 
 	// Backfill: for each binding, find the provisional_point_id from point_name_mappings
 	// by joining through endpoints to match endpoint_uuid → endpoint name, then matching
