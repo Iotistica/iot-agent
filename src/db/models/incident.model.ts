@@ -1,5 +1,5 @@
 import { getDatabase } from '../sqlite.js';
-import type { AgentIncidentRow, EventSource, ResolutionReason } from '../../events/types.js';
+import type { AgentIncidentRow, EventSource, ResolutionReason } from '../../alerts/types.js';
 
 export class AgentIncidentModel {
 	static create(row: Omit<AgentIncidentRow, 'id' | 'created_at' | 'updated_at'>): AgentIncidentRow {
@@ -96,22 +96,27 @@ export class AgentIncidentModel {
 
 		if (filters.source) {
 			const sources = Array.isArray(filters.source) ? filters.source : [filters.source];
-			where.push(`source IN (${sources.map(() => '?').join(',')})`);
+			where.push(`i.source IN (${sources.map(() => '?').join(',')})`);
 			args.push(...sources);
 		}
-		if (filters.status)      { where.push('status = ?');     args.push(filters.status); }
-		if (filters.severity)    { where.push('severity = ?');   args.push(filters.severity); }
-		if (filters.from != null){ where.push('first_seen >= ?'); args.push(filters.from); }
-		if (filters.to   != null){ where.push('first_seen <= ?'); args.push(filters.to); }
+		if (filters.status)      { where.push('i.status = ?');     args.push(filters.status); }
+		if (filters.severity)    { where.push('i.severity = ?');   args.push(filters.severity); }
+		if (filters.from != null){ where.push('i.first_seen >= ?'); args.push(filters.from); }
+		if (filters.to   != null){ where.push('i.first_seen <= ?'); args.push(filters.to); }
 
 		const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
-		const total = (db.prepare(`SELECT COUNT(*) as n FROM agent_incidents ${clause}`)
+		const total = (db.prepare(`SELECT COUNT(*) as n FROM agent_incidents i ${clause}`)
 			.get(...args) as unknown as { n: number }).n;
 
 		const limit  = Math.min(filters.limit  ?? 50, 500);
 		const offset = filters.offset ?? 0;
 		const incidents = db.prepare(
-			`SELECT * FROM agent_incidents ${clause} ORDER BY first_seen DESC LIMIT ? OFFSET ?`
+			`SELECT i.*, (
+				SELECT e.message FROM agent_events e
+				WHERE e.fingerprint = i.fingerprint
+				ORDER BY e.timestamp_ms DESC LIMIT 1
+			) AS last_message
+			FROM agent_incidents i ${clause} ORDER BY i.first_seen DESC LIMIT ? OFFSET ?`
 		).all(...args, limit, offset) as unknown as AgentIncidentRow[];
 
 		return { incidents, total };

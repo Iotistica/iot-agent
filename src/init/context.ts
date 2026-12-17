@@ -16,7 +16,7 @@ import type { DeviceAPI } from '../api/index.js';
 import type { ContainerLogMonitor } from '../logging/container-monitor.js';
 import type { HttpClient } from '../lib/http-client.js';
 import type { LicenseService } from '../licensing/index.js';
-import type { EventBus } from '../events/event-bus.js';
+import type { AlertBus as EventBus } from '../alerts/alert-bus.js';
 import type { AssetIdentityCache } from '../discovery/assets/identity-cache.js';
 import type { PointNamingConfig } from '../points/types.js';
 

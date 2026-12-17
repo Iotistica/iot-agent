@@ -4,7 +4,7 @@ import { AgentEventModel } from '../db/models/event.model.js';
 import { AgentIncidentModel } from '../db/models/incident.model.js';
 import { AgentAlertModel } from '../db/models/alert.model.js';
 import { getDatabase } from '../db/sqlite.js';
-import type { EventSource, ResolutionReason } from '../events/types.js';
+import type { EventSource, ResolutionReason } from '../alerts/types.js';
 import { requireRole } from './middleware/roles.js';
 import { prettifyDriftDeviceId } from '../db/models/drift-labels.js';
 

@@ -38,7 +38,7 @@ export class AlertBus {
 			metadata:      event.metadata,
 		};
 
-		if (DIRECT_INSERT_SOURCES.includes(event.source)) {
+		if (DIRECT_INSERT_SOURCES.includes(event.source) || event.severity === 'info') {
 			AgentEventModel.insert(row);
 			return;
 		}
@@ -47,5 +47,3 @@ export class AlertBus {
 	}
 }
 
-/** @deprecated Use AlertBus */
-export { AlertBus as EventBus };

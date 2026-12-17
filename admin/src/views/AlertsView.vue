@@ -86,7 +86,7 @@ const resolvingId = ref<string | null>(null)
 const incidentColumns = [
   { title: 'Source', key: 'source', width: 120, sorter: (a: AgentIncident, b: AgentIncident) => a.source.localeCompare(b.source) },
   { title: 'Severity', key: 'severity', width: 95, sorter: (a: AgentIncident, b: AgentIncident) => SEVERITY_ORDER.indexOf(a.severity) - SEVERITY_ORDER.indexOf(b.severity) },
-  { title: 'Fingerprint', key: 'fingerprint', ellipsis: true },
+  { title: 'Message', key: 'last_message', ellipsis: true },
   { title: 'Device', key: 'device_name', width: 160, ellipsis: true },
   { title: 'Status', key: 'status', width: 90, sorter: (a: AgentIncident, b: AgentIncident) => a.status.localeCompare(b.status) },
   { title: 'Events', dataIndex: 'event_count', key: 'event_count', width: 70, sorter: (a: AgentIncident, b: AgentIncident) => a.event_count - b.event_count },
@@ -310,8 +310,8 @@ onUnmounted(() => {
               <template v-else-if="column.key === 'severity'">
                 <a-tag :color="SEVERITY_TAG_COLOR[record.severity]" :class="record.severity === 'critical' && record.status !== 'resolved' ? 'severity-critical' : ''" style="margin: 0">{{ record.severity }}</a-tag>
               </template>
-              <template v-else-if="column.key === 'fingerprint'">
-                <span :title="record.fingerprint" style="font-family: monospace; font-size: 12px">{{ record.fingerprint.slice(0, 12) }}…</span>
+              <template v-else-if="column.key === 'last_message'">
+                <span :title="record.last_message ?? ''" style="font-size: 12px">{{ record.last_message || '—' }}</span>
               </template>
               <template v-else-if="column.key === 'device_name'">
                 {{ record.device_name || '—' }}
@@ -337,7 +337,7 @@ onUnmounted(() => {
             </template>
             <template #emptyText>
               <div style="padding: 24px 0; text-align: center; color: var(--text-muted); font-size: 13px">
-                No incidents yet. Incidents are created when multiple events share the same fingerprint.
+                No incidents yet. Incidents are created when warning or critical events are detected.
               </div>
             </template>
           </a-table>

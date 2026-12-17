@@ -27,7 +27,7 @@ import { DatabricksPublishPlugin } from './plugins/databricks.js';
 import { BasePublishPlugin } from './core/base-plugin.js';
 import { createExternalMqttClientFromDestination } from './plugins/mqtt.js';
 import type { IPublishPlugin, IPublishClient } from './core/types.js';
-import type { AgentEventInput } from '../events/types.js';
+import type { AgentEventInput } from '../alerts/types.js';
 
 /**
  * DevicePublish - Manages multiple devices and publishes data to MQTT

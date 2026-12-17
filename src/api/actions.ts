@@ -34,7 +34,7 @@ import type { DevicePublish } from '../publish/index.js';
 import type { DiscoveryRulesScheduler } from '../discovery/rules-scheduler.js';
 import type { AgentFirewall, FirewallMode } from '../network/firewall.js';
 import type { CaptureEngine } from '../network/capture.js';
-import type { AgentEventInput } from '../events/types.js';
+import type { AgentEventInput } from '../alerts/types.js';
 import type { DockerOptions } from 'dockerode';
 import { isProLicensed } from '../licensing/runtime.js';
 import { queueAgentUpdateRequest } from '../update/update-request.js';

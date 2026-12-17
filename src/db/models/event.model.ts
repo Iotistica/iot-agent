@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { getDatabase } from '../sqlite.js';
-import type { AgentEventRow, EventSource } from '../../events/types.js';
+import type { AgentEventRow, EventSource } from '../../alerts/types.js';
 
 export interface AgentEventInsert {
 	msg_id?: string;

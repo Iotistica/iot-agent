@@ -630,6 +630,7 @@ export interface AgentIncident {
   last_seen: number
   event_count: number
   status: 'open' | 'active' | 'resolved'
+  last_message?: string | null
   last_alert_at?: number
   resolution_notes?: string
   resolution_reason?: string

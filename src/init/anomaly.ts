@@ -5,7 +5,7 @@ import { CloudMqttClient } from '../mqtt/manager.js';
 import { agentTopic } from '../mqtt/topics.js';
 import { PublishDestinationsModel } from '../db/models/publish-destinations.model.js';
 import { createExternalMqttClientFromDestination } from '../publish/plugins/mqtt.js';
-import { EventBus } from '../events/event-bus.js';
+import { AlertBus as EventBus } from '../alerts/alert-bus.js';
 import type { AgentInitContext } from './context.js';
 
 export async function initAnomalyDetection(ctx: AgentInitContext): Promise<void> {

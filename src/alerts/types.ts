@@ -63,6 +63,7 @@ export interface AlertIncidentRow {
 	acknowledged_by?: string | null;
 	resolution_notes?: string | null;
 	resolution_reason?: ResolutionReason | null;
+	last_message?: string | null;
 	created_at?: number;
 	updated_at?: number;
 }
@@ -80,19 +81,11 @@ export interface AlertRow {
 
 export type ResolutionReason = 'false_positive' | 'true_positive' | 'expected' | 'accepted';
 
-/** @deprecated Use AlertSource */
 export type EventSource = AlertSource;
-/** @deprecated Use AlertCategory */
 export type EventCategory = AlertCategory;
-/** @deprecated Use AlertSeverity */
 export type EventSeverity = AlertSeverity;
-/** @deprecated Use DIRECT_INSERT_SOURCES */
 export const AUDIT_SOURCES: readonly AlertSource[] = DIRECT_INSERT_SOURCES;
-/** @deprecated Use AlertInput */
 export type AgentEventInput = AlertInput;
-/** @deprecated Use AlertEventRow */
 export type AgentEventRow = AlertEventRow;
-/** @deprecated Use AlertIncidentRow */
 export type AgentIncidentRow = AlertIncidentRow;
-/** @deprecated Use AlertRow */
 export type AgentAlertRow = AlertRow;

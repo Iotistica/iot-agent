@@ -1,5 +1,5 @@
 import { getDatabase } from '../sqlite.js';
-import type { AgentAlertRow, EventSource } from '../../events/types.js';
+import type { AgentAlertRow, EventSource } from '../../alerts/types.js';
 
 export class AgentAlertModel {
 	static insert(row: Omit<AgentAlertRow, 'id' | 'created_at'>): AgentAlertRow {

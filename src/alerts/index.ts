@@ -1,4 +1,4 @@
-export { AlertBus, EventBus } from './alert-bus.js';
+export { AlertBus } from './alert-bus.js';
 export { IncidentCorrelator } from './incident-correlator.js';
 export {
 	type AlertSource,

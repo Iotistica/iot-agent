@@ -21,7 +21,7 @@ import { SchemaDriftDetector } from '../../analytics/schema-drift/index.js';
 import type { DriftAlertEvent } from '../../analytics/schema-drift/index.js';
 import { SchemaDriftModel } from '../../db/models/schema-drift.model.js';
 import { SchemaDriftRuleModel } from '../../db/models/schema-drift-rule.model.js';
-import type { AgentEventInput } from '../../events/types.js';
+import type { AgentEventInput } from '../../alerts/types.js';
 import type { PublishDestinationInfo, PublishBatchItem } from './types.js';
 import { MlDatasetModel, PublishDestinationsModel, PublishSubscriptionsModel } from '../../db/models/index.js';
 import type { MlDatasetRecord, PublisherRecord, PublishSubscriptionRecord, PublishSubscriptionRoute } from '../../db/models/index.js';

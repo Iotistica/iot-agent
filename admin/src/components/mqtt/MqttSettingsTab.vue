@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
 import { message } from 'ant-design-vue'
-import { SaveOutlined, CheckCircleOutlined, WifiOutlined, KeyOutlined } from '@ant-design/icons-vue'
+import { SaveOutlined, CheckCircleOutlined, WifiOutlined } from '@ant-design/icons-vue'
 import { client as apiClient } from '@/api/client'
 import { useAuth } from '@/composables/useAuth'
 
@@ -12,10 +12,6 @@ const saving = ref(false)
 const testing = ref(false)
 const testResult = ref<{ connected: boolean } | null>(null)
 const testError = ref<string | null>(null)
-
-const resetOpen = ref(false)
-const resetPassword = ref('')
-const resetting = ref(false)
 
 async function load() {
   try {
@@ -53,25 +49,6 @@ async function testConnection() {
     testError.value = e?.response?.data?.error ?? e?.message ?? 'Test failed'
   } finally {
     testing.value = false
-  }
-}
-
-function openResetPassword() {
-  resetPassword.value = ''
-  resetOpen.value = true
-}
-
-async function submitResetPassword() {
-  if (!resetPassword.value.trim() || resetPassword.value.length < 4) return
-  resetting.value = true
-  try {
-    await apiClient.post('/v1/mqtt/users/admin/reset-password', { password: resetPassword.value.trim() })
-    message.success('Admin broker password updated — MQTT adapter will reconnect')
-    resetOpen.value = false
-  } catch (e: any) {
-    message.error(e?.response?.data?.error ?? 'Failed to reset password')
-  } finally {
-    resetting.value = false
   }
 }
 
@@ -133,50 +110,6 @@ onMounted(load)
       </a-button>
     </div>
 
-    <a-card v-if="hasRole('admin')" size="small" class="settings-card" title="Broker Admin Account" style="margin-top: 20px">
-      <p style="color: var(--text-secondary); margin-bottom: 12px; font-size: 13px">
-        Reset the password for the MQTT broker admin account. The agent's MQTT adapter and broker monitor will automatically reconnect with the updated credentials.
-      </p>
-      <a-button @click="openResetPassword">
-        <template #icon><KeyOutlined /></template>
-        Reset Admin Password
-      </a-button>
-    </a-card>
-
-    <a-drawer
-      v-model:open="resetOpen"
-      title="Reset Broker Password"
-      placement="right"
-      :width="400"
-    >
-      <p style="color: var(--text-secondary); margin-bottom: 16px;">
-        Set a new password for the MQTT broker admin account. The agent's MQTT adapter will automatically reconnect with the updated credentials.
-      </p>
-      <a-form layout="vertical">
-        <a-form-item label="New Password" required>
-          <a-input-password
-            v-model:value="resetPassword"
-            placeholder="New password (min 4 characters)"
-            autocomplete="new-password"
-            @keydown.enter.prevent="submitResetPassword"
-          />
-        </a-form-item>
-      </a-form>
-      <template #footer>
-        <a-space style="justify-content: flex-end; width: 100%">
-          <a-button @click="resetOpen = false">Cancel</a-button>
-          <a-button
-            type="primary"
-            :loading="resetting"
-            :disabled="!resetPassword.trim() || resetPassword.length < 4"
-            @click="submitResetPassword"
-          >
-            <template #icon><KeyOutlined /></template>
-            Update Password
-          </a-button>
-        </a-space>
-      </template>
-    </a-drawer>
   </div>
 </template>
 
