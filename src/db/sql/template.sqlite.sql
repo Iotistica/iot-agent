@@ -561,17 +561,6 @@ CREATE TABLE IF NOT EXISTS custom_unit_aliases (
 	FOREIGN KEY (canonical_unit) REFERENCES unit_definitions(canonical_unit)
 );
 
-CREATE TABLE IF NOT EXISTS unit_conversion_rules (
-	id             INTEGER PRIMARY KEY AUTOINCREMENT,
-	source_unit    TEXT NOT NULL,
-	target_unit    TEXT NOT NULL,
-	source_system  TEXT,
-	created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-	UNIQUE (source_unit, source_system),
-	FOREIGN KEY (source_unit) REFERENCES unit_definitions(canonical_unit),
-	FOREIGN KEY (target_unit) REFERENCES unit_definitions(canonical_unit)
-);
-
 -- ═══════════════════════════════════════════════════════════════════════════════
 -- Assets, Maintenance & Energy
 -- ═══════════════════════════════════════════════════════════════════════════════
@@ -591,19 +580,6 @@ CREATE TABLE IF NOT EXISTS assets (
 	location          TEXT,
 	created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
 	updated_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-);
-
-CREATE TABLE IF NOT EXISTS asset_point_bindings (
-	id INTEGER PRIMARY KEY AUTOINCREMENT,
-	asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
-	point_uuid TEXT NOT NULL UNIQUE,
-	endpoint_uuid TEXT NOT NULL,
-	device_uuid TEXT,
-	metric TEXT NOT NULL,
-	provisional_point_id TEXT,
-	created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-	FOREIGN KEY (point_uuid, endpoint_uuid)
-		REFERENCES point_identity (point_uuid, endpoint_uuid) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS maintenance_rules (
@@ -1000,7 +976,6 @@ CREATE INDEX IF NOT EXISTS idx_custom_unit_aliases_alias ON custom_unit_aliases 
 
 -- assets & maintenance/energy
 CREATE INDEX IF NOT EXISTS idx_assets_criticality ON assets (criticality);
-CREATE INDEX IF NOT EXISTS idx_asset_point_bindings_asset_id ON asset_point_bindings (asset_id);
 CREATE INDEX IF NOT EXISTS idx_maintenance_rules_asset_id ON maintenance_rules (asset_id);
 CREATE INDEX IF NOT EXISTS idx_maintenance_rules_enabled ON maintenance_rules (enabled);
 CREATE INDEX IF NOT EXISTS idx_maintenance_rec_status ON maintenance_recommendations (status);
