@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/adapters",
+    "crates/ingestion",
+    "crates/processing",
+    "crates/publishing",
+    "crates/storage",
+    "crates/metrics",
+    "crates/engine",
+    "crates/node-bridge",
+    "crates/ingestion/ipc/core",
+    "crates/ingestion/ipc",
+    "crates/adapters/opcua",
+    "crates/publishing/formatter",
+    "crates/node-bridge/legacy-publish",
+    "crates/publishing/destinations/mqtt",
+    "crates/processing/anomaly",
+]
+default-members = ["crates/engine"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+iotistica-runtime-core = { path = "crates/core" }
+iotistica-runtime-adapters = { path = "crates/adapters" }
+iotistica-runtime-ingestion = { path = "crates/ingestion" }
+iotistica-runtime-processing = { path = "crates/processing" }
+iotistica-runtime-publishing = { path = "crates/publishing" }
+iotistica-runtime-storage = { path = "crates/storage" }
+iotistica-runtime-metrics = { path = "crates/metrics" }
+iotistica-runtime-engine = { path = "crates/engine" }
+
+[profile.release]
+lto = true
+strip = true

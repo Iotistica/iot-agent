@@ -1,0 +1,8 @@
+[package]
+name = "iotistica-runtime-ingestion"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+iotistica-runtime-core.workspace = true
