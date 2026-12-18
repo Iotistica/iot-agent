@@ -1,2 +1,3 @@
-//! Existing implementation: ../../ipc (ipc and ipc-core crates).
-//! Structural migration only. Native runtime integration is pending.
+pub mod framing;
+pub mod consumer;
+pub mod channel_sink;

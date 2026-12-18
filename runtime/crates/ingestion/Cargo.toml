@@ -6,3 +6,4 @@ publish.workspace = true
 
 [dependencies]
 iotistica-runtime-core.workspace = true
+crossbeam-channel = "0.5"
