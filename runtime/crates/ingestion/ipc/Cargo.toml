@@ -10,6 +10,8 @@ crate-type = ["cdylib"]
 napi = { version = "2", default-features = false, features = ["napi4", "tokio_rt"] }
 napi-derive = "2"
 ipc-core = { path = "core" }
+iotistica-runtime-core.workspace = true
+iotistica-runtime-ingestion.workspace = true
 crossbeam-channel = "0.5"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 serde = { version = "1", features = ["derive"] }

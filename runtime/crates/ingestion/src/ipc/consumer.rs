@@ -784,4 +784,431 @@ mod tests {
         }
         assert_eq!(total, 3, "all 3 frames should be flushed on shutdown");
     }
+
+    fn start_mock_server_multi(
+        ack_msg: &str,
+        frames: Vec<String>,
+        accept_count: usize,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ack = ack_msg.to_string();
+
+        let handle = std::thread::spawn(move || {
+            for _ in 0..accept_count {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut sub_buf = Vec::new();
+                    let mut byte = [0u8; 1];
+                    loop {
+                        use std::io::Read;
+                        match stream.read(&mut byte) {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {
+                                sub_buf.push(byte[0]);
+                                if byte[0] == b'\n' { break; }
+                            }
+                        }
+                    }
+
+                    use std::io::Write;
+                    stream.write_all(ack.as_bytes()).ok();
+
+                    for frame in &frames {
+                        stream.write_all(frame.as_bytes()).ok();
+                        stream.write_all(b"\n").ok();
+                    }
+
+                    std::thread::sleep(Duration::from_millis(200));
+                    stream.shutdown(Shutdown::Both).ok();
+                }
+            }
+        });
+
+        (addr, handle)
+    }
+
+    fn drain_batches(sink: &ChannelBatchSink, timeout_ms: u64, expected: u32) -> u32 {
+        let mut total = 0u32;
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        while Instant::now() < deadline {
+            match sink.receiver().recv_timeout(Duration::from_millis(50)) {
+                Ok(batch) => {
+                    total += batch.message_count;
+                    if total >= expected { break; }
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(_) => break,
+            }
+        }
+        total
+    }
+
+    fn drain_states(state_rx: &crossbeam_channel::Receiver<ConsumerState>) -> Vec<ConsumerState> {
+        let mut states = Vec::new();
+        while let Ok(s) = state_rx.try_recv() {
+            states.push(s);
+        }
+        states
+    }
+
+    #[test]
+    fn lifecycle_repeated_start_stop() {
+        let frames: Vec<String> = (0..2)
+            .map(|i| format!("{{\"cycle\":{i}}}"))
+            .collect();
+
+        let (addr, server_handle) = start_mock_server_multi("{\"ok\":true}\n", frames, 3);
+
+        for cycle in 0..3 {
+            let sink = Arc::new(ChannelBatchSink::new(100, 0));
+            let (control_tx, _control_rx) = crossbeam_channel::bounded(10);
+            let (state_tx, state_rx) = crossbeam_channel::bounded(32);
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let shed = Arc::new(AtomicU64::new(0));
+
+            let config = ConsumerConfig {
+                endpoint_name: format!("cycle-{cycle}"),
+                socket_addr: addr.to_string(),
+                delimiter: "\n".into(),
+                protocol: "test".into(),
+                buffer_time_ms: 0,
+                buffer_size: 0,
+                max_messages_per_flush: 100,
+                max_batch_bytes: 0,
+                max_backlog: 0,
+                buffer_capacity: Some(1_048_576),
+            };
+
+            let sink_clone = Arc::clone(&sink);
+            let shutdown_clone = Arc::clone(&shutdown);
+            let consumer_handle = std::thread::spawn(move || {
+                run_consumer(
+                    &config,
+                    sink_clone.as_ref(),
+                    &control_tx,
+                    &state_tx,
+                    &shutdown_clone,
+                    shed,
+                );
+            });
+
+            let total = drain_batches(&sink, 5000, 2);
+            shutdown.store(true, Ordering::Release);
+            consumer_handle.join().unwrap();
+
+            assert_eq!(total, 2, "cycle {cycle}: expected 2 messages");
+
+            let states = drain_states(&state_rx);
+            assert!(
+                states.contains(&ConsumerState::Connected),
+                "cycle {cycle}: should have seen Connected"
+            );
+        }
+
+        server_handle.join().unwrap();
+    }
+
+    #[test]
+    fn lifecycle_state_transition_ordering() {
+        let frames = vec!["{\"x\":1}".to_string()];
+        let (addr, server_handle) = start_mock_server("{\"ok\":true}\n", frames);
+
+        let sink = Arc::new(ChannelBatchSink::new(100, 0));
+        let (control_tx, _control_rx) = crossbeam_channel::bounded(10);
+        let (state_tx, state_rx) = crossbeam_channel::bounded(32);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shed = Arc::new(AtomicU64::new(0));
+
+        let config = ConsumerConfig {
+            endpoint_name: "order-test".into(),
+            socket_addr: addr.to_string(),
+            delimiter: "\n".into(),
+            protocol: "test".into(),
+            buffer_time_ms: 0,
+            buffer_size: 0,
+            max_messages_per_flush: 100,
+            max_batch_bytes: 0,
+            max_backlog: 0,
+            buffer_capacity: Some(1_048_576),
+        };
+
+        let sink_clone = Arc::clone(&sink);
+        let shutdown_clone = Arc::clone(&shutdown);
+        let consumer_handle = std::thread::spawn(move || {
+            run_consumer(
+                &config,
+                sink_clone.as_ref(),
+                &control_tx,
+                &state_tx,
+                &shutdown_clone,
+                shed,
+            );
+        });
+
+        drain_batches(&sink, 5000, 1);
+        std::thread::sleep(Duration::from_millis(500));
+        shutdown.store(true, Ordering::Release);
+        consumer_handle.join().unwrap();
+        server_handle.join().unwrap();
+
+        let states = drain_states(&state_rx);
+        assert!(!states.is_empty(), "should have state transitions");
+
+        let first = states[0];
+        assert_eq!(first, ConsumerState::Connecting, "first state should be Connecting");
+
+        let connected_idx = states.iter().position(|s| *s == ConsumerState::Connected);
+        assert!(connected_idx.is_some(), "should see Connected");
+
+        let disconnected_idx = states.iter().rposition(|s| *s == ConsumerState::Disconnected);
+        assert!(disconnected_idx.is_some(), "should end with Disconnected");
+
+        assert!(
+            connected_idx.unwrap() < disconnected_idx.unwrap(),
+            "Connected should come before final Disconnected"
+        );
+    }
+
+    #[test]
+    fn lifecycle_channel_closure_after_shutdown() {
+        let frames = vec!["{\"z\":1}".to_string()];
+        let (addr, server_handle) = start_mock_server("{\"ok\":true}\n", frames);
+
+        let sink = Arc::new(ChannelBatchSink::new(100, 0));
+        let (control_tx, control_rx) = crossbeam_channel::bounded(10);
+        let (state_tx, state_rx) = crossbeam_channel::bounded(32);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shed = Arc::new(AtomicU64::new(0));
+
+        let config = ConsumerConfig {
+            endpoint_name: "closure-test".into(),
+            socket_addr: addr.to_string(),
+            delimiter: "\n".into(),
+            protocol: "test".into(),
+            buffer_time_ms: 0,
+            buffer_size: 0,
+            max_messages_per_flush: 100,
+            max_batch_bytes: 0,
+            max_backlog: 0,
+            buffer_capacity: Some(1_048_576),
+        };
+
+        let sink_clone = Arc::clone(&sink);
+        let shutdown_clone = Arc::clone(&shutdown);
+        let consumer_handle = std::thread::spawn(move || {
+            run_consumer(
+                &config,
+                sink_clone.as_ref(),
+                &control_tx,
+                &state_tx,
+                &shutdown_clone,
+                shed,
+            );
+        });
+
+        drain_batches(&sink, 5000, 1);
+        shutdown.store(true, Ordering::Release);
+        consumer_handle.join().unwrap();
+        server_handle.join().unwrap();
+
+        // After join, the senders are dropped — receivers should eventually get Disconnected
+        // Drain any remaining items first
+        while control_rx.try_recv().is_ok() {}
+        while state_rx.try_recv().is_ok() {}
+
+        // The channels should now be disconnected since the senders were dropped
+        // with the consumer thread
+        assert!(
+            control_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "control channel should be empty/disconnected after shutdown"
+        );
+        assert!(
+            state_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "state channel should be empty/disconnected after shutdown"
+        );
+    }
+
+    #[test]
+    fn lifecycle_sink_queue_bounds_enforced() {
+        let frames: Vec<String> = (0..20)
+            .map(|i| format!("{{\"q\":{i}}}"))
+            .collect();
+
+        let (addr, server_handle) = start_mock_server("{\"ok\":true}\n", frames);
+
+        // Tiny sink: capacity 2 batches
+        let sink = Arc::new(ChannelBatchSink::new(2, 0));
+        let (control_tx, _control_rx) = crossbeam_channel::bounded(10);
+        let (state_tx, _state_rx) = crossbeam_channel::bounded(32);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shed = Arc::new(AtomicU64::new(0));
+
+        let config = ConsumerConfig {
+            endpoint_name: "bounds-test".into(),
+            socket_addr: addr.to_string(),
+            delimiter: "\n".into(),
+            protocol: "test".into(),
+            buffer_time_ms: 0,
+            buffer_size: 0,
+            max_messages_per_flush: 100,
+            max_batch_bytes: 0,
+            max_backlog: 0,
+            buffer_capacity: Some(1_048_576),
+        };
+
+        let sink_clone = Arc::clone(&sink);
+        let shutdown_clone = Arc::clone(&shutdown);
+        let consumer_handle = std::thread::spawn(move || {
+            run_consumer(
+                &config,
+                sink_clone.as_ref(),
+                &control_tx,
+                &state_tx,
+                &shutdown_clone,
+                shed,
+            );
+        });
+
+        std::thread::sleep(Duration::from_millis(1000));
+        shutdown.store(true, Ordering::Release);
+        consumer_handle.join().unwrap();
+        server_handle.join().unwrap();
+
+        // Queue was bounded to 2 — should never exceed capacity
+        let depth = sink.queue_depth();
+        assert!(
+            depth.batch_count <= 2,
+            "queue should respect bound: got {} batches",
+            depth.batch_count
+        );
+
+        let stats = sink.stats();
+        // We delivered 20 frames with buffer_size=0 (flush every frame),
+        // so many accept() calls would have hit Full
+        assert!(
+            stats.accepted > 0,
+            "should have accepted at least some batches"
+        );
+    }
+
+    #[test]
+    fn batch_payload_field_mapping() {
+        let batch = IngestionBatch::new(
+            b"[{\"a\":1},{\"b\":2}]".to_vec(),
+            "ep1".into(),
+            "opcua".into(),
+            2,
+            42,
+        );
+        assert_eq!(batch.payload, b"[{\"a\":1},{\"b\":2}]");
+        assert_eq!(batch.message_count, 2);
+        assert_eq!(batch.byte_count, 42);
+        assert_eq!(batch.source_endpoint, "ep1");
+        assert_eq!(batch.protocol, "opcua");
+    }
+
+    #[test]
+    fn consumer_state_string_mapping() {
+        assert_eq!(ConsumerState::Disconnected.as_str(), "disconnected");
+        assert_eq!(ConsumerState::Connecting.as_str(), "connecting");
+        assert_eq!(ConsumerState::Connected.as_str(), "connected");
+        assert_eq!(ConsumerState::Reconnecting.as_str(), "reconnecting");
+    }
+
+    // ── Unix socket integration test ───────────────────────────────────────
+
+    #[cfg(unix)]
+    mod unix_tests {
+        use super::*;
+        use std::os::unix::net::UnixListener;
+
+        #[test]
+        fn integration_unix_socket_round_trip() {
+            let dir = std::env::temp_dir();
+            let sock_path = dir.join(format!("ipc-test-{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&sock_path);
+
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            let addr = sock_path.to_str().unwrap().to_string();
+
+            let frames: Vec<String> = (0..3)
+                .map(|i| format!("{{\"unix\":{i}}}"))
+                .collect();
+
+            let handle = {
+                let frames = frames.clone();
+                std::thread::spawn(move || {
+                    if let Ok((mut stream, _)) = listener.accept() {
+                        use std::io::{Read, Write};
+                        let mut sub_buf = Vec::new();
+                        let mut byte = [0u8; 1];
+                        loop {
+                            stream.read(&mut byte).unwrap();
+                            sub_buf.push(byte[0]);
+                            if byte[0] == b'\n' { break; }
+                        }
+                        stream.write_all(b"{\"ok\":true}\n").unwrap();
+                        for frame in &frames {
+                            stream.write_all(frame.as_bytes()).unwrap();
+                            stream.write_all(b"\n").unwrap();
+                        }
+                        std::thread::sleep(Duration::from_millis(200));
+                        stream.shutdown(Shutdown::Both).ok();
+                    }
+                })
+            };
+
+            let sink = Arc::new(ChannelBatchSink::new(100, 0));
+            let (control_tx, _control_rx) = crossbeam_channel::bounded(10);
+            let (state_tx, _state_rx) = crossbeam_channel::bounded(10);
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let shed = Arc::new(AtomicU64::new(0));
+
+            let config = ConsumerConfig {
+                endpoint_name: "unix-test".into(),
+                socket_addr: addr,
+                delimiter: "\n".into(),
+                protocol: "test".into(),
+                buffer_time_ms: 0,
+                buffer_size: 0,
+                max_messages_per_flush: 100,
+                max_batch_bytes: 0,
+                max_backlog: 0,
+                buffer_capacity: Some(1_048_576),
+            };
+
+            let sink_clone = Arc::clone(&sink);
+            let shutdown_clone = Arc::clone(&shutdown);
+            let consumer_handle = std::thread::spawn(move || {
+                run_consumer(
+                    &config,
+                    sink_clone.as_ref(),
+                    &control_tx,
+                    &state_tx,
+                    &shutdown_clone,
+                    shed,
+                );
+            });
+
+            let mut total = 0u32;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                match sink.receiver().recv_timeout(Duration::from_millis(100)) {
+                    Ok(batch) => {
+                        total += batch.message_count;
+                        if total >= 3 { break; }
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                    Err(_) => break,
+                }
+            }
+
+            shutdown.store(true, Ordering::Release);
+            consumer_handle.join().unwrap();
+            handle.join().unwrap();
+            let _ = std::fs::remove_file(&sock_path);
+
+            assert_eq!(total, 3);
+        }
+    }
 }
