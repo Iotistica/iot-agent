@@ -1,7 +1,4 @@
-// Temporary compatibility modules: compiled into the original publish addon.
-#[path = "../../../metrics/src/activity/native.rs"]
 mod activity;
-#[path = "../../../storage/src/buffer/native.rs"]
 mod buffer;
 mod formatter;
 

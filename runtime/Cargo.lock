@@ -427,6 +427,82 @@ dependencies = [
 ]
 
 [[package]]
+name = "iotistica-runtime-adapters"
+version = "0.1.0"
+dependencies = [
+ "iotistica-runtime-core",
+]
+
+[[package]]
+name = "iotistica-runtime-core"
+version = "0.1.0"
+
+[[package]]
+name = "iotistica-runtime-engine"
+version = "0.1.0"
+dependencies = [
+ "iotistica-runtime-adapters",
+ "iotistica-runtime-core",
+ "iotistica-runtime-ingestion",
+ "iotistica-runtime-metrics",
+ "iotistica-runtime-processing",
+ "iotistica-runtime-publishing",
+ "iotistica-runtime-storage",
+]
+
+[[package]]
+name = "iotistica-runtime-ingestion"
+version = "0.1.0"
+dependencies = [
+ "iotistica-runtime-core",
+]
+
+[[package]]
+name = "iotistica-runtime-metrics"
+version = "0.1.0"
+dependencies = [
+ "iotistica-runtime-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "iotistica-runtime-node-bridge"
+version = "0.1.0"
+dependencies = [
+ "iotistica-runtime-engine",
+ "napi",
+ "napi-build",
+ "napi-derive",
+]
+
+[[package]]
+name = "iotistica-runtime-processing"
+version = "0.1.0"
+dependencies = [
+ "iotistica-runtime-core",
+]
+
+[[package]]
+name = "iotistica-runtime-publishing"
+version = "0.1.0"
+dependencies = [
+ "iotistica-runtime-core",
+ "iotistica-runtime-metrics",
+ "iotistica-runtime-storage",
+]
+
+[[package]]
+name = "iotistica-runtime-storage"
+version = "0.1.0"
+dependencies = [
+ "iotistica-runtime-core",
+ "rusqlite",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ipc"
 version = "0.1.0"
 dependencies = [
@@ -782,12 +858,13 @@ dependencies = [
 name = "publish"
 version = "0.1.0"
 dependencies = [
+ "iotistica-runtime-metrics",
+ "iotistica-runtime-storage",
  "libc",
  "napi",
  "napi-build",
  "napi-derive",
  "publish-core",
- "rusqlite",
  "serde",
  "serde_json",
  "tokio",
@@ -1617,75 +1694,4 @@ checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
 dependencies = [
  "cc",
  "pkg-config",
-]
-
-[[package]]
-name = "iotistica-runtime-core"
-version = "0.1.0"
-
-[[package]]
-name = "iotistica-runtime-adapters"
-version = "0.1.0"
-dependencies = [
- "iotistica-runtime-core",
-]
-
-[[package]]
-name = "iotistica-runtime-ingestion"
-version = "0.1.0"
-dependencies = [
- "iotistica-runtime-core",
-]
-
-[[package]]
-name = "iotistica-runtime-processing"
-version = "0.1.0"
-dependencies = [
- "iotistica-runtime-core",
-]
-
-[[package]]
-name = "iotistica-runtime-publishing"
-version = "0.1.0"
-dependencies = [
- "iotistica-runtime-core",
- "iotistica-runtime-metrics",
- "iotistica-runtime-storage",
-]
-
-[[package]]
-name = "iotistica-runtime-storage"
-version = "0.1.0"
-dependencies = [
- "iotistica-runtime-core",
-]
-
-[[package]]
-name = "iotistica-runtime-metrics"
-version = "0.1.0"
-dependencies = [
- "iotistica-runtime-core",
-]
-
-[[package]]
-name = "iotistica-runtime-engine"
-version = "0.1.0"
-dependencies = [
- "iotistica-runtime-adapters",
- "iotistica-runtime-core",
- "iotistica-runtime-ingestion",
- "iotistica-runtime-metrics",
- "iotistica-runtime-processing",
- "iotistica-runtime-publishing",
- "iotistica-runtime-storage",
-]
-
-[[package]]
-name = "iotistica-runtime-node-bridge"
-version = "0.1.0"
-dependencies = [
- "iotistica-runtime-engine",
- "napi",
- "napi-build",
- "napi-derive",
 ]
