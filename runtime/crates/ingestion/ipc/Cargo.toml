@@ -14,12 +14,6 @@ iotistica-runtime-core.workspace = true
 iotistica-runtime-ingestion.workspace = true
 crossbeam-channel = "0.5"
 tokio = { version = "1", features = ["rt-multi-thread"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
 
 [build-dependencies]
 napi-build = "2"

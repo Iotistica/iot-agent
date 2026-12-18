@@ -436,6 +436,10 @@ dependencies = [
 [[package]]
 name = "iotistica-runtime-core"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "iotistica-runtime-engine"
@@ -454,7 +458,12 @@ dependencies = [
 name = "iotistica-runtime-ingestion"
 version = "0.1.0"
 dependencies = [
+ "crossbeam-channel",
  "iotistica-runtime-core",
+ "ipc-core",
+ "libc",
+ "rusqlite",
+ "serde_json",
 ]
 
 [[package]]
@@ -507,14 +516,12 @@ name = "ipc"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
+ "iotistica-runtime-core",
+ "iotistica-runtime-ingestion",
  "ipc-core",
- "libc",
  "napi",
  "napi-build",
  "napi-derive",
- "rusqlite",
- "serde",
- "serde_json",
  "tokio",
 ]
 
