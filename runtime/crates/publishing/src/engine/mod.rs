@@ -1,10 +1,13 @@
-//! Destination-agnostic delivery contracts.
+//! Destination-agnostic delivery contracts, registry and workers.
 //!
 //! The [`Destination`] trait defines the transport boundary every publish
-//! target implements. The engine (future Phase 4D) routes pre-formatted
-//! payloads through [`DeliveryItem`]s and collects per-item
-//! [`DeliveryOutcome`]s without knowing anything about the underlying
-//! protocol.
+//! target implements. The [`registry::DestinationRegistry`] manages
+//! independently registered destination instances, each driven by an
+//! async worker with bounded queues and delivery statistics.
+
+pub mod registry;
+pub mod stats;
+pub mod worker;
 
 use std::collections::HashMap;
 use std::fmt;

@@ -4,6 +4,9 @@
 //! mock non-MQTT destination that simulates partial batch failures.
 
 use crate::engine::*;
+use crate::engine::registry::*;
+use crate::engine::stats::*;
+use crate::engine::worker::*;
 use crate::destinations::noop::NoopDestination;
 use crate::routing::*;
 use crate::routing::batch_router::{BatchRouter, CompiledBinding};
@@ -17,7 +20,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn block_on<F: Future>(f: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
@@ -1305,4 +1308,1071 @@ fn benchmark_120k_routing() {
     assert_eq!(final_result.subscriptions[7].readings_after_filter, 600);
     // Sub 7 (throttle): all pass (intervals between calls exceed 5s throttle)
     assert_eq!(final_result.subscriptions[6].readings_after_throttle, total_readings as u32);
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Phase 4C: Destination Registry and Independent Workers
+// ═══════════════════════════════════════════════════════════════════════
+
+// ── Mock destinations for Phase 4C testing ─────────────────────────────
+
+struct SlowDestination {
+    name: String,
+    delay: Duration,
+    connected: AtomicBool,
+}
+
+impl SlowDestination {
+    fn new(name: &str, delay: Duration) -> Self {
+        Self {
+            name: name.to_string(),
+            delay,
+            connected: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Destination for SlowDestination {
+    fn name(&self) -> &str { &self.name }
+    fn destination_type(&self) -> &str { "slow" }
+    fn connection_state(&self) -> ConnectionState {
+        if self.connected.load(Ordering::Acquire) {
+            ConnectionState::Connected
+        } else {
+            ConnectionState::Disconnected
+        }
+    }
+    fn deliver<'a>(
+        &'a self,
+        items: &'a [DeliveryItem],
+    ) -> Pin<Box<dyn Future<Output = Vec<DeliveryOutcome>> + Send + 'a>> {
+        Box::pin(async move {
+            tokio::time::sleep(self.delay).await;
+            items
+                .iter()
+                .map(|i| DeliveryOutcome::Confirmed { bytes: i.payload.len() as u64 })
+                .collect()
+        })
+    }
+    fn connect(&self) -> Pin<Box<dyn Future<Output = Result<(), DestinationError>> + Send + '_>> {
+        Box::pin(async move {
+            self.connected.store(true, Ordering::Release);
+            Ok(())
+        })
+    }
+    fn disconnect(&self) -> Pin<Box<dyn Future<Output = Result<(), DestinationError>> + Send + '_>> {
+        Box::pin(async move {
+            self.connected.store(false, Ordering::Release);
+            Ok(())
+        })
+    }
+}
+
+struct FailingDestination {
+    name: String,
+    fail_count: AtomicU32,
+    max_failures: u32,
+    connected: AtomicBool,
+}
+
+impl FailingDestination {
+    fn new(name: &str, max_failures: u32) -> Self {
+        Self {
+            name: name.to_string(),
+            fail_count: AtomicU32::new(0),
+            max_failures,
+            connected: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Destination for FailingDestination {
+    fn name(&self) -> &str { &self.name }
+    fn destination_type(&self) -> &str { "failing" }
+    fn connection_state(&self) -> ConnectionState {
+        if self.connected.load(Ordering::Acquire) {
+            ConnectionState::Connected
+        } else {
+            ConnectionState::Disconnected
+        }
+    }
+    fn deliver<'a>(
+        &'a self,
+        items: &'a [DeliveryItem],
+    ) -> Pin<Box<dyn Future<Output = Vec<DeliveryOutcome>> + Send + 'a>> {
+        Box::pin(async move {
+            let n = self.fail_count.fetch_add(1, Ordering::AcqRel);
+            if n < self.max_failures {
+                items
+                    .iter()
+                    .map(|_| DeliveryOutcome::RetryableFailure {
+                        reason: "simulated failure".into(),
+                    })
+                    .collect()
+            } else {
+                items
+                    .iter()
+                    .map(|i| DeliveryOutcome::Confirmed { bytes: i.payload.len() as u64 })
+                    .collect()
+            }
+        })
+    }
+    fn connect(&self) -> Pin<Box<dyn Future<Output = Result<(), DestinationError>> + Send + '_>> {
+        Box::pin(async move {
+            self.connected.store(true, Ordering::Release);
+            Ok(())
+        })
+    }
+    fn disconnect(&self) -> Pin<Box<dyn Future<Output = Result<(), DestinationError>> + Send + '_>> {
+        Box::pin(async move {
+            self.connected.store(false, Ordering::Release);
+            Ok(())
+        })
+    }
+}
+
+struct DisconnectingDestination {
+    name: String,
+    connect_attempts: AtomicU32,
+    fail_until: u32,
+    connected: AtomicBool,
+}
+
+impl DisconnectingDestination {
+    fn new(name: &str, fail_until: u32) -> Self {
+        Self {
+            name: name.to_string(),
+            connect_attempts: AtomicU32::new(0),
+            fail_until,
+            connected: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Destination for DisconnectingDestination {
+    fn name(&self) -> &str { &self.name }
+    fn destination_type(&self) -> &str { "disconnecting" }
+    fn connection_state(&self) -> ConnectionState {
+        if self.connected.load(Ordering::Acquire) {
+            ConnectionState::Connected
+        } else {
+            ConnectionState::Disconnected
+        }
+    }
+    fn deliver<'a>(
+        &'a self,
+        items: &'a [DeliveryItem],
+    ) -> Pin<Box<dyn Future<Output = Vec<DeliveryOutcome>> + Send + 'a>> {
+        Box::pin(async move {
+            items
+                .iter()
+                .map(|i| DeliveryOutcome::Confirmed { bytes: i.payload.len() as u64 })
+                .collect()
+        })
+    }
+    fn connect(&self) -> Pin<Box<dyn Future<Output = Result<(), DestinationError>> + Send + '_>> {
+        Box::pin(async move {
+            let n = self.connect_attempts.fetch_add(1, Ordering::AcqRel);
+            if n < self.fail_until {
+                Err(DestinationError::ConnectionFailed("simulated".into()))
+            } else {
+                self.connected.store(true, Ordering::Release);
+                Ok(())
+            }
+        })
+    }
+    fn disconnect(&self) -> Pin<Box<dyn Future<Output = Result<(), DestinationError>> + Send + '_>> {
+        Box::pin(async move {
+            self.connected.store(false, Ordering::Release);
+            Ok(())
+        })
+    }
+}
+
+struct CardinalityBugDestination {
+    name: String,
+    outcomes_to_return: usize,
+    connected: AtomicBool,
+}
+
+impl CardinalityBugDestination {
+    fn new(name: &str, outcomes_to_return: usize) -> Self {
+        Self {
+            name: name.to_string(),
+            outcomes_to_return,
+            connected: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Destination for CardinalityBugDestination {
+    fn name(&self) -> &str { &self.name }
+    fn destination_type(&self) -> &str { "cardinality-bug" }
+    fn connection_state(&self) -> ConnectionState {
+        if self.connected.load(Ordering::Acquire) {
+            ConnectionState::Connected
+        } else {
+            ConnectionState::Disconnected
+        }
+    }
+    fn deliver<'a>(
+        &'a self,
+        _items: &'a [DeliveryItem],
+    ) -> Pin<Box<dyn Future<Output = Vec<DeliveryOutcome>> + Send + 'a>> {
+        let n = self.outcomes_to_return;
+        Box::pin(async move {
+            (0..n)
+                .map(|_| DeliveryOutcome::Confirmed { bytes: 1 })
+                .collect()
+        })
+    }
+    fn connect(&self) -> Pin<Box<dyn Future<Output = Result<(), DestinationError>> + Send + '_>> {
+        Box::pin(async move {
+            self.connected.store(true, Ordering::Release);
+            Ok(())
+        })
+    }
+    fn disconnect(&self) -> Pin<Box<dyn Future<Output = Result<(), DestinationError>> + Send + '_>> {
+        Box::pin(async move { Ok(()) })
+    }
+}
+
+fn make_items(count: usize, payload_size: usize) -> Vec<DeliveryItem> {
+    (0..count)
+        .map(|i| DeliveryItem::new(format!("addr/{i}"), vec![0u8; payload_size], 1))
+        .collect()
+}
+
+// ── QueueBudget tests ──────────────────────────────────────────────────
+
+#[test]
+fn budget_reserve_and_release() {
+    let budget = QueueBudget::new(10, 1000);
+    assert!(budget.try_reserve(5, 500));
+    assert_eq!(budget.current_items(), 5);
+    assert_eq!(budget.current_bytes(), 500);
+    budget.release(3, 200);
+    assert_eq!(budget.current_items(), 2);
+    assert_eq!(budget.current_bytes(), 300);
+}
+
+#[test]
+fn budget_rejects_over_item_limit() {
+    let budget = QueueBudget::new(5, 10000);
+    assert!(budget.try_reserve(5, 100));
+    assert!(!budget.try_reserve(1, 1));
+    assert_eq!(budget.current_items(), 5);
+}
+
+#[test]
+fn budget_rejects_over_byte_limit() {
+    let budget = QueueBudget::new(1000, 100);
+    assert!(budget.try_reserve(1, 100));
+    assert!(!budget.try_reserve(1, 1));
+    assert_eq!(budget.current_items(), 1);
+    assert_eq!(budget.current_bytes(), 100);
+}
+
+#[test]
+fn budget_rollback_on_byte_failure() {
+    let budget = QueueBudget::new(100, 50);
+    assert!(budget.try_reserve(10, 40));
+    assert!(!budget.try_reserve(5, 20));
+    assert_eq!(budget.current_items(), 10);
+    assert_eq!(budget.current_bytes(), 40);
+}
+
+#[test]
+fn budget_reset_clears_all() {
+    let budget = QueueBudget::new(100, 1000);
+    budget.try_reserve(50, 500);
+    budget.reset();
+    assert_eq!(budget.current_items(), 0);
+    assert_eq!(budget.current_bytes(), 0);
+}
+
+// ── WorkerStats tests ──────────────────────────────────────────────────
+
+#[test]
+fn stats_record_all_outcome_variants() {
+    let stats = WorkerStats::new();
+    let budget = QueueBudget::new(100, 10000);
+
+    stats.record_outcome(&DeliveryOutcome::Accepted { bytes: 10 });
+    stats.record_outcome(&DeliveryOutcome::Confirmed { bytes: 20 });
+    stats.record_outcome(&DeliveryOutcome::Uncertain { bytes: 30 });
+    stats.record_outcome(&DeliveryOutcome::RetryableFailure {
+        reason: "timeout".into(),
+    });
+    stats.record_outcome(&DeliveryOutcome::PermanentFailure {
+        reason: "auth".into(),
+    });
+
+    let snap = stats.snapshot(1, "test", &budget, true);
+    assert_eq!(snap.accepted_count, 1);
+    assert_eq!(snap.confirmed_count, 1);
+    assert_eq!(snap.uncertain_count, 1);
+    assert_eq!(snap.retryable_failure_count, 1);
+    assert_eq!(snap.permanent_failure_count, 1);
+    assert_eq!(snap.accepted_bytes, 10);
+    assert_eq!(snap.confirmed_bytes, 20);
+    assert_eq!(snap.uncertain_bytes, 30);
+    assert_eq!(snap.total_success(), 3);
+    assert_eq!(snap.total_failure(), 2);
+    assert_eq!(snap.total_bytes(), 60);
+}
+
+#[test]
+fn stats_connection_state_roundtrip() {
+    let stats = WorkerStats::new();
+    assert_eq!(stats.connection_state(), ConnectionState::Disconnected);
+
+    stats.set_connection_state(ConnectionState::Connecting);
+    assert_eq!(stats.connection_state(), ConnectionState::Connecting);
+
+    stats.set_connection_state(ConnectionState::Connected);
+    assert_eq!(stats.connection_state(), ConnectionState::Connected);
+
+    stats.set_connection_state(ConnectionState::Disconnected);
+    assert_eq!(stats.connection_state(), ConnectionState::Disconnected);
+}
+
+// ── Registry tests ─────────────────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registry_register_and_enqueue() {
+    let mut reg = DestinationRegistry::new(RegistryConfig::default());
+    let mut rx = reg.take_result_receiver().unwrap();
+
+    reg.register(1, Box::new(NoopDestination::new("noop-1")), None, None, None)
+        .unwrap();
+
+    let items = make_items(3, 100);
+    let outcome = reg.enqueue(1, items);
+    assert!(outcome.is_accepted());
+
+    let report = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.destination_id, 1);
+    assert_eq!(report.results.len(), 3);
+    for r in &report.results {
+        assert!(r.outcome.is_success());
+    }
+
+    reg.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registry_register_duplicate_errors() {
+    let mut reg = DestinationRegistry::new(RegistryConfig::default());
+    reg.register(1, Box::new(NoopDestination::new("a")), None, None, None)
+        .unwrap();
+    let err = reg
+        .register(1, Box::new(NoopDestination::new("b")), None, None, None)
+        .unwrap_err();
+    assert!(matches!(err, RegistryError::AlreadyRegistered(1)));
+    reg.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registry_enqueue_to_unknown_returns_items() {
+    let reg = DestinationRegistry::new(RegistryConfig::default());
+    let items = make_items(2, 50);
+    match reg.enqueue(999, items) {
+        EnqueueOutcome::Rejected { items, reason } => {
+            assert_eq!(reason, RejectReason::NotFound);
+            assert_eq!(items.len(), 2);
+        }
+        _ => panic!("expected rejection"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registry_remove_returns_shutdown_handle() {
+    let mut reg = DestinationRegistry::new(RegistryConfig::default());
+    reg.register(1, Box::new(NoopDestination::new("noop")), None, None, None)
+        .unwrap();
+
+    let handle = reg.remove(1).unwrap();
+    let report = handle.complete(Duration::from_secs(5)).await;
+    assert!(report.clean_exit);
+    assert_eq!(report.destination_id, 1);
+    assert!(!reg.is_registered(1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registry_remove_unknown_errors() {
+    let mut reg = DestinationRegistry::new(RegistryConfig::default());
+    assert!(matches!(reg.remove(42), Err(RegistryError::NotFound(42))));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registry_snapshot_all_workers() {
+    let mut reg = DestinationRegistry::new(RegistryConfig::default());
+    reg.register(1, Box::new(NoopDestination::new("a")), None, None, None)
+        .unwrap();
+    reg.register(2, Box::new(NoopDestination::new("b")), None, None, None)
+        .unwrap();
+
+    let snapshots = reg.snapshot();
+    assert_eq!(snapshots.len(), 2);
+    reg.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registry_multiple_instances_same_type() {
+    let mut reg = DestinationRegistry::new(RegistryConfig::default());
+    let mut rx = reg.take_result_receiver().unwrap();
+
+    reg.register(1, Box::new(NoopDestination::new("noop-1")), None, None, None)
+        .unwrap();
+    reg.register(2, Box::new(NoopDestination::new("noop-2")), None, None, None)
+        .unwrap();
+
+    reg.enqueue(1, make_items(1, 10));
+    reg.enqueue(2, make_items(1, 10));
+
+    let r1 = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let r2 = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let ids: Vec<u32> = vec![r1.destination_id, r2.destination_id];
+    assert!(ids.contains(&1) && ids.contains(&2));
+
+    reg.shutdown(Duration::from_secs(1)).await;
+}
+
+// ── Worker delivery tests ──────────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_delivers_and_updates_stats() {
+    let mut reg = DestinationRegistry::new(RegistryConfig::default());
+    let mut rx = reg.take_result_receiver().unwrap();
+
+    reg.register(1, Box::new(NoopDestination::new("noop")), None, None, None)
+        .unwrap();
+
+    reg.enqueue(1, make_items(5, 200));
+
+    let report = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.results.len(), 5);
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let snap = reg.destination_snapshot(1).unwrap();
+    assert_eq!(snap.confirmed_count, 5);
+    assert_eq!(snap.confirmed_bytes, 1000);
+    assert_eq!(snap.deliveries_attempted, 1);
+    assert!(snap.worker_alive);
+
+    reg.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_queue_depth_tracks_pending() {
+    let mut reg = DestinationRegistry::new(RegistryConfig::default());
+    let slow = SlowDestination::new("slow", Duration::from_millis(500));
+    reg.register(1, Box::new(slow), None, None, None).unwrap();
+
+    reg.enqueue(1, make_items(3, 100));
+    reg.enqueue(1, make_items(2, 100));
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let snap = reg.destination_snapshot(1).unwrap();
+    assert!(snap.queue_depth > 0 || snap.confirmed_count > 0);
+
+    reg.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_queue_full_rejects_items() {
+    let mut reg = DestinationRegistry::new(RegistryConfig::default());
+    let slow = SlowDestination::new("slow", Duration::from_secs(10));
+    reg.register(1, Box::new(slow), None, Some(5), None).unwrap();
+
+    // Fill the queue
+    assert!(reg.enqueue(1, make_items(5, 10)).is_accepted());
+
+    // This should be rejected (queue full)
+    match reg.enqueue(1, make_items(1, 10)) {
+        EnqueueOutcome::Rejected { items, reason } => {
+            assert_eq!(reason, RejectReason::QueueFull);
+            assert_eq!(items.len(), 1);
+        }
+        _ => panic!("expected queue full rejection"),
+    }
+
+    reg.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_byte_limit_rejects_oversized_batch() {
+    let mut reg = DestinationRegistry::new(RegistryConfig::default());
+    let slow = SlowDestination::new("slow", Duration::from_secs(10));
+    reg.register(1, Box::new(slow), None, Some(1000), Some(100))
+        .unwrap();
+
+    // 5 items × 50 bytes = 250 bytes > 100 byte limit
+    match reg.enqueue(1, make_items(5, 50)) {
+        EnqueueOutcome::Rejected { items, reason } => {
+            assert_eq!(reason, RejectReason::QueueFull);
+            assert_eq!(items.len(), 5);
+        }
+        _ => panic!("expected byte limit rejection"),
+    }
+
+    reg.shutdown(Duration::from_secs(1)).await;
+}
+
+// ── Delivery outcome preservation ──────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failing_destination_outcomes_preserved() {
+    let mut reg = DestinationRegistry::new(RegistryConfig::default());
+    let mut rx = reg.take_result_receiver().unwrap();
+
+    let failing = FailingDestination::new("fail-then-ok", 2);
+    reg.register(1, Box::new(failing), None, None, None).unwrap();
+
+    // First delivery: failures
+    reg.enqueue(1, make_items(2, 10));
+    let r1 = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r1.results.iter().all(|r| matches!(
+        r.outcome,
+        DeliveryOutcome::RetryableFailure { .. }
+    )));
+
+    // Second delivery: still failures (fail_count < max_failures=2)
+    reg.enqueue(1, make_items(2, 10));
+    let r2 = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r2.results.iter().all(|r| matches!(
+        r.outcome,
+        DeliveryOutcome::RetryableFailure { .. }
+    )));
+
+    // Third delivery: success (fail_count >= max_failures)
+    reg.enqueue(1, make_items(2, 10));
+    let r3 = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r3.results.iter().all(|r| matches!(
+        r.outcome,
+        DeliveryOutcome::Confirmed { .. }
+    )));
+
+    let snap = reg.destination_snapshot(1).unwrap();
+    assert_eq!(snap.retryable_failure_count, 4);
+    assert_eq!(snap.confirmed_count, 2);
+
+    reg.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_items_returned_with_full_ownership() {
+    let mut reg = DestinationRegistry::new(RegistryConfig::default());
+    let slow = SlowDestination::new("slow", Duration::from_secs(10));
+    reg.register(1, Box::new(slow), None, Some(2), None).unwrap();
+
+    reg.enqueue(1, make_items(2, 100));
+
+    let rejected_items = make_items(3, 200);
+    let original_addrs: Vec<String> =
+        rejected_items.iter().map(|i| i.address.clone()).collect();
+
+    match reg.enqueue(1, rejected_items) {
+        EnqueueOutcome::Rejected { items, .. } => {
+            let returned_addrs: Vec<String> =
+                items.iter().map(|i| i.address.clone()).collect();
+            assert_eq!(original_addrs, returned_addrs);
+            assert_eq!(items[0].payload.len(), 200);
+        }
+        _ => panic!("expected rejection"),
+    }
+
+    reg.shutdown(Duration::from_secs(1)).await;
+}
+
+// ── Connection lifecycle ───────────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnecting_destination_reconnects() {
+    let mut reg = DestinationRegistry::new(RegistryConfig::default());
+    let mut rx = reg.take_result_receiver().unwrap();
+
+    let disc = DisconnectingDestination::new("disc", 2);
+    let config = WorkerConfig {
+        reconnect_delay: Duration::from_millis(10),
+        max_reconnect_delay: Duration::from_millis(50),
+        connect_timeout: Duration::from_secs(1),
+        delivery_timeout: Duration::from_secs(5),
+    };
+    reg.register(1, Box::new(disc), Some(config), None, None)
+        .unwrap();
+
+    // First two deliveries fail to connect
+    reg.enqueue(1, make_items(1, 10));
+    let r1 = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r1.results[0].outcome.is_success() == false);
+
+    reg.enqueue(1, make_items(1, 10));
+    let r2 = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!r2.results[0].outcome.is_success());
+
+    // Third should succeed (connect_attempts >= fail_until)
+    reg.enqueue(1, make_items(1, 10));
+    let r3 = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r3.results[0].outcome.is_success());
+
+    reg.shutdown(Duration::from_secs(1)).await;
+}
+
+// ── Cardinality validation ─────────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cardinality_fewer_outcomes_than_items() {
+    let mut reg = DestinationRegistry::new(RegistryConfig::default());
+    let mut rx = reg.take_result_receiver().unwrap();
+
+    let buggy = CardinalityBugDestination::new("too-few", 1);
+    reg.register(1, Box::new(buggy), None, None, None).unwrap();
+
+    reg.enqueue(1, make_items(3, 10));
+    let report = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(report.results.len(), 3);
+    assert!(matches!(report.results[0].outcome, DeliveryOutcome::Confirmed { .. }));
+    assert!(matches!(
+        report.results[1].outcome,
+        DeliveryOutcome::PermanentFailure { .. }
+    ));
+    assert!(matches!(
+        report.results[2].outcome,
+        DeliveryOutcome::PermanentFailure { .. }
+    ));
+
+    reg.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cardinality_more_outcomes_than_items() {
+    let mut reg = DestinationRegistry::new(RegistryConfig::default());
+    let mut rx = reg.take_result_receiver().unwrap();
+
+    let buggy = CardinalityBugDestination::new("too-many", 10);
+    reg.register(1, Box::new(buggy), None, None, None).unwrap();
+
+    reg.enqueue(1, make_items(2, 10));
+    let report = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(report.results.len(), 2);
+
+    reg.shutdown(Duration::from_secs(1)).await;
+}
+
+// ── Graceful shutdown ──────────────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_drains_pending_items() {
+    let mut reg = DestinationRegistry::new(RegistryConfig::default());
+    let mut rx = reg.take_result_receiver().unwrap();
+
+    reg.register(1, Box::new(NoopDestination::new("noop")), None, None, None)
+        .unwrap();
+
+    for _ in 0..5 {
+        reg.enqueue(1, make_items(2, 10));
+    }
+
+    let report = reg.shutdown(Duration::from_secs(5)).await;
+    assert!(!report.deadline_exceeded);
+    assert_eq!(report.destinations.len(), 1);
+    assert!(report.destinations[0].clean_exit);
+    assert_eq!(report.destinations[0].unresolved_items, 0);
+
+    // Drain result channel to verify all deliveries completed
+    let mut total_delivered = 0u32;
+    while let Ok(Some(r)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+        total_delivered += r.results.len() as u32;
+    }
+    assert_eq!(total_delivered, 10);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_hard_deadline_aborts_slow_workers() {
+    let mut reg = DestinationRegistry::new(RegistryConfig::default());
+
+    let slow = SlowDestination::new("very-slow", Duration::from_secs(60));
+    reg.register(1, Box::new(slow), None, None, None).unwrap();
+
+    reg.enqueue(1, make_items(1, 10));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let report = reg.shutdown(Duration::from_millis(200)).await;
+    assert!(report.deadline_exceeded || !report.destinations[0].clean_exit);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_rejects_new_enqueues() {
+    let mut reg = DestinationRegistry::new(RegistryConfig::default());
+    reg.register(1, Box::new(NoopDestination::new("noop")), None, None, None)
+        .unwrap();
+
+    reg.shutdown(Duration::from_secs(1)).await;
+
+    match reg.enqueue(1, make_items(1, 10)) {
+        EnqueueOutcome::Rejected { reason, .. } => {
+            assert_eq!(reason, RejectReason::ShuttingDown);
+        }
+        _ => panic!("expected rejection after shutdown"),
+    }
+}
+
+// ── Worker isolation ───────────────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_worker_does_not_block_fast_worker() {
+    let mut reg = DestinationRegistry::new(RegistryConfig::default());
+    let mut rx = reg.take_result_receiver().unwrap();
+
+    let slow = SlowDestination::new("slow", Duration::from_secs(5));
+    reg.register(1, Box::new(slow), None, None, None).unwrap();
+    reg.register(2, Box::new(NoopDestination::new("fast")), None, None, None)
+        .unwrap();
+
+    reg.enqueue(1, make_items(1, 10));
+    reg.enqueue(2, make_items(1, 10));
+
+    // Fast worker should deliver almost immediately
+    let start = Instant::now();
+    let mut fast_delivered = false;
+    for _ in 0..2 {
+        if let Ok(Some(r)) =
+            tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
+        {
+            if r.destination_id == 2 {
+                fast_delivered = true;
+                assert!(start.elapsed() < Duration::from_secs(1));
+                break;
+            }
+        }
+    }
+    assert!(fast_delivered, "fast worker should deliver before slow worker");
+
+    reg.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remove_one_destination_while_others_continue() {
+    let mut reg = DestinationRegistry::new(RegistryConfig::default());
+    let mut rx = reg.take_result_receiver().unwrap();
+
+    reg.register(1, Box::new(NoopDestination::new("a")), None, None, None)
+        .unwrap();
+    reg.register(2, Box::new(NoopDestination::new("b")), None, None, None)
+        .unwrap();
+
+    let handle = reg.remove(1).unwrap();
+    handle.complete(Duration::from_secs(1)).await;
+
+    // Destination 2 still works
+    reg.enqueue(2, make_items(1, 10));
+    let report = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.destination_id, 2);
+
+    // Destination 1 is gone
+    match reg.enqueue(1, make_items(1, 10)) {
+        EnqueueOutcome::Rejected { reason, .. } => {
+            assert_eq!(reason, RejectReason::NotFound);
+        }
+        _ => panic!("expected not found"),
+    }
+
+    reg.shutdown(Duration::from_secs(1)).await;
+}
+
+// ── Delivery result reporting ──────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delivery_reports_contain_original_items() {
+    let mut reg = DestinationRegistry::new(RegistryConfig::default());
+    let mut rx = reg.take_result_receiver().unwrap();
+
+    reg.register(1, Box::new(NoopDestination::new("noop")), None, None, None)
+        .unwrap();
+
+    let items = vec![
+        DeliveryItem::new("topic/a", vec![1, 2, 3], 10),
+        DeliveryItem::new("topic/b", vec![4, 5], 20),
+    ];
+    reg.enqueue(1, items);
+
+    let report = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(report.results[0].item.address, "topic/a");
+    assert_eq!(report.results[0].item.payload, vec![1, 2, 3]);
+    assert_eq!(report.results[0].item.reading_count, 10);
+    assert_eq!(report.results[1].item.address, "topic/b");
+
+    reg.shutdown(Duration::from_secs(1)).await;
+}
+
+// ── Concurrent saturation ──────────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_enqueue_respects_budget() {
+    let mut reg = DestinationRegistry::new(RegistryConfig::default());
+    let slow = SlowDestination::new("slow", Duration::from_secs(30));
+    reg.register(1, Box::new(slow), None, Some(10), None).unwrap();
+
+    let mut accepted = 0u32;
+    let mut rejected = 0u32;
+
+    for _ in 0..20 {
+        match reg.enqueue(1, make_items(1, 10)) {
+            EnqueueOutcome::Accepted { .. } => accepted += 1,
+            EnqueueOutcome::Rejected { .. } => rejected += 1,
+        }
+    }
+
+    assert_eq!(accepted, 10);
+    assert_eq!(rejected, 10);
+
+    reg.shutdown(Duration::from_secs(1)).await;
+}
+
+// ── Throughput benchmark ───────────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn benchmark_registry_throughput() {
+    let mut reg = DestinationRegistry::new(RegistryConfig {
+        result_channel_bound: 10000,
+        ..RegistryConfig::default()
+    });
+    let mut rx = reg.take_result_receiver().unwrap();
+
+    for i in 0..10u32 {
+        reg.register(i, Box::new(NoopDestination::new(format!("noop-{i}"))), None, None, None)
+            .unwrap();
+    }
+
+    let items_per_dest = 100u32;
+    let start = Instant::now();
+
+    for dest_id in 0..10u32 {
+        for _ in 0..items_per_dest {
+            reg.enqueue(dest_id, make_items(10, 100));
+        }
+    }
+
+    let total_items = 10 * items_per_dest * 10;
+    let mut received = 0u32;
+    while received < total_items {
+        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
+            Ok(Some(r)) => received += r.results.len() as u32,
+            _ => break,
+        }
+    }
+
+    let elapsed = start.elapsed();
+    eprintln!(
+        "\n=== Registry Throughput Benchmark ===\n\
+         Destinations: 10\n\
+         Total items: {total_items}\n\
+         Delivered: {received}\n\
+         Time: {:.1}ms\n\
+         Throughput: {:.0} items/sec",
+        elapsed.as_secs_f64() * 1000.0,
+        received as f64 / elapsed.as_secs_f64()
+    );
+
+    assert_eq!(received, total_items);
+
+    reg.shutdown(Duration::from_secs(5)).await;
+}
+
+// ── Worker panic recovery ──────────────────────────────────────────────
+
+struct PanicDestination {
+    name: String,
+    connected: AtomicBool,
+}
+
+impl PanicDestination {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            connected: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Destination for PanicDestination {
+    fn name(&self) -> &str { &self.name }
+    fn destination_type(&self) -> &str { "panic" }
+    fn connection_state(&self) -> ConnectionState {
+        if self.connected.load(Ordering::Acquire) {
+            ConnectionState::Connected
+        } else {
+            ConnectionState::Disconnected
+        }
+    }
+    fn deliver<'a>(
+        &'a self,
+        _items: &'a [DeliveryItem],
+    ) -> Pin<Box<dyn Future<Output = Vec<DeliveryOutcome>> + Send + 'a>> {
+        Box::pin(async move {
+            panic!("adapter panic in deliver");
+        })
+    }
+    fn connect(&self) -> Pin<Box<dyn Future<Output = Result<(), DestinationError>> + Send + '_>> {
+        Box::pin(async move {
+            self.connected.store(true, Ordering::Release);
+            Ok(())
+        })
+    }
+    fn disconnect(&self) -> Pin<Box<dyn Future<Output = Result<(), DestinationError>> + Send + '_>> {
+        Box::pin(async move { Ok(()) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_panic_detected_and_items_returned() {
+    let mut reg = DestinationRegistry::new(RegistryConfig::default());
+    reg.register(1, Box::new(PanicDestination::new("panic")), None, None, None)
+        .unwrap();
+
+    // Enqueue items — worker will panic processing them
+    reg.enqueue(1, make_items(3, 100));
+
+    // Wait for the worker to die
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Snapshot should show worker is dead
+    let snap = reg.destination_snapshot(1).unwrap();
+    assert!(!snap.worker_alive);
+
+    // Subsequent enqueue returns items with WorkerDead reason
+    match reg.enqueue(1, make_items(2, 50)) {
+        EnqueueOutcome::Rejected { items, reason } => {
+            assert_eq!(reason, RejectReason::WorkerDead);
+            assert_eq!(items.len(), 2);
+        }
+        _ => panic!("expected rejection for dead worker"),
+    }
+
+    reg.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_panic_cleans_up_budget_reservations() {
+    let mut reg = DestinationRegistry::new(RegistryConfig::default());
+    reg.register(1, Box::new(PanicDestination::new("panic")), None, Some(100), None)
+        .unwrap();
+
+    // Reserve budget for 5 items
+    assert!(reg.enqueue(1, make_items(5, 100)).is_accepted());
+
+    // Wait for panic
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Trigger detection: enqueue returns rejected and resets budget
+    let _ = reg.enqueue(1, make_items(1, 10));
+
+    // Budget should be reset (not leaking the original 5-item reservation)
+    let snap = reg.destination_snapshot(1).unwrap();
+    assert_eq!(snap.queue_depth, 0);
+    assert_eq!(snap.queue_bytes, 0);
+
+    reg.shutdown(Duration::from_secs(1)).await;
+}
+
+// ── Forced shutdown unresolved accounting ──────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forced_shutdown_reports_unresolved_items() {
+    let mut reg = DestinationRegistry::new(RegistryConfig::default());
+
+    let slow = SlowDestination::new("very-slow", Duration::from_secs(60));
+    reg.register(1, Box::new(slow), None, None, None).unwrap();
+
+    // Enqueue items — worker will be blocked in deliver
+    reg.enqueue(1, make_items(3, 100));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Enqueue more (will be in channel, not yet delivered)
+    reg.enqueue(1, make_items(2, 200));
+
+    // Force shutdown with very short deadline
+    let report = reg.shutdown(Duration::from_millis(100)).await;
+
+    assert_eq!(report.destinations.len(), 1);
+    let dest = &report.destinations[0];
+
+    // Worker was aborted — budget still holds reservations for unprocessed items
+    assert!(
+        dest.unresolved_items > 0 || !dest.clean_exit,
+        "forced shutdown should show unresolved items or unclean exit"
+    );
+    assert!(
+        report.deadline_exceeded || !dest.clean_exit,
+        "deadline should be exceeded or exit unclean"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forced_shutdown_aborts_worker_task() {
+    let mut reg = DestinationRegistry::new(RegistryConfig::default());
+
+    let slow = SlowDestination::new("blocker", Duration::from_secs(300));
+    reg.register(1, Box::new(slow), None, None, None).unwrap();
+    reg.enqueue(1, make_items(1, 10));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let start = Instant::now();
+    let _report = reg.shutdown(Duration::from_millis(200)).await;
+    let elapsed = start.elapsed();
+
+    // Shutdown should complete near the deadline, not wait for the 300s deliver
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "shutdown took {:?}, should be near deadline",
+        elapsed
+    );
 }
