@@ -1,7 +1,7 @@
 # Graph Report - iot-agent  (2026-12-19)
 
 ## Corpus Check
-- 950 files · ~832,806 words
+- 950 files · ~832,810 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 18 file(s) not represented in the graph (top: (none) 12, .tmp-shm 2, .tmp-wal 2)
 
@@ -11,7 +11,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `3a5ecbe7`
+- Built from commit: `64e5ace6`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -1929,7 +1929,7 @@ Nodes (34): EventSource, compactedReaders, explorerMetrics, ipcReaders, monitore
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `vue` connect `AppLayout.vue` to `AnomalyView.vue`, `ContainersView.vue`, `AssetsView.vue`, `SettingsView.vue`, `DeviceDrawer.vue`, `DataExplorer.vue`, `DestinationsView.vue`, `DiscoveryDrawer.vue`, `DriftRuleDrawer.vue`, `PointPickerModal.vue`, `EnergyTab.vue`, `SubscriptionDrawer.vue`, `UsersView.vue`, `MaintenanceTab.vue`, `AlertsView.vue`, `SourcesView.vue`, `CreateViewDrawer.vue`, `SubscriptionsView.vue`, `DashboardView.vue`, `MqttBrokerView.vue`, `data-explorer-point-key.ts`, `MarketplaceCatalog.vue`, `CaptureTab.vue`, `BackupsView.vue`, `PointsTable.vue`, `NetworkView.vue`, `OPCUABrowser.vue`, `MqttUsersTab.vue`, `SourceConnectionFields.vue`, `useSystemStats.ts`, `admin/package.json`, `containers.ts`, `MessageViewer.vue`, `DeviceDrawer.vue`, `api/mqtt.ts`, `DevicesPanel.vue`, `TerminalView.vue`, `PointDetailsDrawer.vue`, `TopicTree.vue`, `SchemaViewer.vue`?**
-  _High betweenness centrality (0.105) - this node is a cross-community bridge._
+  _High betweenness centrality (0.124) - this node is a cross-community bridge._
 - **Are the 4 inferred relationships involving `getDatabase()` (e.g. with `2. Verified implementation and baseline` and `4. Proposed internal catalog contract`) actually correct?**
   _`getDatabase()` has 4 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `Permanent`, `Retryable`, `Uncertain` to the rest of the system?**
@@ -1937,7 +1937,7 @@ _Questions this graph is uniquely positioned to answer:_
 - **Should `IPublishClient` be split into smaller, more focused modules?**
   _Cohesion score 0.07557354925775979 - nodes in this community are weakly interconnected._
 - **Why does `AgentLogger` connect `AgentLogger` to `QuarantineStore`, `IPublishClient`, `actions.ts`, `plugins/index.ts`, `BACnetDiscovery`, `core/index.ts`, `.warnSync`, `features.ts`, `plugins/index.ts`, `detectors.ts`, `.infoSync`, `CloudLogBackend`, `CloudMqttClient`, `anomaly/service.ts`, `Agent`, `licensing/service.ts`, `ContainerManager`, `container-manager.ts`, `capture.unit.spec.ts`, `DockerDriver`, `DevicePublish`, `containers/types.ts`, `getDatabase`, `memory.ts`, `OfflineQueue`, `AnomalyDetectionService`, `anomaly/types.ts`, `shared/types.ts`, `CloudSync`, `BaseOrchestratorDriver`, `FetchHttpClient`, `StateManager`, `commands/service.ts`, `BaseFeature`, `.discover`, `CaptureEngine`, `pipeline.service.ts`, `core/config.ts`, `jobs/types.ts`, `ConfigManager`, `BaseMqttClient`, `AgentFirewall`, `WireGuardManager`, `MessageBufferSync`, `anomaly/buffer.ts`, `app.ts`, `src/api/network.ts`, `capture.ts`, `jobs/monitor.ts`, `DiscoveredDevice`, `bacnet/discovery.ts`, `core/manager.ts`, `publish-destinations.model.ts`, `opcua/adapter.ts`, `CredentialManager`, `watchdog.ts`, `middleware/network.ts`, `fusion.ts`, `AzureIotClient`, `GcpIotClient`, `.setLogLevel`, `HealthArbiter`, `init.ts`?**
-  _High betweenness centrality (0.094) - this node is a cross-community bridge._
+  _High betweenness centrality (0.079) - this node is a cross-community bridge._
 - **Are the 4 inferred relationships involving `PublishManager` (e.g. with `Anomaly, persistence, publishing and views` and `Phase 2C-4: internal resolution`) actually correct?**
   _`PublishManager` has 4 INFERRED edges - model-reasoned connections that need verification._
 - **Should `actions.ts` be split into smaller, more focused modules?**
