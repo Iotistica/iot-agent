@@ -241,7 +241,7 @@ class ActivityMonitorBridge {
 
 	getPointStats(): PointStats {
 		const stats: PointStats = JSON.parse(this.native.getPointStats());
-		try { stats.subscriptions = PublishSubscriptionsModel.countEnabled(); } catch {}
+		try { stats.subscriptions = PublishSubscriptionsModel.countEnabled(); } catch { /* non-critical */ }
 		return stats;
 	}
 
