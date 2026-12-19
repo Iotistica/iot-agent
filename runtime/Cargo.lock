@@ -453,6 +453,7 @@ dependencies = [
  "iotistica-runtime-processing",
  "iotistica-runtime-publishing",
  "iotistica-runtime-storage",
+ "rumqttc",
  "serde_json",
  "tokio",
  "tokio-util",
@@ -501,6 +502,7 @@ name = "iotistica-runtime-publishing"
 version = "0.1.0"
 dependencies = [
  "publish-core",
+ "rumqttc",
  "serde_json",
  "tokio",
 ]

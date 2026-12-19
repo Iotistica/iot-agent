@@ -9,7 +9,7 @@ iotistica-runtime-core.workspace = true
 iotistica-runtime-adapters.workspace = true
 iotistica-runtime-ingestion.workspace = true
 iotistica-runtime-processing.workspace = true
-iotistica-runtime-publishing.workspace = true
+iotistica-runtime-publishing = { workspace = true, features = ["mqtt"] }
 iotistica-runtime-storage.workspace = true
 iotistica-runtime-metrics.workspace = true
 crossbeam-channel = "0.5"
@@ -19,3 +19,4 @@ tokio-util = { version = "0.7", features = ["rt"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
+rumqttc = { version = "0.24", features = ["use-rustls"] }

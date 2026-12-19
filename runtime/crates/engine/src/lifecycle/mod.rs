@@ -555,13 +555,12 @@ async fn run_report_collector(
                 }
                 DeliveryOutcome::Uncertain { .. } => {
                     accounting.items_uncertain.fetch_add(1, Ordering::Relaxed);
-                    if is_buffered {
-                        if let (Some(rid), Some(lease)) = (buffer_record_id, lease_id.as_ref()) {
-                            to_nack.push((rid, lease.clone(), "uncertain delivery".into(), 0));
-                        }
-                    } else if buffer.is_some() {
-                        to_buffer.push((dest_id, 0, result.item));
-                        continue;
+                    // Uncertain = fire-and-forget (e.g. MQTT QoS 0). The message
+                    // was already sent to the wire — buffering it would only
+                    // create duplicates on retry. Ack buffered retries for the
+                    // same reason: re-sending still yields Uncertain.
+                    if let (Some(rid), Some(lease)) = (buffer_record_id, lease_id.as_ref()) {
+                        to_ack.push((rid, lease.clone()));
                     }
                 }
                 DeliveryOutcome::RetryableFailure { reason } => {

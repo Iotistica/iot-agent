@@ -1010,7 +1010,7 @@ fn retryable_failures_buffered() {
 }
 
 #[test]
-fn uncertain_delivery_not_confirmed() {
+fn uncertain_delivery_not_confirmed_and_not_buffered() {
     let db_path = format!(
         "{}\\buffer_uncertain_test_{}.db",
         std::env::temp_dir().display(),
@@ -1036,18 +1036,16 @@ fn uncertain_delivery_not_confirmed() {
     let sink = orch.sink();
     sink.accept(make_batch("ep-1", 5)).unwrap();
 
+    // Wait for uncertain items to be reported
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let (_, acc) = orch.stats();
-        if acc.items_uncertain > 0 && acc.items_buffered > 0 {
+        if acc.items_uncertain > 0 {
             break;
         }
         if Instant::now() > deadline {
             let (_, acc) = orch.stats();
-            panic!(
-                "timeout: uncertain={}, buffered={}",
-                acc.items_uncertain, acc.items_buffered
-            );
+            panic!("timeout: uncertain={}", acc.items_uncertain);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1055,7 +1053,8 @@ fn uncertain_delivery_not_confirmed() {
     let (_, acc) = orch.stats();
     assert!(acc.items_uncertain > 0);
     assert_eq!(acc.items_confirmed, 0, "uncertain should not count as confirmed");
-    assert!(acc.items_buffered > 0, "uncertain items should be buffered");
+    // Uncertain = fire-and-forget, already sent to wire — must NOT buffer
+    assert_eq!(acc.items_buffered, 0, "uncertain items should not be buffered");
 
     orch.shutdown();
     let _ = std::fs::remove_file(&db_path);
@@ -1080,6 +1079,495 @@ fn buffer_accounting_in_health() {
     assert_eq!(acc.items_buffer_retried, 0);
     assert_eq!(acc.items_buffer_acked, 0);
     assert_eq!(acc.items_buffer_dropped, 0);
+
+    orch.shutdown();
+}
+
+// ── MQTT destination integration tests (require EMQX on port 1884) ───
+
+fn emqx_available() -> bool {
+    std::net::TcpStream::connect_timeout(
+        &"127.0.0.1:1884".parse().unwrap(),
+        Duration::from_millis(500),
+    )
+    .is_ok()
+}
+
+fn mqtt_config(client_id: &str) -> iotistica_runtime_publishing::destinations::mqtt::MqttConfig {
+    iotistica_runtime_publishing::destinations::mqtt::MqttConfig {
+        name: "emqx-test".into(),
+        host: "127.0.0.1".into(),
+        port: 1884,
+        client_id: client_id.into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn mqtt_destination_connects_to_emqx() {
+    if !emqx_available() {
+        eprintln!("EMQX not available on port 1884 — skipping");
+        return;
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        use iotistica_runtime_publishing::destinations::mqtt::MqttDestination;
+        use iotistica_runtime_publishing::engine::{ConnectionState, DeliveryItem, DeliveryOutcome, Destination};
+
+        let dest = MqttDestination::new(mqtt_config("test-connect")).unwrap();
+        // Event loop needs time to establish TCP + MQTT handshake
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while dest.connection_state() != ConnectionState::Connected {
+            if tokio::time::Instant::now() > deadline {
+                panic!("timed out waiting for MQTT connection");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let items = vec![
+            DeliveryItem::new("iot-agent/test/phase4f", b"{\"temp\":21.5}".to_vec(), 1),
+        ];
+        let outcomes = dest.deliver(&items).await;
+        assert_eq!(outcomes.len(), 1);
+        match &outcomes[0] {
+            DeliveryOutcome::Accepted { bytes } => {
+                assert_eq!(*bytes, b"{\"temp\":21.5}".len() as u64);
+            }
+            other => panic!("expected Accepted for QoS 1, got {other:?}"),
+        }
+
+        dest.disconnect().await.unwrap();
+    });
+}
+
+#[test]
+fn mqtt_qos0_returns_uncertain_on_live_broker() {
+    if !emqx_available() {
+        eprintln!("EMQX not available on port 1884 — skipping");
+        return;
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        use iotistica_runtime_publishing::destinations::mqtt::MqttDestination;
+        use iotistica_runtime_publishing::engine::{DeliveryItem, DeliveryOutcome, Destination};
+
+        let mut cfg = mqtt_config("test-qos0-live");
+        cfg.default_qos = 0;
+        let dest = MqttDestination::new(cfg).unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let items = vec![
+            DeliveryItem::new("iot-agent/test/qos0", b"{\"v\":1}".to_vec(), 1),
+        ];
+        let outcomes = dest.deliver(&items).await;
+        assert_eq!(outcomes.len(), 1);
+        match &outcomes[0] {
+            DeliveryOutcome::Uncertain { .. } => {}
+            other => panic!("expected Uncertain for QoS 0, got {other:?}"),
+        }
+
+        dest.disconnect().await.unwrap();
+    });
+}
+
+#[test]
+fn mqtt_qos0_does_not_trigger_persistent_buffer() {
+    if !emqx_available() {
+        eprintln!("EMQX not available on port 1884 — skipping");
+        return;
+    }
+
+    use iotistica_runtime_publishing::destinations::mqtt::MqttDestination;
+
+    let db_path = format!(
+        "{}\\mqtt_qos0_nobuf_{}.db",
+        std::env::temp_dir().display(),
+        std::process::id()
+    );
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut cfg = mqtt_config("test-qos0-nobuf");
+    cfg.default_qos = 0;
+    let dest = rt.block_on(async { MqttDestination::new(cfg).unwrap() });
+
+    let mut orch = make_orchestrator(OrchestratorConfig {
+        buffering: BufferingConfig {
+            enabled: true,
+            db_path: db_path.clone(),
+            retry: RetryConfig {
+                flush_interval: Duration::from_secs(600),
+                ..RetryConfig::default()
+            },
+        },
+        ..Default::default()
+    });
+    orch.register_destination(1, Box::new(dest), None, None, None)
+        .unwrap();
+    orch.update_config(make_config(
+        "ep-1",
+        vec![make_binding(100, 1, "iot-agent/test/qos0-nobuf")],
+    ));
+    orch.start();
+
+    let sink = orch.sink();
+    sink.accept(make_batch("ep-1", 20)).unwrap();
+
+    // Wait for uncertain deliveries
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, acc) = orch.stats();
+        if acc.items_uncertain > 0 {
+            break;
+        }
+        if Instant::now() > deadline {
+            let (_, acc) = orch.stats();
+            panic!("timeout: uncertain={}", acc.items_uncertain);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Give report collector time to process
+    std::thread::sleep(Duration::from_millis(200));
+
+    let (_, acc) = orch.stats();
+    eprintln!(
+        "QoS 0 no-buffer: uncertain={}, buffered={}, retryable_fail={}",
+        acc.items_uncertain, acc.items_buffered, acc.items_retryable_fail,
+    );
+    assert!(acc.items_uncertain > 0, "QoS 0 should produce Uncertain outcomes");
+    assert_eq!(acc.items_buffered, 0, "QoS 0 Uncertain must NOT trigger persistent buffer");
+    assert_eq!(acc.items_retryable_fail, 0);
+
+    orch.shutdown();
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{db_path}-wal"));
+    let _ = std::fs::remove_file(format!("{db_path}-shm"));
+}
+
+#[test]
+fn mqtt_orchestrator_full_pipeline() {
+    if !emqx_available() {
+        eprintln!("EMQX not available on port 1884 — skipping");
+        return;
+    }
+
+    use iotistica_runtime_publishing::destinations::mqtt::MqttDestination;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let dest = rt.block_on(async {
+        MqttDestination::new(mqtt_config("test-orch-pipeline")).unwrap()
+    });
+
+    let mut orch = make_orchestrator(OrchestratorConfig::default());
+    orch.register_destination(1, Box::new(dest), None, None, None)
+        .unwrap();
+    orch.update_config(make_config(
+        "ep-1",
+        vec![make_binding(100, 1, "iot-agent/test/pipeline")],
+    ));
+    orch.start();
+
+    let sink = orch.sink();
+    sink.accept(make_batch("ep-1", 10)).unwrap();
+
+    assert!(wait_for_deliveries(&orch, 1, Duration::from_secs(10)));
+
+    let (pipe_stats, acc) = orch.stats();
+    assert_eq!(pipe_stats.batches_processed, 1);
+    assert!(pipe_stats.readings_routed >= 10);
+    assert!(
+        acc.items_accepted > 0 || acc.items_confirmed > 0,
+        "MQTT items should be accepted or confirmed: accepted={}, confirmed={}",
+        acc.items_accepted,
+        acc.items_confirmed,
+    );
+    assert_eq!(acc.items_retryable_fail, 0, "no failures expected against live broker");
+
+    orch.shutdown();
+}
+
+#[test]
+fn mqtt_broker_outage_buffers_then_recovers() {
+    if !emqx_available() {
+        eprintln!("EMQX not available on port 1884 — skipping");
+        return;
+    }
+
+    use iotistica_runtime_publishing::destinations::mqtt::MqttDestination;
+    use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, QoS};
+
+    let topic = format!("iot-agent/test/outage/{}", std::process::id());
+    let db_path = format!(
+        "{}\\mqtt_outage_test_{}.db",
+        std::env::temp_dir().display(),
+        std::process::id()
+    );
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // ── Phase 1: verify baseline delivery ────────────────────────────
+    let dest = rt.block_on(async {
+        MqttDestination::new(mqtt_config("test-outage-pub")).unwrap()
+    });
+
+    let mut orch = make_orchestrator(OrchestratorConfig {
+        buffering: BufferingConfig {
+            enabled: true,
+            db_path: db_path.clone(),
+            retry: RetryConfig {
+                flush_interval: Duration::from_millis(2000),
+                ..RetryConfig::default()
+            },
+        },
+        ..Default::default()
+    });
+    orch.register_destination(1, Box::new(dest), None, None, None)
+        .unwrap();
+    orch.update_config(make_config("ep-1", vec![make_binding(100, 1, &topic)]));
+    orch.start();
+
+    let sink = orch.sink();
+    sink.accept(make_batch("ep-1", 3)).unwrap();
+    assert!(wait_for_deliveries(&orch, 1, Duration::from_secs(10)));
+
+    let (_, acc1) = orch.stats();
+    eprintln!(
+        "Phase 1 (online) — accepted={}, retryable_fail={}, buffered={}",
+        acc1.items_accepted, acc1.items_retryable_fail, acc1.items_buffered,
+    );
+    assert!(acc1.items_accepted > 0, "baseline delivery should succeed");
+
+    // ── Phase 2: stop broker, publish during outage ──────────────────
+    eprintln!("Stopping EMQX...");
+    let stop_result = std::process::Command::new("docker")
+        .args(["stop", "iotistic-emqx"])
+        .output();
+    match stop_result {
+        Ok(out) if out.status.success() => eprintln!("EMQX stopped"),
+        Ok(out) => {
+            eprintln!("docker stop failed: {}", String::from_utf8_lossy(&out.stderr));
+            orch.shutdown();
+            return;
+        }
+        Err(e) => {
+            eprintln!("docker stop error: {e}");
+            orch.shutdown();
+            return;
+        }
+    }
+
+    // Wait for publisher to detect disconnect
+    std::thread::sleep(Duration::from_secs(3));
+
+    // Publish during outage — rumqttc queues internally (up to 1000 items)
+    sink.accept(make_batch("ep-1", 5)).unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+
+    let (_, acc2) = orch.stats();
+    eprintln!(
+        "Phase 2 (offline) — accepted={}, retryable_fail={}, buffered={}",
+        acc2.items_accepted, acc2.items_retryable_fail, acc2.items_buffered,
+    );
+    // rumqttc internally buffers up to cap (1000) — small publishes succeed
+    // as Accepted even while disconnected. The messages sit in rumqttc's
+    // internal queue and flush when the broker comes back.
+
+    // ── Phase 3: restart broker, start subscriber, verify delivery ───
+    eprintln!("Starting EMQX...");
+    let start_result = std::process::Command::new("docker")
+        .args(["start", "iotistic-emqx"])
+        .output();
+    match start_result {
+        Ok(out) if out.status.success() => eprintln!("EMQX started"),
+        Ok(out) => {
+            eprintln!("docker start failed: {}", String::from_utf8_lossy(&out.stderr));
+            orch.shutdown();
+            return;
+        }
+        Err(e) => {
+            eprintln!("docker start error: {e}");
+            orch.shutdown();
+            return;
+        }
+    }
+
+    // Wait for broker to fully initialize — EMQX needs time after TCP port
+    // opens before it accepts MQTT CONNECT packets.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if emqx_available() {
+            // TCP port open — now verify MQTT protocol is ready by connecting a probe client
+            let ready = rt.block_on(async {
+                let mut opts = MqttOptions::new("probe", "127.0.0.1", 1884);
+                opts.set_keep_alive(Duration::from_secs(5));
+                let (client, mut eventloop) = AsyncClient::new(opts, 10);
+                let result = tokio::time::timeout(Duration::from_secs(3), eventloop.poll()).await;
+                client.disconnect().await.ok();
+                matches!(result, Ok(Ok(Event::Incoming(Incoming::ConnAck(_)))))
+            });
+            if ready {
+                break;
+            }
+        }
+        if Instant::now() > deadline {
+            panic!("EMQX did not become MQTT-ready within 60s");
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    eprintln!("EMQX back online and accepting MQTT connections");
+
+    // Give the publisher event loop time to reconnect
+    std::thread::sleep(Duration::from_secs(5));
+
+    // Start subscriber AFTER broker is back (clean session, fresh subscription)
+    let received = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let received_clone = received.clone();
+    let topic_clone = topic.clone();
+
+    let subscriber_handle = rt.spawn(async move {
+        let mut opts = MqttOptions::new("test-outage-sub", "127.0.0.1", 1884);
+        opts.set_keep_alive(Duration::from_secs(10));
+        let (client, mut eventloop) = AsyncClient::new(opts, 100);
+        client
+            .subscribe(&topic_clone, QoS::AtLeastOnce)
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match tokio::time::timeout_at(deadline, eventloop.poll()).await {
+                Ok(Ok(Event::Incoming(Incoming::Publish(p)))) => {
+                    received_clone.lock().unwrap().push(p.payload.to_vec());
+                }
+                Ok(Err(_)) => break,
+                Err(_) => break,
+                _ => {}
+            }
+        }
+        client.disconnect().await.ok();
+    });
+
+    // Wait for subscriber to connect and subscribe
+    std::thread::sleep(Duration::from_secs(2));
+
+    // Send new messages that the subscriber will see
+    sink.accept(make_batch("ep-1", 5)).unwrap();
+
+    // Wait for publisher reconnect + delivery + subscriber receipt
+    std::thread::sleep(Duration::from_secs(8));
+
+    let (pipe_stats, acc3) = orch.stats();
+    eprintln!(
+        "Phase 3 (recovered) — batches={}, accepted={}, retryable_fail={}, buffered={}, buffer_retried={}, buffer_acked={}",
+        pipe_stats.batches_processed,
+        acc3.items_accepted,
+        acc3.items_retryable_fail,
+        acc3.items_buffered,
+        acc3.items_buffer_retried,
+        acc3.items_buffer_acked,
+    );
+
+    // Publisher should have accepted items after recovery
+    assert!(
+        acc3.items_accepted > acc2.items_accepted,
+        "should accept more items after broker recovery: before={}, after={}",
+        acc2.items_accepted, acc3.items_accepted,
+    );
+
+    // Subscriber should have received the post-recovery messages
+    let msg_count = received.lock().unwrap().len();
+    eprintln!("Subscriber received {} messages after recovery", msg_count);
+    assert!(
+        msg_count > 0,
+        "subscriber should receive messages published after broker recovery",
+    );
+
+    subscriber_handle.abort();
+    orch.shutdown();
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{db_path}-wal"));
+    let _ = std::fs::remove_file(format!("{db_path}-shm"));
+}
+
+#[test]
+fn mqtt_multi_batch_sustained_delivery() {
+    if !emqx_available() {
+        eprintln!("EMQX not available on port 1884 — skipping");
+        return;
+    }
+
+    use iotistica_runtime_publishing::destinations::mqtt::MqttDestination;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let dest = rt.block_on(async {
+        MqttDestination::new(mqtt_config("test-sustained")).unwrap()
+    });
+
+    let mut orch = make_orchestrator(OrchestratorConfig::default());
+    orch.register_destination(1, Box::new(dest), None, None, None)
+        .unwrap();
+    orch.update_config(make_config(
+        "ep-1",
+        vec![make_binding(100, 1, "iot-agent/test/sustained")],
+    ));
+    orch.start();
+
+    let sink = orch.sink();
+    for _ in 0..10 {
+        sink.accept(make_batch("ep-1", 50)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (ps, _) = orch.stats();
+        if ps.batches_processed >= 10 {
+            break;
+        }
+        if Instant::now() > deadline {
+            let (ps, acc) = orch.stats();
+            panic!(
+                "timeout: batches_processed={}, accepted={}, retryable_fail={}",
+                ps.batches_processed, acc.items_accepted, acc.items_retryable_fail,
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let (pipe_stats, acc) = orch.stats();
+    eprintln!(
+        "Sustained MQTT: {} batches, {} readings routed, {} accepted, {} confirmed, {} fails",
+        pipe_stats.batches_processed,
+        pipe_stats.readings_routed,
+        acc.items_accepted,
+        acc.items_confirmed,
+        acc.items_retryable_fail,
+    );
+    assert_eq!(pipe_stats.batches_processed, 10);
+    assert!(pipe_stats.readings_routed >= 500);
+    assert!(acc.items_accepted > 0 || acc.items_confirmed > 0);
 
     orch.shutdown();
 }

@@ -5,6 +5,7 @@
 //! or modules — a slow or unavailable destination never blocks others.
 
 pub mod noop;
+pub mod mqtt;
 
 // Structural placeholders — implementations in future phases.
 pub mod aws;
@@ -12,6 +13,5 @@ pub mod azure;
 pub mod databricks;
 pub mod gcp;
 pub mod influxdb;
-pub mod mqtt;
 pub mod socket;
 pub mod timescaledb;

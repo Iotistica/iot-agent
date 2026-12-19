@@ -4,10 +4,16 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+mqtt = ["rumqttc"]
+
 [dependencies]
 publish-core = { path = "formatter" }
 serde_json = "1.0"
 tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
+rumqttc = { version = "0.24", features = ["use-rustls"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+rumqttc = { version = "0.24", features = ["use-rustls"] }
