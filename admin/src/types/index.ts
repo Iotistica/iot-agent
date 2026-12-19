@@ -78,6 +78,7 @@ export interface Endpoint {
   created_at?: string
   updated_at?: string
   health?: EndpointHealth
+  pointCount?: number
 }
 
 export type DiscoveryRuleStatus = 'idle' | 'running' | 'ok' | 'error' | 'paused'

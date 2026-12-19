@@ -1512,28 +1512,29 @@ export const deprovisionDevice = async () => {
  */
 export const getEndpoints = async (protocol?: string, includeDataPoints = true) => {
 	const { EndpointModel: EndpointModel } = await import('../db/models/endpoint.model.js');
+	const { EndpointDataPointModel } = await import('../db/models/endpoint-data-points.model.js');
 	const endpoints = await EndpointModel.getAll(protocol, includeDataPoints);
 	const deviceHealth = adapterManager
 		? await adapterManager.getAllDeviceStatuses(endpoints).catch(() => ({} as Record<string, any>))
 		: {};
+	const pointCounts = EndpointDataPointModel.countAll();
 
 	return endpoints.map((endpoint: any) => {
 		const health = deviceHealth[endpoint.name];
-		if (!health) {
-			return endpoint;
-		}
-
 		return {
 			...endpoint,
-			health: {
-				status: health.status,
-				connected: health.connected,
-				communicationQuality: health.communicationQuality,
-				lastSeen: health.lastSeen,
-				lastPoll: health.lastPoll,
-				lastError: health.lastError,
-				responseTimeMs: health.responseTimeMs,
-			},
+			pointCount: pointCounts.get(endpoint.id) ?? 0,
+			...(health ? {
+				health: {
+					status: health.status,
+					connected: health.connected,
+					communicationQuality: health.communicationQuality,
+					lastSeen: health.lastSeen,
+					lastPoll: health.lastPoll,
+					lastError: health.lastError,
+					responseTimeMs: health.responseTimeMs,
+				},
+			} : {}),
 		};
 	});
 };
@@ -1937,6 +1938,17 @@ export const replaceEndpoint = async (
 		});
 	}
 
+	logEvent({
+		source: 'audit',
+		category: 'lifecycle',
+		severity: 'info',
+		message: `Source updated: ${body.name}`,
+		actor: 'api',
+		resource_type: 'endpoint',
+		resource_id: uuid,
+		metadata: { protocol: body.protocol, endpoint_name: body.name, previous_name: existing.name !== body.name ? existing.name : undefined },
+	});
+
 	return { uuid, name: body.name, protocol: body.protocol, enabled: updatedEndpoint.enabled };
 };
 
@@ -1952,6 +1964,18 @@ export const removeAllEndpoints = async () => {
 		removed = Array.isArray(config.endpoints) ? config.endpoints.length : 0;
 		config.endpoints = [];
 	});
+
+	if (removed > 0) {
+		logEvent({
+			source: 'audit',
+			category: 'lifecycle',
+			severity: 'info',
+			message: `All sources removed (${removed} total)`,
+			actor: 'api',
+			resource_type: 'endpoint',
+			metadata: { removed_count: removed },
+		});
+	}
 
 	return { removed };
 };
@@ -2076,6 +2100,17 @@ export const createPublisher = async (body: {
 		logger?.warnSync('[publish-destination] devicePublish is not initialized — bindings will not reload until agent restart');
 	}
 
+	logEvent({
+		source: 'audit',
+		category: 'lifecycle',
+		severity: 'info',
+		message: `Destination created: ${body.name}`,
+		actor: 'api',
+		resource_type: 'destination',
+		resource_id: String(created.id),
+		metadata: { type: body.type, destination_name: body.name, enabled: created.enabled },
+	});
+
 	return created;
 };
 
@@ -2105,6 +2140,17 @@ export const updatePublisher = async (id: number, body: {
 		});
 	});
 
+	logEvent({
+		source: 'audit',
+		category: 'lifecycle',
+		severity: 'info',
+		message: `Destination updated: ${updated.name}`,
+		actor: 'api',
+		resource_type: 'destination',
+		resource_id: String(id),
+		metadata: { type: updated.type, destination_name: updated.name },
+	});
+
 	return updated;
 };
 
@@ -2112,6 +2158,7 @@ export const updatePublisher = async (id: number, body: {
  * Publish control: delete destination
  */
 export const deletePublisher = async (id: number) => {
+	const existing = PublishDestinationsModel.getById(id);
 	const deleted = PublishDestinationsModel.delete(id);
 	if (!deleted) {
 		throw Object.assign(new Error(`Destination not found: ${id}`), { statusCode: 404 });
@@ -2121,6 +2168,17 @@ export const deletePublisher = async (id: number) => {
 		logger?.warnSync('Failed to reload publish bindings after deleting destination', {
 			error: err instanceof Error ? err.message : String(err),
 		});
+	});
+
+	logEvent({
+		source: 'audit',
+		category: 'lifecycle',
+		severity: 'info',
+		message: `Destination removed: ${existing?.name ?? String(id)}`,
+		actor: 'api',
+		resource_type: 'destination',
+		resource_id: String(id),
+		metadata: { type: existing?.type, destination_name: existing?.name },
 	});
 
 	return { deleted: true };

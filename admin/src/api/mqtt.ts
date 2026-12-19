@@ -43,6 +43,7 @@ export interface BrokerStatus {
   topicCount: number
   messageCount: number
   monitoringTopics: string[]
+  activeBrokerId: number | null
 }
 
 export interface FlatTopic {
@@ -85,7 +86,38 @@ export interface CompressionSnapshot {
   recordedAt: string
 }
 
+export interface MqttBroker {
+  id: number
+  name: string
+  url: string
+  username: string | null
+  password: string | null
+  topicFilter: string | null
+  isLocal: boolean
+  sortOrder: number
+  createdAt: string
+  updatedAt: string
+}
+
 export const mqttApi = {
+  getBrokers(): Promise<{ brokers: MqttBroker[]; activeBrokerId: number | null }> {
+    return client.get('/v1/mqtt/brokers').then(r => r.data)
+  },
+  createBroker(data: { name: string; url: string; username?: string; password?: string; topicFilter?: string }): Promise<MqttBroker> {
+    return client.post<MqttBroker>('/v1/mqtt/brokers', data).then(r => r.data)
+  },
+  updateBroker(id: number, data: { name?: string; url?: string; username?: string | null; password?: string | null; topicFilter?: string | null }): Promise<MqttBroker> {
+    return client.put<MqttBroker>(`/v1/mqtt/brokers/${id}`, data).then(r => r.data)
+  },
+  deleteBroker(id: number): Promise<void> {
+    return client.delete(`/v1/mqtt/brokers/${id}`).then(() => {})
+  },
+  connectBroker(id: number): Promise<{ ok: boolean; activeBrokerId: number }> {
+    return client.post(`/v1/mqtt/brokers/${id}/connect`).then(r => r.data)
+  },
+  testBroker(id: number): Promise<{ ok: boolean; error?: string }> {
+    return client.post(`/v1/mqtt/brokers/${id}/test`).then(r => r.data)
+  },
   getStatus(): Promise<BrokerStatus> {
     return client.get<BrokerStatus>('/v1/mqtt/broker/status').then(r => r.data)
   },

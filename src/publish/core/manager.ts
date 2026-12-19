@@ -1529,6 +1529,7 @@ export class PublishManager extends EventEmitter {
 		maxPointsPerMessage?: number,
 		_destinationId?: number,
 		_destinationType?: string,
+		originalJsonBuf?: Buffer,
 	): Promise<Array<{ payload: string | Buffer; info?: CompressionInfo; explorerReadingCount?: number }>> {
 		const cachedPayload = compressedPayloadCache.get(cacheKey);
 		if (cachedPayload !== undefined) {
@@ -1571,8 +1572,7 @@ export class PublishManager extends EventEmitter {
 			} : undefined,
 		};
 
-		const jsonStr = JSON.stringify(messages);
-		const jsonBuf = Buffer.from(jsonStr, 'utf8');
+		const jsonBuf = originalJsonBuf ?? Buffer.from(JSON.stringify(messages), 'utf8');
 
 		const batchResult = await PublishFormatter.processBatchFromJson(jsonBuf, batchConfig);
 
@@ -2320,7 +2320,7 @@ export class PublishManager extends EventEmitter {
 
 		const routeStats = { resolvedDestinations: 0 };
 		this.pendingRustSubscriptions = [];
-		const entries = await this.collectRouteEntries(sourceTopic, compressedPayloadCache, compressionInfoCache, endpointName, messages, routeStats);
+		const entries = await this.collectRouteEntries(sourceTopic, compressedPayloadCache, compressionInfoCache, endpointName, messages, routeStats, messagesJson, messagesModified);
 		const hasRustWork = this.pendingRustSubscriptions.length > 0;
 		if (entries.length === 0 && !hasRustWork) {
 			this.logger?.debug('[Publish] routePublishBatch: no route entries', {
@@ -2482,6 +2482,8 @@ export class PublishManager extends EventEmitter {
 		endpointName: string,
 		messages: ProtocolMessage[],
 		routeStats?: { resolvedDestinations: number },
+		messagesJson?: Buffer,
+		messagesModified?: boolean,
 	): Promise<Array<[IPublishPlugin, PublishBatchItem[]]>> {
 
 		const batchesByPlugin = new Map<IPublishPlugin, PublishBatchItem[]>();
@@ -2773,6 +2775,8 @@ export class PublishManager extends EventEmitter {
 				const maxPts = typeof route?.maxPointsPerMessage === 'number' && route.maxPointsPerMessage > 0
 					? route.maxPointsPerMessage : undefined;
 
+				const zeroCopyBuf = !messagesModified && effectiveMessages === messages && messagesJson
+					? messagesJson : undefined;
 				payloads = await this.getCompressedPayloadForFormat(
 					payloadFormat,
 					cacheKey,
@@ -2787,6 +2791,7 @@ export class PublishManager extends EventEmitter {
 					maxPts,
 					binding.publisher.id,
 					binding.publisher.type,
+					zeroCopyBuf,
 				);
 			}
 

@@ -119,6 +119,7 @@ export interface ExplorerHealth {
   destinationFailedMessages: number
   destinationSeen: boolean
   compactedReadings: number
+  configuredTotal?: number
 }
 
 export const pipelineApi = {

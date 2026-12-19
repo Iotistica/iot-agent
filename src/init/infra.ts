@@ -1,7 +1,8 @@
 import type { AgentInitContext } from './context.js';
 import { LogComponents } from '../logging/types.js';
 import { CloudMqttClient } from '../mqtt/manager.js';
-import { BrokerMonitorService } from '../mqtt/monitor.js';
+import { BrokerMonitorRegistry } from '../mqtt/monitor.js';
+import { MqttBrokerModel } from '../db/models/mqtt-broker.model.js';
 
 
 export async function initInfrastructure(ctx: AgentInitContext): Promise<void> {
@@ -16,20 +17,29 @@ export async function initInfrastructure(ctx: AgentInitContext): Promise<void> {
 
 function initBrokerMonitor(ctx: AgentInitContext): void {
 	try {
-		const monitor = BrokerMonitorService.getInstance();
-
-		// Apply persisted URL if present (credentials always come from env vars)
-		const cfg = (ctx.configManager?.getTargetConfig?.() as any)?.mqttMonitor;
-		if (cfg?.url) {
-			monitor.reconfigure(cfg.url, process.env.MQTT_USERNAME ?? 'admin', process.env.MQTT_PASSWORD ?? '');
-		} else {
-			monitor.start();
+		const local = MqttBrokerModel.getLocal();
+		if (local) {
+			const envUrl = process.env.LOCAL_MQTT_URL ?? process.env.MQTT_BROKER_URL;
+			if (envUrl && local.url === 'mqtt://localhost:1883') {
+				MqttBrokerModel.update(local.id, { url: envUrl });
+			}
 		}
-
-		ctx.agentLogger?.infoSync('Local MQTT broker monitor started', {
-			component: LogComponents.agent,
-			url: process.env.LOCAL_MQTT_URL ?? 'mqtt://localhost:1883',
-		});
+		const broker = local ?? MqttBrokerModel.getAll()[0];
+		if (broker) {
+			BrokerMonitorRegistry.switchTo(broker.id);
+			ctx.agentLogger?.infoSync('MQTT broker monitor started', {
+				component: LogComponents.agent,
+				brokerId: broker.id,
+				brokerName: broker.name,
+				url: broker.url,
+			});
+		} else {
+			BrokerMonitorRegistry.getActiveMonitor().start();
+			ctx.agentLogger?.infoSync('MQTT broker monitor started (default)', {
+				component: LogComponents.agent,
+				url: process.env.LOCAL_MQTT_URL ?? 'mqtt://localhost:1883',
+			});
+		}
 	} catch (err) {
 		ctx.agentLogger?.warnSync('Failed to start broker monitor (non-fatal)', {
 			component: LogComponents.agent,

@@ -39,7 +39,18 @@ function stopTabAutoRefresh() {
 
 // ── Shared state ─────────────────────────────────────────────────────────────
 const activeTab = ref('events')
-const sourceFilter = ref('')
+const sourceFilter = ref<string | undefined>(undefined)
+const searchText = ref('')
+let searchDebounce: ReturnType<typeof setTimeout> | null = null
+function onSearchChange() {
+  if (searchDebounce) clearTimeout(searchDebounce)
+  searchDebounce = setTimeout(() => {
+    eventsPage.value = 1
+    incidentsPage.value = 1
+    alertsPage.value = 1
+    reloadActiveTab()
+  }, 400)
+}
 const PAGE_SIZE = 50
 
 const INCIDENT_STATUS_COLOR: Record<string, string> = { open: 'orange', active: 'red', resolved: 'green' }
@@ -48,7 +59,7 @@ const INCIDENT_STATUS_COLOR: Record<string, string> = { open: 'orange', active: 
 const events = ref<AgentEvent[]>([])
 const eventsTotal = ref(0)
 const eventsLoading = ref(false)
-const eventsSeverity = ref('')
+const eventsSeverity = ref<string | undefined>(undefined)
 const eventsPage = ref(1)
 
 const eventColumns = [
@@ -65,6 +76,7 @@ async function loadEvents() {
     const r = await eventsApi.getEvents({
       source: sourceFilter.value || undefined,
       severity: eventsSeverity.value || undefined,
+      search: searchText.value || undefined,
       limit: PAGE_SIZE,
       offset: (eventsPage.value - 1) * PAGE_SIZE,
     })
@@ -79,7 +91,7 @@ async function loadEvents() {
 const incidents = ref<AgentIncident[]>([])
 const incidentsTotal = ref(0)
 const incidentsLoading = ref(false)
-const incidentsStatus = ref('')
+const incidentsStatus = ref<string | undefined>(undefined)
 const incidentsPage = ref(1)
 const resolvingId = ref<string | null>(null)
 
@@ -101,6 +113,7 @@ async function loadIncidents() {
     const r = await eventsApi.getIncidents({
       source: sourceFilter.value || undefined,
       status: incidentsStatus.value || undefined,
+      search: searchText.value || undefined,
       limit: PAGE_SIZE,
       offset: (incidentsPage.value - 1) * PAGE_SIZE,
     })
@@ -144,6 +157,7 @@ async function confirmResolve() {
 const alerts = ref<AgentAlert[]>([])
 const alertsTotal = ref(0)
 const alertsLoading = ref(false)
+const alertsSeverity = ref<string | undefined>(undefined)
 const alertsPage = ref(1)
 
 const alertColumns = [
@@ -159,6 +173,8 @@ async function loadAlerts() {
   try {
     const r = await eventsApi.getAlerts({
       source: sourceFilter.value || undefined,
+      severity: alertsSeverity.value || undefined,
+      search: searchText.value || undefined,
       limit: PAGE_SIZE,
       offset: (alertsPage.value - 1) * PAGE_SIZE,
     })
@@ -205,41 +221,23 @@ onUnmounted(() => {
       <p>Events, incidents, and alerts from all agent sources.</p>
     </div>
 
-    <div class="filters" style="margin-bottom: 4px">
-      <a-select
-        v-model:value="sourceFilter"
-        placeholder="All Sources"
-        allow-clear
-        class="filter"
-        @change="onSourceChange"
-      >
-        <a-select-option v-for="opt in SOURCE_OPTIONS" :key="opt.value" :value="opt.value">
-          {{ opt.label }}
-        </a-select-option>
-      </a-select>
-    </div>
-
     <a-tabs :active-key="activeTab" @change="onTabChange">
 
       <!-- ══ EVENTS ═══════════════════════════════════════════════════════════ -->
       <a-tab-pane key="events" tab="Events">
         <a-card size="small" class="list-card">
-          <div class="toolbar-info" style="display: flex; justify-content: space-between; align-items: center">
-            <span>{{ eventsTotal }} total · auto-refresh 5s</span>
-          </div>
-          <div class="filters" style="margin-bottom: 8px">
-            <a-select
-              v-model:value="eventsSeverity"
-              placeholder="All severities"
-              allow-clear
-              class="filter"
-              @change="() => { eventsPage = 1; loadEvents() }"
-            >
+          <div class="filters">
+            <a-input v-model:value="searchText" placeholder="Search messages…" allow-clear class="search" @change="onSearchChange" />
+            <a-select v-model:value="sourceFilter" placeholder="All sources" allow-clear class="filter" @change="onSourceChange">
+              <a-select-option v-for="opt in SOURCE_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</a-select-option>
+            </a-select>
+            <a-select v-model:value="eventsSeverity" placeholder="All severities" allow-clear class="filter" @change="() => { eventsPage = 1; loadEvents() }">
               <a-select-option value="critical">Critical</a-select-option>
               <a-select-option value="warning">Warning</a-select-option>
               <a-select-option value="info">Info</a-select-option>
             </a-select>
           </div>
+          <div class="toolbar-info">{{ eventsTotal }} total · auto-refresh 5s</div>
           <a-table
             :columns="eventColumns"
             :data-source="events"
@@ -278,22 +276,18 @@ onUnmounted(() => {
       <!-- ══ INCIDENTS ════════════════════════════════════════════════════════ -->
       <a-tab-pane key="incidents" tab="Incidents">
         <a-card size="small" class="list-card">
-          <div class="toolbar-info" style="display: flex; justify-content: space-between; align-items: center">
-            <span>{{ incidentsTotal }} total · auto-refresh 5s</span>
-          </div>
-          <div class="filters" style="margin-bottom: 8px">
-            <a-select
-              v-model:value="incidentsStatus"
-              placeholder="All statuses"
-              allow-clear
-              class="filter"
-              @change="() => { incidentsPage = 1; loadIncidents() }"
-            >
+          <div class="filters">
+            <a-input v-model:value="searchText" placeholder="Search messages…" allow-clear class="search" @change="onSearchChange" />
+            <a-select v-model:value="sourceFilter" placeholder="All sources" allow-clear class="filter" @change="onSourceChange">
+              <a-select-option v-for="opt in SOURCE_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</a-select-option>
+            </a-select>
+            <a-select v-model:value="incidentsStatus" placeholder="All statuses" allow-clear class="filter" @change="() => { incidentsPage = 1; loadIncidents() }">
               <a-select-option value="open">Open</a-select-option>
               <a-select-option value="active">Active</a-select-option>
               <a-select-option value="resolved">Resolved</a-select-option>
             </a-select>
           </div>
+          <div class="toolbar-info">{{ incidentsTotal }} total · auto-refresh 5s</div>
           <a-table
             :columns="incidentColumns"
             :data-source="incidents"
@@ -347,9 +341,18 @@ onUnmounted(() => {
       <!-- ══ ALERTS ═══════════════════════════════════════════════════════════ -->
       <a-tab-pane key="alerts" tab="Alerts">
         <a-card size="small" class="list-card">
-          <div class="toolbar-info" style="display: flex; justify-content: space-between; align-items: center">
-            <span>{{ alertsTotal }} total · auto-refresh 5s</span>
+          <div class="filters">
+            <a-input v-model:value="searchText" placeholder="Search messages…" allow-clear class="search" @change="onSearchChange" />
+            <a-select v-model:value="sourceFilter" placeholder="All sources" allow-clear class="filter" @change="onSourceChange">
+              <a-select-option v-for="opt in SOURCE_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</a-select-option>
+            </a-select>
+            <a-select v-model:value="alertsSeverity" placeholder="All severities" allow-clear class="filter" @change="() => { alertsPage = 1; loadAlerts() }">
+              <a-select-option value="critical">Critical</a-select-option>
+              <a-select-option value="warning">Warning</a-select-option>
+              <a-select-option value="info">Info</a-select-option>
+            </a-select>
           </div>
+          <div class="toolbar-info">{{ alertsTotal }} total · auto-refresh 5s</div>
           <a-table
             :columns="alertColumns"
             :data-source="alerts"
@@ -423,6 +426,7 @@ onUnmounted(() => {
 .list-card :deep(.ant-table-thead > tr > th) { background: var(--bg-table-header); font-size: 12px; font-weight: 650; }
 .list-card :deep(.ant-table-tbody > tr:hover > td) { background: var(--bg-table-hover); }
 .filters { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.search { width: 300px; max-width: 100%; }
 .filter { width: 170px; max-width: 100%; }
 .toolbar-info { color: var(--text-tertiary); font-size: 12px; margin-bottom: 10px; }
 

@@ -84,6 +84,10 @@ export class PublishSubscriptionsModel {
 		};
 	}
 
+	static countEnabled(): number {
+		return (this.getDb().prepare(`SELECT COUNT(*) AS c FROM ${this.table} WHERE enabled = 1`).get() as { c: number }).c;
+	}
+
 	static getAll(includeDisabled: boolean = true): PublishSubscriptionRecord[] {
 		const db = this.getDb();
 		const rows = includeDisabled

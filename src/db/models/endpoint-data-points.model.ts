@@ -34,6 +34,11 @@ export class EndpointDataPointModel {
 		return Number(getDatabase().prepare('SELECT COUNT(*) AS count FROM endpoint_data_points WHERE endpoint_id = ?').get(endpointId)?.count);
 	}
 
+	static countAll(): Map<number, number> {
+		const rows = getDatabase().prepare('SELECT endpoint_id, COUNT(*) AS count FROM endpoint_data_points GROUP BY endpoint_id').all() as { endpoint_id: number; count: number }[];
+		return new Map(rows.map(r => [r.endpoint_id, r.count]));
+	}
+
 	// Caller MUST own a transaction. Never nest transact() here.
 	static replaceInTransaction(db: DatabaseSync, endpointId: number, protocol: string, points: any[]): void {
 		if (!Array.isArray(points)) throw new Error('data_points must be an array');

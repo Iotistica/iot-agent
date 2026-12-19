@@ -177,9 +177,14 @@ const MAX_HISTORY_ENTRY_SIZE = 32 * 1024; // tighter than MAX_MESSAGE_SIZE — t
 
 // ── BrokerMonitorService ───────────────────────────────────────────────────────
 
-export class BrokerMonitorService extends EventEmitter {
-	private static instance: BrokerMonitorService | null = null;
+export interface BrokerMonitorConfig {
+	url: string;
+	username?: string;
+	password?: string;
+	topicFilter?: string;
+}
 
+export class BrokerMonitorService extends EventEmitter {
 	private client: MqttClient | null = null;
 	private topicTree: Record<string, TopicNode> = {};
 	private sysData: Record<string, string> = {};
@@ -188,28 +193,27 @@ export class BrokerMonitorService extends EventEmitter {
 	private rateSamples: RateSample[] = [];
 	private rateTimer: NodeJS.Timeout | null = null;
 	private _connected = false;
-	// LRU: Map insertion order is recency — delete+re-set on access bumps a topic
-	// to most-recently-used. Mirrors ActivityMonitor's bounded ring-buffer idiom
-	// (src/publish/napi/activity-monitor.ts) rather than inventing a new one.
 	private watchedTopics = new Map<string, true>();
 	private historyByTopic = new Map<string, TopicHistoryEntry[]>();
 	private nextHistoryId = 1;
 	private brokerUrl: string;
 	private username: string;
 	private password: string;
+	private topicFilter: string[];
 
-	private constructor() {
+	constructor(config?: BrokerMonitorConfig) {
 		super();
-		this.brokerUrl = process.env.LOCAL_MQTT_URL ?? process.env.MQTT_BROKER_URL ?? 'mqtt://localhost:1883';
-		this.username  = process.env.MQTT_USERNAME ?? 'admin';
-		this.password  = process.env.MQTT_PASSWORD ?? '';
+		this.brokerUrl = config?.url ?? process.env.LOCAL_MQTT_URL ?? process.env.MQTT_BROKER_URL ?? 'mqtt://localhost:1883';
+		this.username  = config?.username ?? process.env.MQTT_USERNAME ?? '';
+		this.password  = config?.password ?? process.env.MQTT_PASSWORD ?? '';
+		this.topicFilter = config?.topicFilter
+			? config.topicFilter.split(',').map(t => t.trim()).filter(Boolean)
+			: ['#'];
 	}
 
+	/** @deprecated Use BrokerMonitorRegistry.getActiveMonitor() instead. */
 	static getInstance(): BrokerMonitorService {
-		if (!BrokerMonitorService.instance) {
-			BrokerMonitorService.instance = new BrokerMonitorService();
-		}
-		return BrokerMonitorService.instance;
+		return BrokerMonitorRegistry.getActiveMonitor();
 	}
 
 	// ── Lifecycle ────────────────────────────────────────────────────────────────
@@ -229,8 +233,8 @@ export class BrokerMonitorService extends EventEmitter {
 
 		this.client.on('connect', () => {
 			this._connected = true;
-      this.client!.subscribe(['#', '$SYS/#'], { qos: 0 }, () => {});
-      this.emit('connect');
+			this.client!.subscribe([...this.topicFilter, '$SYS/#'], { qos: 0 }, () => {});
+			this.emit('connect');
 		});
 
 		this.client.on('disconnect', () => {
@@ -413,7 +417,7 @@ export class BrokerMonitorService extends EventEmitter {
 			connected: this._connected,
 			topicCount: this.totalTopics,
 			messageCount: this.totalMessages,
-			monitoringTopics: ['#', '$SYS/#'],
+			monitoringTopics: [...this.topicFilter, '$SYS/#'],
 		};
 	}
 
@@ -516,5 +520,63 @@ export class BrokerMonitorService extends EventEmitter {
 
 	getHistoryEntry(fullTopic: string, id: number): TopicHistoryEntry | undefined {
 		return this.historyByTopic.get(fullTopic)?.find(e => e.id === id);
+	}
+}
+
+// ── BrokerMonitorRegistry ────────────────────────────────────────────────────
+// Holds the single active monitor instance and the ID of the broker it's
+// connected to. switchTo() stops the current monitor and starts a fresh one.
+
+import { MqttBrokerModel, type MqttBroker } from '../db/models/mqtt-broker.model.js';
+
+export class BrokerMonitorRegistry {
+	private static activeMonitor: BrokerMonitorService | null = null;
+	private static activeBrokerId: number | null = null;
+
+	static getActiveMonitor(): BrokerMonitorService {
+		if (!BrokerMonitorRegistry.activeMonitor) {
+			BrokerMonitorRegistry.activeMonitor = new BrokerMonitorService();
+		}
+		return BrokerMonitorRegistry.activeMonitor;
+	}
+
+	static getActiveBrokerId(): number | null {
+		return BrokerMonitorRegistry.activeBrokerId;
+	}
+
+	static getActiveBroker(): MqttBroker | null {
+		if (BrokerMonitorRegistry.activeBrokerId == null) return null;
+		return MqttBrokerModel.getById(BrokerMonitorRegistry.activeBrokerId);
+	}
+
+	static switchTo(brokerId: number): BrokerMonitorService {
+		const broker = MqttBrokerModel.getById(brokerId);
+		if (!broker) throw new Error(`Broker ${brokerId} not found`);
+
+		if (BrokerMonitorRegistry.activeMonitor) {
+			BrokerMonitorRegistry.activeMonitor.stop();
+		}
+
+		const url = broker.url;
+		// null = never configured by user → fall back to env vars for local broker
+		// empty string = user explicitly cleared credentials → no auth
+		const username = broker.username !== null
+			? (broker.username || undefined)
+			: (broker.isLocal ? (process.env.MQTT_USERNAME || undefined) : undefined);
+		const password = broker.password !== null
+			? (broker.password || undefined)
+			: (broker.isLocal ? (process.env.MQTT_PASSWORD || undefined) : undefined);
+
+		const monitor = new BrokerMonitorService({ url, username, password, topicFilter: broker.topicFilter ?? undefined });
+		monitor.start();
+
+		BrokerMonitorRegistry.activeMonitor = monitor;
+		BrokerMonitorRegistry.activeBrokerId = broker.id;
+		return monitor;
+	}
+
+	static reconfigureActive(url: string, username: string, password: string): void {
+		const monitor = BrokerMonitorRegistry.getActiveMonitor();
+		monitor.reconfigure(url, username, password);
 	}
 }

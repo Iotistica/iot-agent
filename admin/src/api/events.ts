@@ -11,11 +11,11 @@ export const RESOLUTION_REASON_LABELS: Record<ResolutionReason, string> = {
 }
 
 export const eventsApi = {
-  getEvents(params?: { source?: string; severity?: string; limit?: number; offset?: number }): Promise<{ events: AgentEvent[]; total: number }> {
+  getEvents(params?: { source?: string; severity?: string; search?: string; limit?: number; offset?: number }): Promise<{ events: AgentEvent[]; total: number }> {
     return client.get<{ events: AgentEvent[]; total: number }>('/v1/events', { params }).then((r) => r.data)
   },
 
-  getIncidents(params?: { source?: string; status?: string; severity?: string; limit?: number; offset?: number }): Promise<{ incidents: AgentIncident[]; total: number }> {
+  getIncidents(params?: { source?: string; status?: string; severity?: string; search?: string; limit?: number; offset?: number }): Promise<{ incidents: AgentIncident[]; total: number }> {
     return client.get<{ incidents: AgentIncident[]; total: number }>('/v1/incidents', { params }).then((r) => r.data)
   },
 
@@ -23,7 +23,7 @@ export const eventsApi = {
     return client.patch(`/v1/incidents/${incidentId}/resolve`, { reason, notes }).then(() => undefined)
   },
 
-  getAlerts(params?: { source?: string; severity?: string; limit?: number; offset?: number }): Promise<{ alerts: AgentAlert[]; total: number }> {
+  getAlerts(params?: { source?: string; severity?: string; search?: string; limit?: number; offset?: number }): Promise<{ alerts: AgentAlert[]; total: number }> {
     return client.get<{ alerts: AgentAlert[]; total: number }>('/v1/alerts', { params }).then((r) => r.data)
   },
 }

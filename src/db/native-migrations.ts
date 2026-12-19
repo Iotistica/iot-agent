@@ -14,6 +14,8 @@ import { migration as assetTemplatePriorityEnabled } from './migrations/20261213
 import { migration as createEquipmentTypes } from './migrations/20261213050000_create_equipment_types.js';
 import { migration as createUnitConversionRules } from './migrations/20261215010000_create_unit_conversion_rules.js';
 import { migration as assetBindingProvisionalId } from './migrations/20261214010000_asset_binding_provisional_id.js';
+import { migration as createMqttBrokers } from './migrations/20261217010000_create_mqtt_brokers.js';
+import { migration as addMqttBrokerTopicFilter } from './migrations/20261217020000_add_mqtt_broker_topic_filter.js';
 
 export const nativeMigrations: NativeSqliteMigration[] = [
 	squashedInitialSchema,
@@ -31,4 +33,6 @@ export const nativeMigrations: NativeSqliteMigration[] = [
 	createEquipmentTypes,
 	createUnitConversionRules,
 	assetBindingProvisionalId,
+	createMqttBrokers,
+	addMqttBrokerTopicFilter,
 ];

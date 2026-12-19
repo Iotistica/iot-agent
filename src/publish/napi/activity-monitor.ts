@@ -1,4 +1,5 @@
 import * as path from 'path';
+import { PublishSubscriptionsModel } from '../../db/models/index.js';
 
 // ── Types (re-exported for callers) ──────────────────────────────────────────
 
@@ -239,7 +240,9 @@ class ActivityMonitorBridge {
 	}
 
 	getPointStats(): PointStats {
-		return JSON.parse(this.native.getPointStats());
+		const stats: PointStats = JSON.parse(this.native.getPointStats());
+		try { stats.subscriptions = PublishSubscriptionsModel.countEnabled(); } catch {}
+		return stats;
 	}
 
 	getPointHistory(key: string): PointHistorySample[] {

@@ -34,7 +34,7 @@ import type { MarketplaceImage } from '../containers/types.js';
 import { MarketplaceCategoriesModel } from '../db/models/marketplace-categories.model.js';
 import { DeviceCandidateStrategySchema } from '../discovery/devices/device-candidates.js';
 import { OPCUAConnectionSchema } from '../plugins/opcua/types.js';
-import { configuredPointsRouter } from './configured-points.js';
+import { configuredPointsRouter, getConfiguredPointsTotal } from './configured-points.js';
 import { assetPreviewRequestSchema, assetConfirmRequestSchema, previewAssets, confirmAssets } from '../discovery/assets/asset-preview.js';
 
 export const router = express.Router();
@@ -4046,7 +4046,8 @@ router.delete('/v1/admin/sessions/:token', (req: Request, res: Response, next: N
 
 // ── MQTT Broker Monitor (/v1/mqtt/*) ──────────────────────────────────────────
 
-import { BrokerMonitorService } from '../mqtt/monitor.js';
+import { BrokerMonitorService, BrokerMonitorRegistry } from '../mqtt/monitor.js';
+import { MqttBrokerModel } from '../db/models/mqtt-broker.model.js';
 
 // ── MQTT Users (/v1/mqtt/users) ───────────────────────────────────────────────
 // Users are stored in the mqtt_users SQLite table so they survive builds and
@@ -4143,30 +4144,135 @@ router.post('/v1/mqtt/users/admin/reset-password', requireRole('admin'), async (
 		}
 
 		try {
-			BrokerMonitorService.getInstance().updateCredentials(bootstrapUsername, password);
+			BrokerMonitorRegistry.getActiveMonitor().updateCredentials(bootstrapUsername, password);
 		} catch { /* non-fatal */ }
 
 		res.json({ ok: true, username: bootstrapUsername });
 	} catch (err) { next(err); }
 });
 
+// ── MQTT Brokers CRUD (/v1/mqtt/brokers) ─────────────────────────────────────
+
+router.get('/v1/mqtt/brokers', (_req: Request, res: Response, next: NextFunction) => {
+	try {
+		const brokers = MqttBrokerModel.getAll();
+		const activeBrokerId = BrokerMonitorRegistry.getActiveBrokerId();
+		res.json({ brokers, activeBrokerId });
+	} catch (err) { next(err); }
+});
+
+router.post('/v1/mqtt/brokers', requireRole('admin'), (req: Request, res: Response, next: NextFunction) => {
+	try {
+		const { name, url, username, password, topicFilter } = req.body ?? {};
+		if (!name || typeof name !== 'string') return res.status(400).json({ error: '"name" is required' });
+		if (!url || typeof url !== 'string') return res.status(400).json({ error: '"url" is required' });
+		const broker = MqttBrokerModel.create({
+			name: name.trim(),
+			url: url.trim(),
+			username: username || undefined,
+			password: password || undefined,
+			topicFilter: topicFilter ? String(topicFilter).trim() : undefined,
+		});
+		res.status(201).json(broker);
+	} catch (err) { next(err); }
+});
+
+router.put('/v1/mqtt/brokers/:id', requireRole('admin'), (req: Request, res: Response, next: NextFunction) => {
+	try {
+		const id = Number(req.params.id);
+		if (!Number.isFinite(id)) return res.status(400).json({ error: 'Invalid broker id' });
+		const { name, url, username, password, topicFilter } = req.body ?? {};
+		const updated = MqttBrokerModel.update(id, {
+			...(name !== undefined ? { name: String(name).trim() } : {}),
+			...(url !== undefined ? { url: String(url).trim() } : {}),
+			...(username !== undefined ? { username: username ?? null } : {}),
+			...(password !== undefined ? { password: password ?? null } : {}),
+			...(topicFilter !== undefined ? { topicFilter: topicFilter ? String(topicFilter).trim() : null } : {}),
+		});
+		if (!updated) return res.status(404).json({ error: 'Broker not found' });
+
+		if (BrokerMonitorRegistry.getActiveBrokerId() === id) {
+			BrokerMonitorRegistry.switchTo(id);
+		}
+		res.json(updated);
+	} catch (err) { next(err); }
+});
+
+router.delete('/v1/mqtt/brokers/:id', requireRole('admin'), (req: Request, res: Response, next: NextFunction) => {
+	try {
+		const id = Number(req.params.id);
+		if (!Number.isFinite(id)) return res.status(400).json({ error: 'Invalid broker id' });
+		const broker = MqttBrokerModel.getById(id);
+		if (!broker) return res.status(404).json({ error: 'Broker not found' });
+		if (broker.isLocal) return res.status(400).json({ error: 'Cannot delete the local broker' });
+		if (BrokerMonitorRegistry.getActiveBrokerId() === id) {
+			const local = MqttBrokerModel.getLocal();
+			if (local) BrokerMonitorRegistry.switchTo(local.id);
+		}
+		MqttBrokerModel.delete(id);
+		res.json({ ok: true });
+	} catch (err) { next(err); }
+});
+
+router.post('/v1/mqtt/brokers/:id/connect', requireRole('operator'), (req: Request, res: Response, next: NextFunction) => {
+	try {
+		const id = Number(req.params.id);
+		if (!Number.isFinite(id)) return res.status(400).json({ error: 'Invalid broker id' });
+		BrokerMonitorRegistry.switchTo(id);
+		res.json({ ok: true, activeBrokerId: id });
+	} catch (err) { next(err); }
+});
+
+router.post('/v1/mqtt/brokers/:id/test', requireRole('operator'), (req: Request, res: Response) => {
+	const id = Number(req.params.id);
+	const broker = Number.isFinite(id) ? MqttBrokerModel.getById(id) : null;
+	if (!broker) return res.status(404).json({ ok: false, error: 'Broker not found' });
+
+	const username = broker.username ?? (broker.isLocal ? (process.env.MQTT_USERNAME || undefined) : undefined);
+	const password = broker.password ?? (broker.isLocal ? (process.env.MQTT_PASSWORD || undefined) : undefined);
+
+	import('mqtt').then(({ default: mqtt }) => {
+		let settled = false;
+		const client = mqtt.connect(broker.url, {
+			clientId: `iotistica-test-${Math.random().toString(36).slice(2, 8)}`,
+			clean: true,
+			reconnectPeriod: 0,
+			connectTimeout: 8000,
+			username,
+			password,
+		});
+		const finish = (ok: boolean, error?: string) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			client.end(true);
+			res.json({ ok, ...(error ? { error } : {}) });
+		};
+		const timer = setTimeout(() => finish(false, 'Connection timed out'), 9000);
+		client.on('connect', () => finish(true));
+		client.on('error', (err: Error) => finish(false, err.message));
+	}).catch((err: Error) => res.status(500).json({ ok: false, error: err.message }));
+});
+
+// ── MQTT Broker Monitor (/v1/mqtt/broker/*) ──────────────────────────────────
+
 router.get('/v1/mqtt/broker/status', (_req: Request, res: Response) => {
-	const monitor = BrokerMonitorService.getInstance();
-	res.json(monitor.getStatus());
+	const monitor = BrokerMonitorRegistry.getActiveMonitor();
+	res.json({ ...monitor.getStatus(), activeBrokerId: BrokerMonitorRegistry.getActiveBrokerId() });
 });
 
 router.get('/v1/mqtt/broker/metrics', (_req: Request, res: Response) => {
-	const monitor = BrokerMonitorService.getInstance();
+	const monitor = BrokerMonitorRegistry.getActiveMonitor();
 	res.json(monitor.getMetrics());
 });
 
 router.get('/v1/mqtt/broker/topic-tree', (_req: Request, res: Response) => {
-	const monitor = BrokerMonitorService.getInstance();
+	const monitor = BrokerMonitorRegistry.getActiveMonitor();
 	res.json(monitor.getTopicTree());
 });
 
 router.get('/v1/mqtt/topics', (_req: Request, res: Response) => {
-	const monitor = BrokerMonitorService.getInstance();
+	const monitor = BrokerMonitorRegistry.getActiveMonitor();
 	res.json(monitor.getTopics());
 });
 
@@ -4176,7 +4282,7 @@ router.get('/v1/mqtt/topics', (_req: Request, res: Response) => {
 router.get('/v1/mqtt/broker/history', (req: Request, res: Response) => {
 	const topic = typeof req.query.topic === 'string' ? req.query.topic : '';
 	if (!topic.trim()) return res.status(400).json({ error: '"topic" query param is required' });
-	const monitor = BrokerMonitorService.getInstance();
+	const monitor = BrokerMonitorRegistry.getActiveMonitor();
 	monitor.watchTopic(topic);
 	const entries = monitor.getHistory(topic).map(({ text: _text, ...rest }) => rest);
 	res.json({ topic, entries });
@@ -4188,7 +4294,7 @@ router.get('/v1/mqtt/broker/history/:id', (req: Request, res: Response) => {
 	if (!topic.trim() || !Number.isFinite(id)) {
 		return res.status(400).json({ error: '"topic" query param and numeric id are required' });
 	}
-	const entry = BrokerMonitorService.getInstance().getHistoryEntry(topic, id);
+	const entry = BrokerMonitorRegistry.getActiveMonitor().getHistoryEntry(topic, id);
 	if (!entry) return res.status(404).json({ error: 'History entry not found (topic not watched, or entry evicted)' });
 	res.json(entry);
 });
@@ -4235,16 +4341,19 @@ router.post('/v1/mqtt/broker/test', requireRole('operator'), (req: Request, res:
 	}).catch((err: Error) => res.status(500).json({ ok: false, error: err.message }));
 });
 
+// Legacy config endpoint — redirects to broker CRUD. Kept for backward compat
+// with older frontends that may still call it.
 router.patch('/v1/mqtt/broker/config', requireRole('admin'), async (req: Request, res: Response, next: NextFunction) => {
 	try {
 		const { url } = req.body ?? {};
 		if (typeof url !== 'string' || !url.trim()) {
 			return res.status(400).json({ error: '"url" (string) is required' });
 		}
-		await actions.updateSettings({
-			mqttMonitor: { url: url.trim() },
-		});
-		const monitor = BrokerMonitorService.getInstance();
+		const activeBrokerId = BrokerMonitorRegistry.getActiveBrokerId();
+		if (activeBrokerId != null) {
+			MqttBrokerModel.update(activeBrokerId, { url: url.trim() });
+		}
+		const monitor = BrokerMonitorRegistry.getActiveMonitor();
 		monitor.reconfigure(url.trim(), process.env.MQTT_USERNAME ?? 'admin', process.env.MQTT_PASSWORD ?? '');
 		return res.status(200).json({ ok: true });
 	} catch (error) {
@@ -4343,7 +4452,9 @@ router.get('/v1/pipeline/explorer-health', async (_req: Request, res: Response) 
 		try { value = await ExplorerBufferModel.getExplorerDestinationQueue(); } catch { /* unavailable */ }
 		explorerQueueCache = { at: Date.now(), value };
 	}
-	res.json({ ...activityMonitor.getExplorerHealth(), ...explorerNativeSnapshot(), destinationQueue: explorerQueueCache.value });
+	let configuredTotal = 0;
+	try { configuredTotal = getConfiguredPointsTotal(); } catch { /* unavailable */ }
+	res.json({ ...activityMonitor.getExplorerHealth(), ...explorerNativeSnapshot(), destinationQueue: explorerQueueCache.value, configuredTotal });
 });
 
 router.get('/v1/pipeline/overview', (_req: Request, res: Response) => {

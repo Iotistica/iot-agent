@@ -90,7 +90,7 @@ const columns: TableColumnType<Endpoint>[] = [
   { title: 'Status', key: 'status', width: 130 },
   { title: 'Last Seen', key: 'last_seen', width: 100 },
   { title: 'Connection', key: 'connection', ellipsis: true },
-  { title: 'Rate', key: 'poll_interval', width: 90 },
+  { title: 'Points', key: 'pointCount', width: 90 },
     { title: 'Enabled', key: 'enabled', width: 90, sorter: (a: Endpoint, b: Endpoint) => Number(a.enabled) - Number(b.enabled) },
   { title: 'Actions', key: 'actions', width: 100, fixed: 'right' },
 ]
@@ -125,12 +125,6 @@ function timeSince(ts: string | number | null | undefined): string {
 }
 
 // ── Connection summary ────────────────────────────────────────────────────────
-
-function fmtInterval(ms: number): string {
-  if (ms >= 60_000) return `${ms / 60_000}m`
-  if (ms >= 1_000) return `${ms / 1_000}s`
-  return `${ms}ms`
-}
 
 function connSummary(ep: Endpoint): string {
   const c = ep.connection
@@ -708,10 +702,8 @@ onUnmounted(() => {
           />
         </template>
 
-        <template v-else-if="column.key === 'poll_interval'">
-          <span v-if="record.protocol === 'opcua' && record.connection?.useSubscription !== false"
-            style="color: var(--text-tertiary); font-size: 12px">{{ fmtInterval(record.connection?.publishingInterval ?? 1000) }} pub</span>
-          <span v-else style="color: var(--text-tertiary); font-size: 12px">{{ fmtInterval(record.poll_interval) }}</span>
+        <template v-else-if="column.key === 'pointCount'">
+          <span style="color: var(--text-secondary); font-size: 13px">{{ record.pointCount?.toLocaleString() ?? '—' }}</span>
         </template>
 
         <template v-else-if="column.key === 'actions'">
@@ -739,7 +731,7 @@ onUnmounted(() => {
     </a-card>
       </a-tab-pane>
       <!-- ── Discovery Rules tab ──────────────────────────────────────────── -->
-      <a-tab-pane key="discovery" tab="Discovery Rules">
+      <a-tab-pane key="discovery" tab="Discovery">
         <div class="heading">
           <p>Scheduled protocol scans — runs automatically, or trigger manually.</p>
           <div class="header-actions">

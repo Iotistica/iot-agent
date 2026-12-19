@@ -33,6 +33,7 @@ export class AgentAlertModel {
 	static list(filters: {
 		source?: EventSource | EventSource[];
 		severity?: string;
+		search?: string;
 		from?: number;
 		to?: number;
 		limit?: number;
@@ -48,6 +49,7 @@ export class AgentAlertModel {
 			args.push(...sources);
 		}
 		if (filters.severity)    { where.push('severity = ?');    args.push(filters.severity); }
+		if (filters.search)      { where.push('message LIKE ?');  args.push(`%${filters.search}%`); }
 		if (filters.from != null){ where.push('created_at >= ?'); args.push(filters.from); }
 		if (filters.to   != null){ where.push('created_at <= ?'); args.push(filters.to); }
 

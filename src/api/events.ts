@@ -40,6 +40,7 @@ eventsRouter.get('/v1/events', (req: Request, res: Response, next: NextFunction)
 			source:      parseSources(req.query.source as string | undefined),
 			fingerprint: req.query.fingerprint as string | undefined,
 			severity:    req.query.severity    as string | undefined,
+			search:      req.query.search      as string | undefined,
 			from:  req.query.from  ? Number(req.query.from)   : undefined,
 			to:    req.query.to    ? Number(req.query.to)     : undefined,
 			limit: req.query.limit ? Number(req.query.limit)  : undefined,
@@ -87,6 +88,7 @@ eventsRouter.get('/v1/incidents', (req: Request, res: Response, next: NextFuncti
 			source:   parseSources(req.query.source as string | undefined),
 			status:   req.query.status   as string | undefined,
 			severity: req.query.severity as string | undefined,
+			search:   req.query.search   as string | undefined,
 			from:  req.query.from  ? Number(req.query.from)   : undefined,
 			to:    req.query.to    ? Number(req.query.to)     : undefined,
 			limit: req.query.limit ? Number(req.query.limit)  : undefined,
@@ -137,6 +139,7 @@ eventsRouter.get('/v1/alerts', (req: Request, res: Response, next: NextFunction)
 		const result = AgentAlertModel.list({
 			source:   parseSources(req.query.source as string | undefined),
 			severity: req.query.severity as string | undefined,
+			search:   req.query.search   as string | undefined,
 			from:  req.query.from  ? Number(req.query.from)   : undefined,
 			to:    req.query.to    ? Number(req.query.to)     : undefined,
 			limit: req.query.limit ? Number(req.query.limit)  : undefined,

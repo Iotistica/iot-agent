@@ -46,6 +46,7 @@ export class AgentEventModel {
 		source?: EventSource | EventSource[];
 		fingerprint?: string;
 		severity?: string;
+		search?: string;
 		from?: number;
 		to?: number;
 		limit?: number;
@@ -62,6 +63,7 @@ export class AgentEventModel {
 		}
 		if (filters.fingerprint) { where.push('fingerprint = ?'); args.push(filters.fingerprint); }
 		if (filters.severity)    { where.push('severity = ?');    args.push(filters.severity); }
+		if (filters.search)      { where.push('message LIKE ?');  args.push(`%${filters.search}%`); }
 		if (filters.from != null){ where.push('timestamp_ms >= ?'); args.push(filters.from); }
 		if (filters.to   != null){ where.push('timestamp_ms <= ?'); args.push(filters.to); }
 

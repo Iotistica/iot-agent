@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import type { AlertBus as EventBus } from '../alerts/alert-bus.js';
@@ -6,6 +6,7 @@ import type { AgentLogger } from '../logging/agent-logger.js';
 import { LogComponents } from '../logging/types.js';
 
 const HEARTBEAT_FILENAME = 'lifecycle-heartbeat.json';
+const runId = process.env.INVOCATION_ID || randomUUID().slice(0, 8);
 
 interface HeartbeatData {
 	running: boolean;
@@ -51,7 +52,7 @@ function detectUnexpectedShutdown(): void {
 				source: 'system',
 				category: 'lifecycle',
 				severity: 'warning',
-				message: `Unexpected shutdown detected — previous process (PID ${prev.pid}, invocation ${prev.invocationId}) did not shut down cleanly`,
+				message: `Unexpected shutdown detected — previous process (PID ${prev.pid}, run ${prev.invocationId}) did not shut down cleanly`,
 				fingerprint: 'system:unexpected-shutdown',
 				metadata: {
 					...processMetadata(),
@@ -72,7 +73,7 @@ function writeHeartbeat(running: boolean): void {
 		running,
 		pid: process.pid,
 		startedAt,
-		invocationId: process.env.INVOCATION_ID || 'unknown',
+		invocationId: runId,
 		nodeVersion: process.version,
 	};
 	try {
@@ -94,12 +95,12 @@ export function initLifecycleEvents(eventBus: EventBus, agentLogger?: AgentLogge
 	detectUnexpectedShutdown();
 	writeHeartbeat(true);
 
-	const invocationId = process.env.INVOCATION_ID || 'unknown';
+	const invocationId = runId;
 	bus.submit({
 		source: 'system',
 		category: 'lifecycle',
 		severity: 'info',
-		message: `Agent started (PID ${process.pid}, invocation ${invocationId})`,
+		message: `Agent started (PID ${process.pid}, run ${invocationId})`,
 		fingerprint: `system:startup:${invocationId}`,
 		metadata: processMetadata(),
 	});
@@ -108,7 +109,7 @@ export function initLifecycleEvents(eventBus: EventBus, agentLogger?: AgentLogge
 export function emitShutdown(signal: string, exitCode: number): void {
 	if (!bus) return;
 	const uptimeMs = Date.now() - startedAt;
-	const invocationId = process.env.INVOCATION_ID || 'unknown';
+	const invocationId = runId;
 	bus.submit({
 		source: 'system',
 		category: 'lifecycle',

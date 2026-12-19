@@ -85,6 +85,7 @@ export class AgentIncidentModel {
 		source?: EventSource | EventSource[];
 		status?: string;
 		severity?: string;
+		search?: string;
 		from?: number;
 		to?: number;
 		limit?: number;
@@ -101,6 +102,7 @@ export class AgentIncidentModel {
 		}
 		if (filters.status)      { where.push('i.status = ?');     args.push(filters.status); }
 		if (filters.severity)    { where.push('i.severity = ?');   args.push(filters.severity); }
+		if (filters.search)      { where.push(`EXISTS (SELECT 1 FROM agent_events e WHERE e.fingerprint = i.fingerprint AND e.message LIKE ?)`); args.push(`%${filters.search}%`); }
 		if (filters.from != null){ where.push('i.first_seen >= ?'); args.push(filters.from); }
 		if (filters.to   != null){ where.push('i.first_seen <= ?'); args.push(filters.to); }
 
