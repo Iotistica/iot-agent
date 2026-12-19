@@ -1,3 +1,28 @@
+//! Native publish pipeline — receives ingestion batches, routes through
+//! per-subscription bindings (source filter, throttle, format/serialize/compress),
+//! and dispatches DeliveryItems to destination workers.
+//!
+//! # Supported features (OPC UA → MQTT)
+//! - Source filtering (include/exclude devices)
+//! - Per-point min-interval throttling
+//! - Payload formats: tags, ecp, custom, ml (structural only)
+//! - Quality filtering (filter_bad_quality in ecp format)
+//! - Zstd compression
+//! - Multi-destination fan-out
+//! - Chunking by readings count and packet size
+//! - Persistent buffering and retry on delivery failure
+//!
+//! # Features requiring TypeScript hot-path (not yet native)
+//! - Anomaly detection: cdylib N-API addon, needs Node.js runtime
+//! - Schema drift detection: implemented in TypeScript only
+//! - ML dataset integration: feature enrichment happens in TS PublishManager
+//! - Device context resolution: external node/group lookup from TS layer
+//! - `timestamp_iso` population: currently set to None (TS sets from batch metadata)
+//!
+//! Bindings with these features configured will produce warnings via
+//! `check_unsupported_features()` so they are not silently bypassed.
+
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Instant;
@@ -7,6 +32,7 @@ use iotistica_runtime_core::telemetry::IngestionBatch;
 use iotistica_runtime_publishing::engine::DeliveryItem;
 use iotistica_runtime_publishing::routing::batch_router::{BatchRouter, RoutedSubscription};
 use iotistica_runtime_publishing::routing::format_bridge::BatchContext;
+use iotistica_runtime_publishing::routing::RouteBinding;
 use serde_json::Value;
 
 use crate::configuration::ConfigStore;
@@ -174,6 +200,26 @@ fn chunks_to_items(routed: RoutedSubscription) -> Vec<DeliveryItem> {
         .collect()
 }
 
+/// Returns warning strings for features configured on a binding that the native
+/// pipeline does not yet support. These features are handled by the TypeScript
+/// hot-path; the native path will silently skip them without this check.
+pub fn check_unsupported_features(binding: &RouteBinding) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if binding.dataset_config.is_some() {
+        warnings.push(format!(
+            "subscription {}: dataset_config is set but ML dataset integration is not supported on the native pipeline",
+            binding.subscription_id,
+        ));
+    }
+    if binding.payload_format == "ml" && binding.ml_schema.is_some() {
+        warnings.push(format!(
+            "subscription {}: ML payload format requires feature enrichment from the TypeScript pipeline",
+            binding.subscription_id,
+        ));
+    }
+    warnings
+}
+
 fn epoch_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -194,6 +240,7 @@ pub fn run_pipeline(
 
     let mut router = BatchRouter::new();
     let mut next_delivery_id: u64 = 1;
+    let mut warned_subscriptions: HashSet<u32> = HashSet::new();
 
     loop {
         let batch = match rx.recv_timeout(Duration::from_millis(50)) {
@@ -225,6 +272,16 @@ pub fn run_pipeline(
                 continue;
             }
         };
+
+        for cb in &ep_bindings.bindings {
+            let sub_id = cb.binding.subscription_id;
+            if !warned_subscriptions.contains(&sub_id) {
+                for warning in check_unsupported_features(&cb.binding) {
+                    eprintln!("[native-pipeline] WARNING: {warning}");
+                    warned_subscriptions.insert(sub_id);
+                }
+            }
+        }
 
         let context = BatchContext {
             endpoint_name: ep_bindings.config.endpoint_name.clone(),

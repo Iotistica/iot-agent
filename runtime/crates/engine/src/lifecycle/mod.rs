@@ -555,10 +555,12 @@ async fn run_report_collector(
                 }
                 DeliveryOutcome::Uncertain { .. } => {
                     accounting.items_uncertain.fetch_add(1, Ordering::Relaxed);
-                    // Uncertain = fire-and-forget (e.g. MQTT QoS 0). The message
-                    // was already sent to the wire — buffering it would only
-                    // create duplicates on retry. Ack buffered retries for the
-                    // same reason: re-sending still yields Uncertain.
+                    // Uncertain = genuinely unknown delivery outcome. The
+                    // destination could not determine whether the message was
+                    // delivered. Do not buffer fresh items (we have no reason to
+                    // believe delivery failed). Ack buffered retries to avoid
+                    // infinite retry loops on destinations that always return
+                    // Uncertain.
                     if let (Some(rid), Some(lease)) = (buffer_record_id, lease_id.as_ref()) {
                         to_ack.push((rid, lease.clone()));
                     }

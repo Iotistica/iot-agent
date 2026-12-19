@@ -1146,7 +1146,7 @@ fn mqtt_destination_connects_to_emqx() {
 }
 
 #[test]
-fn mqtt_qos0_returns_uncertain_on_live_broker() {
+fn mqtt_qos0_returns_accepted_on_live_broker() {
     if !emqx_available() {
         eprintln!("EMQX not available on port 1884 — skipping");
         return;
@@ -1172,8 +1172,8 @@ fn mqtt_qos0_returns_uncertain_on_live_broker() {
         let outcomes = dest.deliver(&items).await;
         assert_eq!(outcomes.len(), 1);
         match &outcomes[0] {
-            DeliveryOutcome::Uncertain { .. } => {}
-            other => panic!("expected Uncertain for QoS 0, got {other:?}"),
+            DeliveryOutcome::Accepted { .. } => {}
+            other => panic!("expected Accepted for QoS 0, got {other:?}"),
         }
 
         dest.disconnect().await.unwrap();
@@ -1225,30 +1225,19 @@ fn mqtt_qos0_does_not_trigger_persistent_buffer() {
     let sink = orch.sink();
     sink.accept(make_batch("ep-1", 20)).unwrap();
 
-    // Wait for uncertain deliveries
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let (_, acc) = orch.stats();
-        if acc.items_uncertain > 0 {
-            break;
-        }
-        if Instant::now() > deadline {
-            let (_, acc) = orch.stats();
-            panic!("timeout: uncertain={}", acc.items_uncertain);
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    // Wait for accepted deliveries
+    assert!(wait_for_deliveries(&orch, 1, Duration::from_secs(10)));
 
     // Give report collector time to process
     std::thread::sleep(Duration::from_millis(200));
 
     let (_, acc) = orch.stats();
     eprintln!(
-        "QoS 0 no-buffer: uncertain={}, buffered={}, retryable_fail={}",
-        acc.items_uncertain, acc.items_buffered, acc.items_retryable_fail,
+        "QoS 0 no-buffer: accepted={}, buffered={}, retryable_fail={}",
+        acc.items_accepted, acc.items_buffered, acc.items_retryable_fail,
     );
-    assert!(acc.items_uncertain > 0, "QoS 0 should produce Uncertain outcomes");
-    assert_eq!(acc.items_buffered, 0, "QoS 0 Uncertain must NOT trigger persistent buffer");
+    assert!(acc.items_accepted > 0, "QoS 0 should produce Accepted outcomes");
+    assert_eq!(acc.items_buffered, 0, "QoS 0 must NOT trigger persistent buffer");
     assert_eq!(acc.items_retryable_fail, 0);
 
     orch.shutdown();
@@ -1570,4 +1559,93 @@ fn mqtt_multi_batch_sustained_delivery() {
     assert!(acc.items_accepted > 0 || acc.items_confirmed > 0);
 
     orch.shutdown();
+}
+
+// ── Unsupported-feature detection ──
+
+#[test]
+fn unsupported_feature_detection_dataset_config() {
+    let mut binding = RouteBinding {
+        subscription_id: 42,
+        destination_id: 1,
+        address: "test/topic".into(),
+        payload_format: "tags".into(),
+        filter_bad_quality: false,
+        compress: false,
+        compression_level: 3,
+        max_readings_per_chunk: 1000,
+        max_packet_size_bytes: None,
+        source_filter: SourceFilter::default(),
+        min_interval_ms: 0,
+        ml_schema: None,
+        context: None,
+        dataset_config: Some(iotistica_runtime_publishing::DatasetConfig {
+            id: "ds-1".into(),
+            name: "test-dataset".into(),
+            window_secs: None,
+            missing_values: None,
+            normalization: None,
+            exclude_bad_quality: None,
+            remove_outliers: None,
+            outlier_method: None,
+            output_format: None,
+        }),
+    };
+
+    let warnings = crate::pipeline::check_unsupported_features(&binding);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("dataset_config"));
+    assert!(warnings[0].contains("42"));
+
+    binding.dataset_config = None;
+    let warnings = crate::pipeline::check_unsupported_features(&binding);
+    assert!(warnings.is_empty());
+}
+
+#[test]
+fn unsupported_feature_detection_ml_format() {
+    let binding = RouteBinding {
+        subscription_id: 7,
+        destination_id: 1,
+        address: "test/ml".into(),
+        payload_format: "ml".into(),
+        filter_bad_quality: false,
+        compress: false,
+        compression_level: 3,
+        max_readings_per_chunk: 1000,
+        max_packet_size_bytes: None,
+        source_filter: SourceFilter::default(),
+        min_interval_ms: 0,
+        ml_schema: Some("schema-v1".into()),
+        context: None,
+        dataset_config: None,
+    };
+
+    let warnings = crate::pipeline::check_unsupported_features(&binding);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("ML payload format"));
+    assert!(warnings[0].contains("7"));
+}
+
+#[test]
+fn unsupported_feature_detection_clean_binding() {
+    let binding = RouteBinding {
+        subscription_id: 1,
+        destination_id: 1,
+        address: "test/topic".into(),
+        payload_format: "tags".into(),
+        filter_bad_quality: false,
+        compress: false,
+        compression_level: 3,
+        max_readings_per_chunk: 1000,
+        max_packet_size_bytes: None,
+        source_filter: SourceFilter::default(),
+        min_interval_ms: 0,
+        ml_schema: None,
+        context: None,
+        dataset_config: None,
+    };
+
+    let warnings = crate::pipeline::check_unsupported_features(&binding);
+    assert!(warnings.is_empty(), "clean binding should produce no warnings");
 }

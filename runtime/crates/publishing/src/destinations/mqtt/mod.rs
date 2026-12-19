@@ -7,20 +7,23 @@
 //!
 //! # Acknowledgment semantics
 //!
+//! All QoS levels return `Accepted` on successful `client.publish()` — the
+//! message was accepted into rumqttc's internal queue and will be delivered
+//! when the connection is available.
+//!
 //! | QoS | Outcome | Meaning |
 //! |-----|---------|---------|
-//! | 0 | `Uncertain` | Fire-and-forget. Message handed to OS socket buffer — no broker ack. Not buffered for retry. |
-//! | 1 | `Accepted` | Message accepted into rumqttc's internal queue. The client handles PUBACK internally but `deliver()` returns *before* the broker acknowledges. |
-//! | 2 | `Accepted` | Same as QoS 1 — accepted into client queue, PUBCOMP handled internally. |
+//! | 0 | `Accepted` | Queued in client. Sent fire-and-forget when connected — no broker ack. |
+//! | 1 | `Accepted` | Queued in client. PUBACK handled internally by rumqttc. |
+//! | 2 | `Accepted` | Queued in client. PUBCOMP handled internally by rumqttc. |
 //!
-//! **Limitation:** For QoS 1/2, `Accepted` means the message is in the rumqttc
-//! client queue, NOT that the broker has acknowledged it. True end-to-end
-//! confirmation would require correlating each publish with its PUBACK/PUBCOMP
-//! in the event loop and returning `Confirmed` only after the broker responds.
-//! This is a known gap — rumqttc's `AsyncClient::publish` returns when the
-//! message is queued, not when the broker acks. A future enhancement could
-//! track in-flight packet IDs to upgrade `Accepted` → `Confirmed` on broker
-//! ack, but that is deferred to avoid expanding the architecture.
+//! **Limitation:** `Accepted` means the message is in the rumqttc client
+//! queue, NOT that the broker has acknowledged it. True end-to-end
+//! `Confirmed` would require correlating each publish with its PUBACK/PUBCOMP
+//! in the event loop. rumqttc's `AsyncClient::publish` returns on queue
+//! admission, not on broker ack. A future enhancement could track in-flight
+//! packet IDs to upgrade `Accepted` → `Confirmed`, but this is deferred to
+//! avoid expanding the architecture.
 //!
 //! Requires the `mqtt` feature flag on this crate.
 
@@ -242,21 +245,13 @@ mod inner {
                     .await
                     {
                         Ok(Ok(_)) => {
-                            // rumqttc queues the message in its internal buffer.
-                            // QoS 0: fire-and-forget — no broker ack.
-                            // QoS 1/2: client handles PUBACK internally.
-                            match qos {
-                                QoS::AtMostOnce => {
-                                    outcomes.push(DeliveryOutcome::Uncertain {
-                                        bytes: payload_len,
-                                    });
-                                }
-                                _ => {
-                                    outcomes.push(DeliveryOutcome::Accepted {
-                                        bytes: payload_len,
-                                    });
-                                }
-                            }
+                            // rumqttc accepted the message into its internal queue.
+                            // This is a definite client-side acceptance regardless of
+                            // QoS — the message will be delivered when the connection
+                            // is available. Accepted is correct for all QoS levels.
+                            outcomes.push(DeliveryOutcome::Accepted {
+                                bytes: payload_len,
+                            });
                         }
                         Ok(Err(e)) => {
                             outcomes.push(DeliveryOutcome::RetryableFailure {
@@ -380,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    fn qos0_returns_uncertain() {
+    fn qos0_returns_accepted() {
         let config = MqttConfig {
             name: "qos-test".into(),
             host: "127.0.0.1".into(),
@@ -396,11 +391,11 @@ mod tests {
             let items = vec![DeliveryItem::new("test/topic", b"qos0".to_vec(), 1)];
             let outcomes = dest.deliver(&items).await;
             assert_eq!(outcomes.len(), 1);
-            // QoS 0 to unreachable broker — either Uncertain or RetryableFailure
+            // QoS 0 to unreachable broker — Accepted (queued in client) or RetryableFailure
             match &outcomes[0] {
-                DeliveryOutcome::Uncertain { .. }
+                DeliveryOutcome::Accepted { .. }
                 | DeliveryOutcome::RetryableFailure { .. } => {}
-                other => panic!("expected Uncertain or RetryableFailure, got {other:?}"),
+                other => panic!("expected Accepted or RetryableFailure, got {other:?}"),
             }
             dest.disconnect().await.ok();
         });
@@ -424,11 +419,11 @@ mod tests {
                 .with_option("qos", "0");
             let outcomes = dest.deliver(&[item]).await;
             assert_eq!(outcomes.len(), 1);
-            // With QoS 0 override, success should be Uncertain (not Accepted)
+            // QoS 0 override — still Accepted (client queue admission) or RetryableFailure
             match &outcomes[0] {
-                DeliveryOutcome::Uncertain { .. }
+                DeliveryOutcome::Accepted { .. }
                 | DeliveryOutcome::RetryableFailure { .. } => {}
-                other => panic!("expected Uncertain or RetryableFailure, got {other:?}"),
+                other => panic!("expected Accepted or RetryableFailure, got {other:?}"),
             }
             dest.disconnect().await.ok();
         });

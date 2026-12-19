@@ -2376,3 +2376,185 @@ async fn forced_shutdown_aborts_worker_task() {
         elapsed
     );
 }
+
+// ── Payload compatibility: native Rust pipeline wire format ──
+
+fn make_opcua_reading(device: &str, metric: &str, value: f64) -> Value {
+    json!({
+        "deviceName": device,
+        "metric": metric,
+        "value": value,
+        "quality": "GOOD",
+        "timestamp": 1700000000000u64,
+        "pointIdentity": {
+            "normalizedName": format!("{device}/{metric}"),
+            "provisionalPointId": null
+        }
+    })
+}
+
+#[test]
+fn payload_compat_tags_format_wire_structure() {
+    let readings = vec![
+        make_opcua_reading("AHU-01", "SupplyAirTemp", 72.5),
+        make_opcua_reading("AHU-01", "ReturnAirTemp", 68.3),
+    ];
+    let refs: Vec<&Value> = readings.iter().collect();
+    let messages = crate::routing::format_bridge::reconstruct_messages(&refs);
+
+    let binding = make_binding(1, 1);
+    let context = BatchContext {
+        endpoint_name: "opcua-server-1".into(),
+        external_node_name: "building-a".into(),
+        external_group_name: "hvac".into(),
+        timestamp_ms: 1700000000000.0,
+        timestamp_iso: Some("2023-11-14T22:13:20.000Z".into()),
+        protocol: Some("opcua".into()),
+        msg_id: Some("batch-001".into()),
+    };
+
+    let result = crate::routing::format_bridge::format_for_binding(
+        messages, &binding, &context,
+    ).expect("tags format should succeed");
+
+    assert_eq!(result.chunks.len(), 1);
+    assert_eq!(result.total_readings_input, 2);
+    assert_eq!(result.successfully_chunked, 2);
+
+    let json_str = result.chunks[0].json_string.as_ref()
+        .expect("uncompressed chunk should have json_string");
+    let envelope: Value = serde_json::from_str(json_str)
+        .expect("chunk should be valid JSON");
+
+    assert_eq!(envelope["node"], "building-a");
+    assert_eq!(envelope["group"], "hvac");
+    assert_eq!(envelope["timestamp"], 1700000000000.0_f64);
+
+    let tags = envelope["tags"].as_array().expect("tags array");
+    assert_eq!(tags.len(), 2);
+
+    assert_eq!(tags[0]["name"], "AHU-01/SupplyAirTemp");
+    assert_eq!(tags[0]["value"], 72.5);
+    assert!(tags[0].get("rawName").is_some());
+
+    assert_eq!(tags[1]["name"], "AHU-01/ReturnAirTemp");
+    assert_eq!(tags[1]["value"], 68.3);
+}
+
+#[test]
+fn payload_compat_ecp_format_wire_structure() {
+    let readings = vec![
+        make_opcua_reading("AHU-01", "SupplyAirTemp", 72.5),
+    ];
+    let refs: Vec<&Value> = readings.iter().collect();
+    let messages = crate::routing::format_bridge::reconstruct_messages(&refs);
+
+    let mut binding = make_binding(1, 1);
+    binding.payload_format = "ecp".into();
+    let context = make_context();
+
+    let result = crate::routing::format_bridge::format_for_binding(
+        messages, &binding, &context,
+    ).expect("ecp format should succeed");
+
+    assert_eq!(result.chunks.len(), 1);
+    let json_str = result.chunks[0].json_string.as_ref()
+        .expect("uncompressed chunk should have json_string");
+    let envelope: Value = serde_json::from_str(json_str)
+        .expect("chunk should be valid JSON");
+
+    let tags = envelope["tags"].as_array().expect("tags array");
+    assert_eq!(tags.len(), 1);
+
+    assert_eq!(tags[0]["name"], "AHU-01/SupplyAirTemp");
+    assert_eq!(tags[0]["value"], 72.5);
+    assert!(tags[0].get("type").is_some(), "ecp must include numeric type field");
+}
+
+#[test]
+fn payload_compat_bad_quality_filtered_in_ecp() {
+    let readings = vec![
+        make_opcua_reading("AHU-01", "SupplyAirTemp", 72.5),
+        json!({
+            "deviceName": "AHU-01",
+            "metric": "FaultyTemp",
+            "value": 0.0,
+            "quality": "BAD",
+            "timestamp": 1700000000000u64
+        }),
+    ];
+    let refs: Vec<&Value> = readings.iter().collect();
+    let messages = crate::routing::format_bridge::reconstruct_messages(&refs);
+
+    let mut binding = make_binding(1, 1);
+    binding.payload_format = "ecp".into();
+    binding.filter_bad_quality = true;
+    let context = make_context();
+
+    let result = crate::routing::format_bridge::format_for_binding(
+        messages, &binding, &context,
+    ).expect("ecp with filter should succeed");
+
+    let json_str = result.chunks[0].json_string.as_ref()
+        .expect("uncompressed chunk should have json_string");
+    let envelope: Value = serde_json::from_str(json_str)
+        .expect("chunk should be valid JSON");
+    let tags = envelope["tags"].as_array().expect("tags array");
+    assert_eq!(tags.len(), 1, "BAD quality reading should be filtered out");
+    assert_eq!(tags[0]["name"], "AHU-01/SupplyAirTemp");
+}
+
+#[test]
+fn payload_compat_full_router_pipeline() {
+    let batch = make_batch(vec![make_message(
+        "opcua-server-1",
+        vec![
+            make_opcua_reading("AHU-01", "SupplyAirTemp", 72.5),
+            make_opcua_reading("AHU-01", "ReturnAirTemp", 68.3),
+            make_opcua_reading("AHU-02", "SupplyAirTemp", 71.0),
+        ],
+    )]);
+
+    let bindings = vec![
+        CompiledBinding::compile({
+            let mut b = make_binding(1, 10);
+            b.source_filter.include_devices = vec!["AHU-01".into()];
+            b
+        }),
+        CompiledBinding::compile(make_binding(2, 20)),
+    ];
+
+    let mut router = BatchRouter::new();
+    let context = BatchContext {
+        endpoint_name: "opcua-server-1".into(),
+        external_node_name: "site-1".into(),
+        external_group_name: "hvac".into(),
+        timestamp_ms: 1700000000000.0,
+        timestamp_iso: None,
+        protocol: Some("opcua".into()),
+        msg_id: None,
+    };
+
+    let result = router.route_batch(&batch, &bindings, &context, 1_700_000_000_000);
+
+    // Sub 1: device filter → only AHU-01 readings
+    assert_eq!(result.subscriptions[0].readings_after_filter, 2);
+    let br0 = result.subscriptions[0].result.as_ref().expect("sub 1 should succeed");
+    assert_eq!(br0.total_readings_input, 2);
+
+    let json0 = br0.chunks[0].json_string.as_ref().unwrap();
+    let env0: Value = serde_json::from_str(json0).unwrap();
+    let tags0 = env0["tags"].as_array().unwrap();
+    assert_eq!(tags0.len(), 2);
+    assert!(tags0.iter().all(|t| t["name"].as_str().unwrap().starts_with("AHU-01/")));
+
+    // Sub 2: no filter → all 3 readings
+    assert_eq!(result.subscriptions[1].readings_after_filter, 3);
+    let br1 = result.subscriptions[1].result.as_ref().expect("sub 2 should succeed");
+    assert_eq!(br1.total_readings_input, 3);
+
+    let json1 = br1.chunks[0].json_string.as_ref().unwrap();
+    let env1: Value = serde_json::from_str(json1).unwrap();
+    let tags1 = env1["tags"].as_array().unwrap();
+    assert_eq!(tags1.len(), 3);
+}
