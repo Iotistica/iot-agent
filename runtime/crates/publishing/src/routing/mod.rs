@@ -1,9 +1,17 @@
 //! Subscription matching, fan-out, topic resolution, and per-subscription filtering.
 //!
-//! Types here are data-only structs produced by the routing layer and
-//! consumed by the engine to decide which readings reach which destination.
-//! Routing logic (the actual filter evaluation) will be implemented in
-//! Phase 4B; Phase 4A defines only the contracts.
+//! The routing layer operates entirely on borrowed JSON references until
+//! the format boundary, where readings are materialized into owned Values
+//! for publish-core. Filter sets are pre-compiled into HashSets for O(1)
+//! lookups.
+
+pub mod batch_router;
+pub mod filter;
+pub mod format_bridge;
+pub mod source_index;
+pub mod throttle;
+
+use serde_json::Value;
 
 /// Source/device/metric filter mode.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -60,4 +68,40 @@ pub struct RouteBinding {
     /// Minimum interval (ms) between deliveries of the same point.
     /// Zero means no throttling.
     pub min_interval_ms: u32,
+    /// ML schema string for ML payload format.
+    pub ml_schema: Option<String>,
+    /// Per-subscription context included in custom format envelopes.
+    pub context: Option<Value>,
+    /// Dataset configuration for ML/dataset payloads.
+    pub dataset_config: Option<publish_core::DatasetConfig>,
+}
+
+/// Resolve device name from a reading or message Value.
+///
+/// Tries fields in priority order: deviceName, device_name,
+/// resolvedDisplayName, resolved_display_name, sourceDeviceName,
+/// source_device_name. Returns None if no field is present.
+pub fn read_device_name(msg: &Value) -> Option<&str> {
+    msg.get("deviceName")
+        .and_then(Value::as_str)
+        .or_else(|| msg.get("device_name").and_then(Value::as_str))
+        .or_else(|| msg.get("resolvedDisplayName").and_then(Value::as_str))
+        .or_else(|| msg.get("resolved_display_name").and_then(Value::as_str))
+        .or_else(|| msg.get("sourceDeviceName").and_then(Value::as_str))
+        .or_else(|| msg.get("source_device_name").and_then(Value::as_str))
+}
+
+/// Resolve metric name from a reading Value.
+///
+/// Tries fields in priority order: metric, metric_name, nodeName,
+/// name, tag, id. Falls back to "—" if no field is present.
+pub fn read_metric(msg: &Value) -> &str {
+    msg.get("metric")
+        .and_then(Value::as_str)
+        .or_else(|| msg.get("metric_name").and_then(Value::as_str))
+        .or_else(|| msg.get("nodeName").and_then(Value::as_str))
+        .or_else(|| msg.get("name").and_then(Value::as_str))
+        .or_else(|| msg.get("tag").and_then(Value::as_str))
+        .or_else(|| msg.get("id").and_then(Value::as_str))
+        .unwrap_or("\u{2014}")
 }

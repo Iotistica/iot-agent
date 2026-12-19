@@ -496,9 +496,9 @@ dependencies = [
 name = "iotistica-runtime-publishing"
 version = "0.1.0"
 dependencies = [
- "iotistica-runtime-core",
- "iotistica-runtime-metrics",
- "iotistica-runtime-storage",
+ "publish-core",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
