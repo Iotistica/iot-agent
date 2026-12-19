@@ -1,2 +1,2 @@
-//! InfluxDB destination publisher; preserve timestamps, fields, tags and authentication.
-//! Migration placeholder; no production behavior implemented.
+//! InfluxDB destination adapter.
+//! Placeholder — [`Destination`](crate::engine::Destination) implementation in Phase 4E.

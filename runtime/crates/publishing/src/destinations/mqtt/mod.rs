@@ -1,2 +1,5 @@
-//! Existing implementation: ../../../destinations/mqtt (mqtt-publish crate).
-//! Structural migration only. Native runtime integration is pending.
+//! MQTT destination adapter.
+//!
+//! Production transport: `mqtt-publish` crate (cdylib at `../../../destinations/mqtt`).
+//! Phase 4C will implement [`Destination`](crate::engine::Destination) for MQTT
+//! by wrapping the existing rumqttc connection logic.

@@ -1,2 +1,2 @@
-//! GCP destination publisher; preserve existing integration semantics.
-//! Migration placeholder; no production behavior implemented.
+//! Google Cloud IoT destination adapter.
+//! Placeholder — [`Destination`](crate::engine::Destination) implementation in Phase 4E.

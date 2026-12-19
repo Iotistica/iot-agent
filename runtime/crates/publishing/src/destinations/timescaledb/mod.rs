@@ -1,2 +1,2 @@
-//! TimescaleDB destination publisher; preserve batching, transactions and schema behavior.
-//! Migration placeholder; no production behavior implemented.
+//! TimescaleDB destination adapter.
+//! Placeholder — [`Destination`](crate::engine::Destination) implementation in Phase 4E.

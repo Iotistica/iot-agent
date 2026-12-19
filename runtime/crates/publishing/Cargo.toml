@@ -5,6 +5,5 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-iotistica-runtime-core.workspace = true
-iotistica-runtime-storage.workspace = true
-iotistica-runtime-metrics.workspace = true
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }

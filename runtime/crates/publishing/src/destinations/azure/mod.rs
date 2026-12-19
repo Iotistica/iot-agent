@@ -1,2 +1,2 @@
-//! Azure destination publisher; preserve existing authentication and device identity.
-//! Migration placeholder; no production behavior implemented.
+//! Azure IoT Hub destination adapter.
+//! Placeholder — [`Destination`](crate::engine::Destination) implementation in Phase 4E.
