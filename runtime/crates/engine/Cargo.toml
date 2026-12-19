@@ -12,3 +12,9 @@ iotistica-runtime-processing.workspace = true
 iotistica-runtime-publishing.workspace = true
 iotistica-runtime-storage.workspace = true
 iotistica-runtime-metrics.workspace = true
+crossbeam-channel = "0.5"
+serde_json = "1.0"
+tokio = { version = "1", features = ["sync", "time", "rt", "rt-multi-thread"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }

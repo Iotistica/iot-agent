@@ -445,6 +445,7 @@ dependencies = [
 name = "iotistica-runtime-engine"
 version = "0.1.0"
 dependencies = [
+ "crossbeam-channel",
  "iotistica-runtime-adapters",
  "iotistica-runtime-core",
  "iotistica-runtime-ingestion",
@@ -452,6 +453,8 @@ dependencies = [
  "iotistica-runtime-processing",
  "iotistica-runtime-publishing",
  "iotistica-runtime-storage",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

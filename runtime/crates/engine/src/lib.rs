@@ -1,19 +1,17 @@
 //! Native runtime composition root, independent of Node.js.
+//!
+//! Connects the ingestion consumer's [`ChannelBatchSink`] to the publishing
+//! [`BatchRouter`] and [`DestinationRegistry`], forming a fully-native
+//! telemetry pipeline: parse → route → format → deliver.
 
 pub mod commands;
 pub mod configuration;
 pub mod lifecycle;
 pub mod pipeline;
 
-/// Indicates that the workspace is scaffolded, not operational.
-pub const fn implementation_status() -> &'static str {
-    "scaffold"
-}
-
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn scaffold_does_not_claim_to_be_running() {
-        assert_eq!(super::implementation_status(), "scaffold");
-    }
+mod tests;
+
+pub fn implementation_status() -> &'static str {
+    "phase-4d"
 }

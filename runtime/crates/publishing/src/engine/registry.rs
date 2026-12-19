@@ -12,6 +12,7 @@ use crate::engine::{DeliveryItem, Destination};
 use super::stats::{DeliverySnapshot, QueueBudget, WorkerStats};
 use super::worker::{DeliveryReport, WorkerCommand, WorkerConfig, run_worker};
 
+#[derive(Clone)]
 pub struct RegistryConfig {
     pub default_queue_items: u32,
     pub default_queue_bytes: u64,

@@ -7,6 +7,7 @@ use crate::engine::{ConnectionState, DeliveryItem, DeliveryOutcome, Destination}
 
 use super::stats::{QueueBudget, WorkerStats};
 
+#[derive(Clone)]
 pub struct WorkerConfig {
     pub delivery_timeout: Duration,
     pub connect_timeout: Duration,
@@ -103,7 +104,7 @@ pub(crate) async fn run_worker(
                         item_count,
                         byte_count,
                         &result_tx,
-                    );
+                    ).await;
                     tokio::time::sleep(backoff_delay(&config, reconnect_attempts)).await;
                     continue;
                 }
@@ -147,10 +148,10 @@ pub(crate) async fn run_worker(
             .collect();
 
         budget.release(item_count, byte_count);
-        let _ = result_tx.try_send(DeliveryReport {
+        let _ = result_tx.send(DeliveryReport {
             destination_id,
             results,
-        });
+        }).await;
     }
 
     let _ = tokio::time::timeout(
@@ -161,7 +162,7 @@ pub(crate) async fn run_worker(
     stats.set_connection_state(ConnectionState::Disconnected);
 }
 
-fn report_failures(
+async fn report_failures(
     items: Vec<DeliveryItem>,
     destination_id: u32,
     reason: &str,
@@ -182,8 +183,8 @@ fn report_failures(
         })
         .collect();
     budget.release(item_count, byte_count);
-    let _ = result_tx.try_send(DeliveryReport {
+    let _ = result_tx.send(DeliveryReport {
         destination_id,
         results,
-    });
+    }).await;
 }
