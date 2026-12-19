@@ -54,12 +54,22 @@ impl DeliveryOutcome {
     }
 }
 
+/// Internal delivery metadata carried through the worker and returned
+/// in [`DeliveryReport`]. Used by the engine for buffer correlation
+/// without polluting transport options.
+#[derive(Debug, Clone, Default)]
+pub struct DeliveryMeta {
+    pub delivery_id: u64,
+    pub buffer_record_id: Option<i64>,
+    pub lease_id: Option<String>,
+}
+
 /// A single outbound payload ready for delivery.
 ///
 /// Protocol-agnostic: the `address` field is interpreted by each
 /// destination type (MQTT topic, HTTP URL, table name, etc.), and
 /// `options` carries destination-specific per-item settings.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DeliveryItem {
     /// Destination-interpreted address.
     pub address: String,
@@ -79,6 +89,9 @@ pub struct DeliveryItem {
     ///
     /// Empty when the destination needs no per-item options.
     pub options: HashMap<String, String>,
+
+    /// Internal metadata for delivery tracking and buffer correlation.
+    pub meta: DeliveryMeta,
 }
 
 impl DeliveryItem {
@@ -88,6 +101,7 @@ impl DeliveryItem {
             payload,
             reading_count,
             options: HashMap::new(),
+            meta: DeliveryMeta::default(),
         }
     }
 

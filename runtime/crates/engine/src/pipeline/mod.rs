@@ -81,6 +81,8 @@ pub struct RoutedDelivery {
     pub subscription_id: u32,
     pub items: Vec<DeliveryItem>,
     pub item_bytes: u64,
+    pub buffer_record_ids: Vec<i64>,
+    pub buffer_lease_id: Option<String>,
 }
 
 pub struct DispatchBudget {
@@ -191,6 +193,7 @@ pub fn run_pipeline(
     use std::time::Duration;
 
     let mut router = BatchRouter::new();
+    let mut next_delivery_id: u64 = 1;
 
     loop {
         let batch = match rx.recv_timeout(Duration::from_millis(50)) {
@@ -245,9 +248,13 @@ pub fn run_pipeline(
         for sub in routed_batch.subscriptions {
             let dest_id = sub.destination_id;
             let sub_id = sub.subscription_id;
-            let items = chunks_to_items(sub);
+            let mut items = chunks_to_items(sub);
             if items.is_empty() {
                 continue;
+            }
+            for item in &mut items {
+                item.meta.delivery_id = next_delivery_id;
+                next_delivery_id += 1;
             }
             let item_bytes: u64 = items.iter().map(|i| i.payload.len() as u64).sum();
             deliveries.push(RoutedDelivery {
@@ -255,6 +262,8 @@ pub fn run_pipeline(
                 subscription_id: sub_id,
                 items,
                 item_bytes,
+                buffer_record_ids: Vec::new(),
+                buffer_lease_id: None,
             });
         }
         let convert_us = convert_start.elapsed().as_micros() as u64;

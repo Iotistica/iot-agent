@@ -9,8 +9,9 @@ use iotistica_runtime_ingestion::ipc::channel_sink::ChannelBatchSink;
 use iotistica_runtime_publishing::engine::*;
 use iotistica_runtime_publishing::routing::{RouteBinding, SourceFilter};
 
+use crate::buffering::{BufferHandle, RetryConfig};
 use crate::configuration::{ConfigSnapshot, EndpointBindings, EndpointConfig};
-use crate::lifecycle::{OrchestratorConfig, OrchestratorState, PublishOrchestrator};
+use crate::lifecycle::{BufferingConfig, OrchestratorConfig, OrchestratorState, PublishOrchestrator};
 use crate::pipeline::PipelineConfig;
 
 // ── Mock destinations ──────────────────────────────────────────────────
@@ -800,4 +801,285 @@ fn sustained_120k_point_throughput() {
 
     let report = orch.shutdown();
     assert!(!report.deadline_exceeded);
+}
+
+// ── Failing destination mock ──────────────────────────────────────────
+
+struct FailingDestination {
+    name: String,
+    outcome: std::sync::Mutex<FailMode>,
+    delivered: AtomicU32,
+}
+
+#[derive(Clone)]
+enum FailMode {
+    Retryable,
+    Permanent,
+    Uncertain,
+}
+
+impl FailingDestination {
+    fn retryable(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            outcome: std::sync::Mutex::new(FailMode::Retryable),
+            delivered: AtomicU32::new(0),
+        }
+    }
+
+    fn uncertain(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            outcome: std::sync::Mutex::new(FailMode::Uncertain),
+            delivered: AtomicU32::new(0),
+        }
+    }
+}
+
+impl Destination for FailingDestination {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn destination_type(&self) -> &str {
+        "test-fail"
+    }
+    fn connection_state(&self) -> ConnectionState {
+        ConnectionState::Connected
+    }
+    fn deliver<'a>(
+        &'a self,
+        items: &'a [DeliveryItem],
+    ) -> Pin<Box<dyn Future<Output = Vec<DeliveryOutcome>> + Send + 'a>> {
+        Box::pin(async move {
+            self.delivered
+                .fetch_add(items.len() as u32, Ordering::Relaxed);
+            let mode = self.outcome.lock().unwrap().clone();
+            items
+                .iter()
+                .map(|item| match mode {
+                    FailMode::Retryable => DeliveryOutcome::RetryableFailure {
+                        reason: "test failure".into(),
+                    },
+                    FailMode::Permanent => DeliveryOutcome::PermanentFailure {
+                        reason: "test permanent".into(),
+                    },
+                    FailMode::Uncertain => DeliveryOutcome::Uncertain {
+                        bytes: item.payload.len() as u64,
+                    },
+                })
+                .collect()
+        })
+    }
+    fn connect(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), DestinationError>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn disconnect(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), DestinationError>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+// ── Buffering tests ───────────────────────────────────────────────────
+
+#[test]
+fn buffer_handle_enqueue_dequeue_round_trip() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let buffer = BufferHandle::open_memory();
+        let config = RetryConfig::default();
+
+        let item = DeliveryItem::new("test/topic", b"hello world".to_vec(), 1);
+        let id = buffer.enqueue_item(1, 100, &item, &config).await.unwrap();
+        assert!(id > 0);
+
+        let items = buffer.dequeue_for_destination(1, 10, &config).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].item.payload, b"hello world");
+        assert_eq!(items[0].item.address, "test/topic");
+        assert_eq!(items[0].destination_id, 1);
+        assert_eq!(items[0].subscription_id, 100);
+
+        let acked = buffer.ack(&[items[0].record_id], &items[0].lease_id).await.unwrap();
+        assert_eq!(acked, 1);
+    });
+}
+
+#[test]
+fn delivery_ids_assigned_to_items() {
+    let sink = Arc::new(ChannelBatchSink::new(10, 0));
+    let config_store = Arc::new(crate::configuration::ConfigStore::new(
+        make_config("ep-1", vec![make_binding(100, 1, "test/topic")]),
+    ));
+    let stats = Arc::new(crate::pipeline::PipelineStats::new());
+    let budget = Arc::new(crate::pipeline::DispatchBudget::new(100_000, 1024 * 1024 * 1024));
+    let shutdown = Arc::new(AtomicBool::new(false));
+
+    let (dispatch_tx, mut dispatch_rx) = tokio::sync::mpsc::channel(64);
+
+    let sink_rx = sink.receiver().clone();
+    let cs = Arc::clone(&config_store);
+    let ps = Arc::clone(&stats);
+    let b = Arc::clone(&budget);
+    let s = Arc::clone(&shutdown);
+
+    let pipe_handle = std::thread::spawn(move || {
+        crate::pipeline::run_pipeline(&sink_rx, &dispatch_tx, &b, &cs, &ps, &s);
+    });
+
+    sink.accept(make_batch("ep-1", 3)).unwrap();
+    sink.close();
+    shutdown.store(true, Ordering::Release);
+
+    pipe_handle.join().unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let batch = rt.block_on(async { dispatch_rx.recv().await });
+    let deliveries = batch.unwrap();
+    assert!(!deliveries.is_empty());
+
+    let mut ids: Vec<u64> = deliveries
+        .iter()
+        .flat_map(|d| d.items.iter().map(|i| i.meta.delivery_id))
+        .collect();
+    assert!(ids.iter().all(|&id| id > 0), "all delivery IDs should be non-zero");
+    ids.dedup();
+    assert_eq!(ids.len(), deliveries.iter().map(|d| d.items.len()).sum::<usize>(),
+        "delivery IDs should be unique");
+}
+
+#[test]
+fn retryable_failures_buffered() {
+    let db_path = format!(
+        "{}\\buffer_retry_test_{}.db",
+        std::env::temp_dir().display(),
+        std::process::id()
+    );
+
+    let mut orch = make_orchestrator(OrchestratorConfig {
+        buffering: BufferingConfig {
+            enabled: true,
+            db_path: db_path.clone(),
+            retry: RetryConfig {
+                flush_interval: Duration::from_secs(600),
+                ..RetryConfig::default()
+            },
+        },
+        ..Default::default()
+    });
+    orch.register_destination(1, Box::new(FailingDestination::retryable("fail-dest")), None, None, None)
+        .unwrap();
+    orch.update_config(make_config("ep-1", vec![make_binding(100, 1, "test/topic")]));
+    orch.start();
+
+    let sink = orch.sink();
+    sink.accept(make_batch("ep-1", 5)).unwrap();
+
+    // Wait for reports to be processed
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, acc) = orch.stats();
+        if acc.items_retryable_fail > 0 && acc.items_buffered > 0 {
+            break;
+        }
+        if Instant::now() > deadline {
+            let (_, acc) = orch.stats();
+            panic!(
+                "timeout: retryable_fail={}, buffered={}",
+                acc.items_retryable_fail, acc.items_buffered
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let (_, acc) = orch.stats();
+    assert!(acc.items_retryable_fail > 0, "should have retryable failures");
+    assert!(acc.items_buffered > 0, "failed items should be buffered");
+
+    orch.shutdown();
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{db_path}-wal"));
+    let _ = std::fs::remove_file(format!("{db_path}-shm"));
+}
+
+#[test]
+fn uncertain_delivery_not_confirmed() {
+    let db_path = format!(
+        "{}\\buffer_uncertain_test_{}.db",
+        std::env::temp_dir().display(),
+        std::process::id()
+    );
+
+    let mut orch = make_orchestrator(OrchestratorConfig {
+        buffering: BufferingConfig {
+            enabled: true,
+            db_path: db_path.clone(),
+            retry: RetryConfig {
+                flush_interval: Duration::from_secs(600),
+                ..RetryConfig::default()
+            },
+        },
+        ..Default::default()
+    });
+    orch.register_destination(1, Box::new(FailingDestination::uncertain("uncertain-dest")), None, None, None)
+        .unwrap();
+    orch.update_config(make_config("ep-1", vec![make_binding(100, 1, "test/topic")]));
+    orch.start();
+
+    let sink = orch.sink();
+    sink.accept(make_batch("ep-1", 5)).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, acc) = orch.stats();
+        if acc.items_uncertain > 0 && acc.items_buffered > 0 {
+            break;
+        }
+        if Instant::now() > deadline {
+            let (_, acc) = orch.stats();
+            panic!(
+                "timeout: uncertain={}, buffered={}",
+                acc.items_uncertain, acc.items_buffered
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let (_, acc) = orch.stats();
+    assert!(acc.items_uncertain > 0);
+    assert_eq!(acc.items_confirmed, 0, "uncertain should not count as confirmed");
+    assert!(acc.items_buffered > 0, "uncertain items should be buffered");
+
+    orch.shutdown();
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{db_path}-wal"));
+    let _ = std::fs::remove_file(format!("{db_path}-shm"));
+}
+
+#[test]
+fn buffer_accounting_in_health() {
+    let mut orch = make_orchestrator(OrchestratorConfig::default());
+    orch.register_destination(1, Box::new(TestDestination::noop("noop")), None, None, None)
+        .unwrap();
+    orch.update_config(make_config("ep-1", vec![make_binding(100, 1, "test/topic")]));
+    orch.start();
+
+    let sink = orch.sink();
+    sink.accept(make_batch("ep-1", 5)).unwrap();
+    assert!(wait_for_deliveries(&orch, 1, Duration::from_secs(5)));
+
+    let (_, acc) = orch.stats();
+    assert_eq!(acc.items_buffered, 0);
+    assert_eq!(acc.items_buffer_retried, 0);
+    assert_eq!(acc.items_buffer_acked, 0);
+    assert_eq!(acc.items_buffer_dropped, 0);
+
+    orch.shutdown();
 }

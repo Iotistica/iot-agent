@@ -9,7 +9,9 @@ const ID_DELETE_CHUNK_SIZE: usize = 500;
 const TTL_CACHE_MS: u128 = 10_000;
 const PASSIVE_CHECKPOINT_INTERVAL_MS: u128 = 60_000;
 
-const CURRENT_SCHEMA_VERSION: i32 = 2;
+pub mod native;
+
+const CURRENT_SCHEMA_VERSION: i32 = 3;
 
 // ── Error type ──────────────────────────────────────────────────────────────
 
@@ -120,6 +122,41 @@ ALTER TABLE message_buffer ADD COLUMN destination_id INTEGER;
 CREATE INDEX IF NOT EXISTS idx_message_buffer_destination_id ON message_buffer (destination_id);
 CREATE INDEX IF NOT EXISTS idx_message_buffer_dest_status ON message_buffer (destination_id, status, next_retry_at, created_at);
 UPDATE message_buffer SET destination_id = CAST(REPLACE(endpoint_name, 'ext-dest-', '') AS INTEGER) WHERE endpoint_name LIKE 'ext-dest-%';
+"#,
+    },
+    Migration {
+        version: 3,
+        sql: r#"
+CREATE TABLE IF NOT EXISTS native_delivery_buffer (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    destination_id      INTEGER NOT NULL,
+    subscription_id     INTEGER NOT NULL DEFAULT 0,
+    address             TEXT NOT NULL,
+    payload             BLOB NOT NULL,
+    payload_bytes       INTEGER NOT NULL,
+    reading_count       INTEGER NOT NULL DEFAULT 0,
+    options_json        TEXT,
+    format              TEXT,
+    compressed          INTEGER NOT NULL DEFAULT 0,
+    compression_ratio   REAL,
+    uncompressed_bytes  INTEGER,
+    retry_count         INTEGER NOT NULL DEFAULT 0,
+    last_retry_at       TEXT,
+    last_error          TEXT,
+    next_retry_at       TEXT,
+    created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now')),
+    expires_at          TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'queued',
+    lease_id            TEXT,
+    leased_at           TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_ndb_dest_status
+    ON native_delivery_buffer (destination_id, status, next_retry_at, created_at);
+CREATE INDEX IF NOT EXISTS idx_ndb_expires
+    ON native_delivery_buffer (expires_at);
+CREATE INDEX IF NOT EXISTS idx_ndb_lease_recovery
+    ON native_delivery_buffer (status, leased_at);
 "#,
     },
 ];
@@ -253,10 +290,10 @@ pub struct AdmissionDecision {
 // ── Core implementation ─────────────────────────────────────────────────────
 
 pub struct BufferStoreCore {
-    conn: Connection,
+    pub(crate) conn: Connection,
     ttl_cache_hours: Option<i64>,
     ttl_cache_at: Option<Instant>,
-    last_checkpoint: Instant,
+    pub(crate) last_checkpoint: Instant,
 }
 
 impl BufferStoreCore {
@@ -972,7 +1009,7 @@ fn can_accept_impl(conn: &Connection, payload_bytes: i64) -> Result<AdmissionDec
     })
 }
 
-fn checkpoint_if_due(core: &mut BufferStoreCore) {
+pub(super) fn checkpoint_if_due(core: &mut BufferStoreCore) {
     if core.last_checkpoint.elapsed().as_millis() < PASSIVE_CHECKPOINT_INTERVAL_MS {
         return;
     }
@@ -982,7 +1019,7 @@ fn checkpoint_if_due(core: &mut BufferStoreCore) {
 
 // ── Time helpers ────────────────────────────────────────────────────────────
 
-fn now_iso() -> String {
+pub(super) fn now_iso() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let d = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -996,7 +1033,7 @@ fn now_iso() -> String {
     )
 }
 
-fn epoch_ms() -> i64 {
+pub(super) fn epoch_ms() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1004,7 +1041,7 @@ fn epoch_ms() -> i64 {
         .as_millis() as i64
 }
 
-fn rand_hex() -> u32 {
+pub(super) fn rand_hex() -> u32 {
     use std::time::{SystemTime, UNIX_EPOCH};
     let d = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1012,7 +1049,7 @@ fn rand_hex() -> u32 {
     (d.subsec_nanos() ^ 0xDEAD_BEEF) & 0xFFFF_FFFF
 }
 
-fn iso_plus_hours(iso: &str, hours: i64) -> String {
+pub(super) fn iso_plus_hours(iso: &str, hours: i64) -> String {
     if let Some(ms) = parse_iso_to_epoch_ms(iso) {
         let new_ms = ms + hours * 3_600_000;
         epoch_ms_to_iso(new_ms)
@@ -1021,7 +1058,7 @@ fn iso_plus_hours(iso: &str, hours: i64) -> String {
     }
 }
 
-fn iso_minus_ms(iso: &str, millis: i64) -> String {
+pub(super) fn iso_minus_ms(iso: &str, millis: i64) -> String {
     if let Some(ms) = parse_iso_to_epoch_ms(iso) {
         epoch_ms_to_iso(ms - millis)
     } else {
@@ -1029,7 +1066,7 @@ fn iso_minus_ms(iso: &str, millis: i64) -> String {
     }
 }
 
-fn iso_plus_ms(iso: &str, millis: i64) -> String {
+pub(super) fn iso_plus_ms(iso: &str, millis: i64) -> String {
     if let Some(ms) = parse_iso_to_epoch_ms(iso) {
         epoch_ms_to_iso(ms + millis)
     } else {

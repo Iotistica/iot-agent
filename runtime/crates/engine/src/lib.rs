@@ -4,6 +4,7 @@
 //! [`BatchRouter`] and [`DestinationRegistry`], forming a fully-native
 //! telemetry pipeline: parse → route → format → deliver.
 
+pub mod buffering;
 pub mod commands;
 pub mod configuration;
 pub mod lifecycle;
@@ -13,5 +14,5 @@ pub mod pipeline;
 mod tests;
 
 pub fn implementation_status() -> &'static str {
-    "phase-4d"
+    "phase-4e"
 }

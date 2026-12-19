@@ -232,6 +232,10 @@ impl DestinationRegistry {
         }
     }
 
+    pub fn destination_ids(&self) -> Vec<u32> {
+        self.workers.keys().copied().collect()
+    }
+
     pub fn snapshot(&self) -> Vec<WorkerSnapshot> {
         self.workers
             .values()
