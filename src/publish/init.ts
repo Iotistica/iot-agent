@@ -438,7 +438,7 @@ export class DevicePublish extends EventEmitter {
 			reasons.push(`ML dataset bindings on ${mlSubs.length} subscription(s)`);
 		}
 
-		if (this.anomalyService) {
+		if (this.anomalyService?.enabled) {
 			reasons.push('anomaly detection is active');
 		}
 
