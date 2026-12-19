@@ -454,6 +454,7 @@ dependencies = [
  "iotistica-runtime-publishing",
  "iotistica-runtime-storage",
  "rumqttc",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-util",
@@ -468,6 +469,7 @@ dependencies = [
  "ipc-core",
  "libc",
  "rusqlite",
+ "serde",
  "serde_json",
 ]
 
@@ -485,9 +487,13 @@ name = "iotistica-runtime-node-bridge"
 version = "0.1.0"
 dependencies = [
  "iotistica-runtime-engine",
+ "iotistica-runtime-ingestion",
+ "iotistica-runtime-publishing",
  "napi",
  "napi-build",
  "napi-derive",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -503,6 +509,7 @@ version = "0.1.0"
 dependencies = [
  "publish-core",
  "rumqttc",
+ "serde",
  "serde_json",
  "tokio",
 ]

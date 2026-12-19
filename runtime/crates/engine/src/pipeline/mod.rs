@@ -90,7 +90,7 @@ impl PipelineStats {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct PipelineStatsSnapshot {
     pub batches_processed: u64,
     pub readings_routed: u64,

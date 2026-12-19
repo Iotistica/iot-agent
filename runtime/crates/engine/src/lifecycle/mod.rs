@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -7,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use iotistica_runtime_core::telemetry::{BatchSink, QueueDepth};
 use iotistica_runtime_ingestion::ipc::channel_sink::ChannelBatchSink;
+use iotistica_runtime_ingestion::ipc::consumer::{ConsumerConfig, ConsumerState, run_consumer};
 use iotistica_runtime_publishing::engine::{Destination, DeliveryOutcome};
 use iotistica_runtime_publishing::engine::registry::{
     DestinationRegistry, EnqueueOutcome, RegistryConfig, ShutdownReport, WorkerSnapshot,
@@ -59,7 +61,7 @@ impl Default for OrchestratorConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum OrchestratorState {
     Created,
     Running,
@@ -124,7 +126,7 @@ impl AccountingState {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct AccountingSnapshot {
     pub items_enqueued: u64,
     pub items_enqueue_rejected: u64,
@@ -142,7 +144,7 @@ pub struct AccountingSnapshot {
     pub items_buffer_dropped: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct HealthStatus {
     pub state: OrchestratorState,
     pub pipeline_alive: bool,
@@ -150,8 +152,24 @@ pub struct HealthStatus {
     pub dispatch_in_flight_items: u64,
     pub dispatch_in_flight_bytes: u64,
     pub destinations: Vec<WorkerSnapshot>,
+    pub endpoints: Vec<EndpointSnapshot>,
     pub pipeline_stats: PipelineStatsSnapshot,
     pub accounting: AccountingSnapshot,
+}
+
+struct EndpointHandle {
+    shutdown: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    _control_rx: crossbeam_channel::Receiver<Vec<u8>>,
+    state_rx: crossbeam_channel::Receiver<ConsumerState>,
+    shed_counter: Arc<AtomicU64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct EndpointSnapshot {
+    pub endpoint_name: String,
+    pub state: String,
+    pub shed_readings: u64,
 }
 
 pub struct PublishOrchestrator {
@@ -171,6 +189,7 @@ pub struct PublishOrchestrator {
     buffer: Option<BufferHandle>,
     scheduler_cancel: CancellationToken,
     scheduler_handles: Vec<tokio::task::JoinHandle<()>>,
+    consumer_handles: HashMap<String, EndpointHandle>,
 }
 
 impl PublishOrchestrator {
@@ -216,6 +235,7 @@ impl PublishOrchestrator {
             buffer,
             scheduler_cancel: CancellationToken::new(),
             scheduler_handles: Vec::new(),
+            consumer_handles: HashMap::new(),
             config,
         }
     }
@@ -243,6 +263,81 @@ impl PublishOrchestrator {
 
     pub fn update_config(&self, snapshot: ConfigSnapshot) {
         self.config_store.update(snapshot);
+    }
+
+    pub fn add_endpoint(&mut self, config: ConsumerConfig) -> Result<(), String> {
+        if self.consumer_handles.contains_key(&config.endpoint_name) {
+            return Err(format!("endpoint '{}' already registered", config.endpoint_name));
+        }
+
+        let name = config.endpoint_name.clone();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shed_counter = Arc::new(AtomicU64::new(0));
+        let (control_tx, control_rx) = crossbeam_channel::bounded(64);
+        let (state_tx, state_rx) = crossbeam_channel::bounded(32);
+
+        let sink = Arc::clone(&self.sink);
+        let shutdown_clone = Arc::clone(&shutdown);
+        let shed_clone = Arc::clone(&shed_counter);
+
+        let thread = std::thread::Builder::new()
+            .name(format!("ipc-consumer-{name}"))
+            .spawn(move || {
+                run_consumer(
+                    &config,
+                    sink.as_ref(),
+                    &control_tx,
+                    &state_tx,
+                    &shutdown_clone,
+                    shed_clone,
+                );
+            })
+            .map_err(|e| format!("failed to spawn consumer thread: {e}"))?;
+
+        self.consumer_handles.insert(name, EndpointHandle {
+            shutdown,
+            thread: Some(thread),
+            _control_rx: control_rx,
+            state_rx,
+            shed_counter,
+        });
+
+        Ok(())
+    }
+
+    pub fn remove_endpoint(&mut self, name: &str) -> Result<(), String> {
+        let mut handle = self.consumer_handles
+            .remove(name)
+            .ok_or_else(|| format!("endpoint '{}' not found", name))?;
+
+        handle.shutdown.store(true, Ordering::Release);
+        if let Some(thread) = handle.thread.take() {
+            let _ = thread.join();
+        }
+        Ok(())
+    }
+
+    fn stop_all_consumers(&mut self) {
+        for handle in self.consumer_handles.values() {
+            handle.shutdown.store(true, Ordering::Release);
+        }
+        for handle in self.consumer_handles.values_mut() {
+            if let Some(thread) = handle.thread.take() {
+                let _ = thread.join();
+            }
+        }
+        self.consumer_handles.clear();
+    }
+
+    pub fn endpoint_snapshots(&self) -> Vec<EndpointSnapshot> {
+        self.consumer_handles.iter().map(|(name, handle)| {
+            let state = drain_latest_state(&handle.state_rx);
+            EndpointSnapshot {
+                endpoint_name: name.clone(),
+                state: state.as_str().to_string(),
+                shed_readings: handle.shed_counter.load(Ordering::Relaxed),
+            }
+        }).collect()
     }
 
     pub fn start(&mut self) {
@@ -333,6 +428,7 @@ impl PublishOrchestrator {
         let destinations = self.runtime.block_on(async {
             self.registry.read().await.snapshot()
         });
+        let endpoints = self.endpoint_snapshots();
         HealthStatus {
             state: self.state,
             pipeline_alive: self
@@ -343,6 +439,7 @@ impl PublishOrchestrator {
             dispatch_in_flight_items: self.dispatch_budget.current_items(),
             dispatch_in_flight_bytes: self.dispatch_budget.current_bytes(),
             destinations,
+            endpoints,
             pipeline_stats: self.pipeline_stats.snapshot(),
             accounting: self.accounting.snapshot(),
         }
@@ -362,7 +459,10 @@ impl PublishOrchestrator {
         self.state = OrchestratorState::ShuttingDown;
         let deadline = Instant::now() + self.config.shutdown_timeout;
 
-        // 1. Cancel retry schedulers first (stops new buffer flushes)
+        // 1. Stop all IPC consumers first (ingestion stops before pipeline drain)
+        self.stop_all_consumers();
+
+        // 2. Cancel retry schedulers (stops new buffer flushes)
         self.scheduler_cancel.cancel();
         for handle in self.scheduler_handles.drain(..) {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -371,11 +471,11 @@ impl PublishOrchestrator {
             });
         }
 
-        // 2. Close ingestion sink
+        // 3. Close ingestion sink
         self.sink.close();
         self.shutdown_flag.store(true, Ordering::Release);
 
-        // 3. Join pipeline thread
+        // 4. Join pipeline thread
         if let Some(handle) = self.pipeline_handle.take() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let _ = self.runtime.block_on(async {
@@ -389,7 +489,7 @@ impl PublishOrchestrator {
             });
         }
 
-        // 4. Wait for dispatch task to drain
+        // 5. Wait for dispatch task to drain
         if let Some(handle) = self.dispatch_handle.take() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let _ = self.runtime.block_on(async {
@@ -397,7 +497,7 @@ impl PublishOrchestrator {
             });
         }
 
-        // 5. Shutdown registry (workers drain with remaining deadline)
+        // 6. Shutdown registry (workers drain with remaining deadline)
         let report = {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let reg = Arc::clone(&self.registry);
@@ -407,7 +507,7 @@ impl PublishOrchestrator {
             })
         };
 
-        // 6. Wait for report collector (stays alive through worker drain)
+        // 7. Wait for report collector (stays alive through worker drain)
         if let Some(handle) = self.report_handle.take() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let _ = self.runtime.block_on(async {
@@ -415,7 +515,7 @@ impl PublishOrchestrator {
             });
         }
 
-        // 7. Checkpoint buffer store
+        // 8. Checkpoint buffer store
         if let Some(ref buffer) = self.buffer {
             let _ = self.runtime.block_on(buffer.shutdown());
         }
@@ -625,4 +725,12 @@ async fn run_report_collector(
             }
         }
     }
+}
+
+fn drain_latest_state(rx: &crossbeam_channel::Receiver<ConsumerState>) -> ConsumerState {
+    let mut last = ConsumerState::Disconnected;
+    while let Ok(s) = rx.try_recv() {
+        last = s;
+    }
+    last
 }

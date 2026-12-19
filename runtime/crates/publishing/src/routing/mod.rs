@@ -14,7 +14,8 @@ pub mod throttle;
 use serde_json::Value;
 
 /// Source/device/metric filter mode.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum SourceFilterMode {
     /// All sources pass through — no filtering.
     #[default]
@@ -25,7 +26,8 @@ pub enum SourceFilterMode {
 
 /// Source, device, and metric filter extracted from subscription route
 /// configuration (`route_json` in the publish_subscriptions table).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SourceFilter {
     pub mode: SourceFilterMode,
     pub include_sources: Vec<String>,
@@ -51,7 +53,8 @@ impl SourceFilter {
 /// publish_subscriptions DB tables. The engine uses these to drive
 /// per-subscription formatting, filtering, and delivery without
 /// knowing about the underlying DB schema.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RouteBinding {
     pub subscription_id: u32,
     pub destination_id: u32,

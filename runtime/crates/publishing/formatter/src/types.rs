@@ -19,7 +19,8 @@ pub struct BatchConfig {
     pub dataset: Option<DatasetConfig>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DatasetConfig {
     pub id: String,
     pub name: String,

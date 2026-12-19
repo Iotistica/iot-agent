@@ -112,7 +112,7 @@ impl DeliveryItem {
 }
 
 /// Observable connection state of a destination transport.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum ConnectionState {
     Disconnected,
     Connecting,

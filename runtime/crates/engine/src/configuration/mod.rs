@@ -3,6 +3,8 @@ use std::sync::{Arc, RwLock};
 
 use iotistica_runtime_publishing::routing::batch_router::CompiledBinding;
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EndpointConfig {
     pub endpoint_name: String,
     pub external_node_name: String,

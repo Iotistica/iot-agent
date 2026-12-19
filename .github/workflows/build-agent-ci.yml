@@ -273,7 +273,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             modules/target
-          key: ${{ runner.os }}-cargo-${{ matrix.arch }}-${{ hashFiles('modules/Cargo.lock') }}
+            runtime/target
+          key: ${{ runner.os }}-cargo-${{ matrix.arch }}-${{ hashFiles('modules/Cargo.lock', 'runtime/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-${{ matrix.arch }}-
 
       - name: Build Rust native modules (x86_64)
@@ -281,7 +282,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get install -y -qq --no-install-recommends libssl-dev pkg-config
-          MODULES="ipc adapters/opcua publish publish/mqtt anomaly"
+          MODULES="ipc adapters/opcua publish publish/mqtt anomaly runtime-bridge"
           for mod in $MODULES; do
             echo "Building modules/$mod..."
             cd "${{ github.workspace }}/modules/$mod"
@@ -306,7 +307,7 @@ jobs:
                 build-essential pkg-config libssl-dev curl ca-certificates
               curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
               . /root/.cargo/env
-              MODULES='ipc adapters/opcua publish publish/mqtt anomaly'
+              MODULES='ipc adapters/opcua publish publish/mqtt anomaly runtime-bridge'
               for mod in \$MODULES; do
                 echo \"Building modules/\$mod...\"
                 cd /app/modules/\$mod
@@ -343,7 +344,8 @@ jobs:
             modules/adapters/opcua/opcua.node modules/adapters/opcua/package.json \
             modules/publish/publish.node modules/publish/package.json \
             modules/publish/mqtt/mqtt-publish.node modules/publish/mqtt/package.json \
-            modules/anomaly/anomaly.node modules/anomaly/package.json
+            modules/anomaly/anomaly.node modules/anomaly/package.json \
+            modules/runtime-bridge/runtime-bridge.node modules/runtime-bridge/package.json
 
           cd /tmp/artifacts
           sha256sum agent-${SHA}-${ARCH}.tar.gz > agent-${SHA}-${ARCH}.tar.gz.sha256

@@ -37,7 +37,7 @@ pub trait BatchSink: Send + Sync {
 }
 
 /// Snapshot of current queue occupancy.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
 pub struct QueueDepth {
     pub batch_count: usize,
     pub byte_count: usize,

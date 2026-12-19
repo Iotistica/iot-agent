@@ -31,6 +31,7 @@ services:
       MQTT_USERNAME: "admin"
       MQTT_PASSWORD: "iotistic42!"
       OPCUA_ENGINE: "rust"
+      RUNTIME_ENGINE: "rust"
       IPC_SQLITE_BUFFER_ENABLED: "false"
       LOG_LEVEL: "debug"
     networks:

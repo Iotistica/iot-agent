@@ -28,6 +28,9 @@ import { BasePublishPlugin } from './core/base-plugin.js';
 import { createExternalMqttClientFromDestination } from './plugins/mqtt.js';
 import type { IPublishPlugin, IPublishClient } from './core/types.js';
 import type { AgentEventInput } from '../alerts/types.js';
+import { createRuntimeBridge, type RuntimeBridgeInstance } from './napi/runtime-bridge.js';
+import { PublishDestinationsModel } from '../db/models/publish-destinations.model.js';
+import { PublishSubscriptionsModel } from '../db/models/publish-subscriptions.model.js';
 
 /**
  * DevicePublish - Manages multiple devices and publishes data to MQTT
@@ -58,6 +61,11 @@ export class DevicePublish extends EventEmitter {
 	private proPlugins: { azure?: any; aws?: any; gcp?: any; influxdb?: any } = {};
 	private rustMqttEngine: NativeMqttPublishEngine | null = null;
 	private readonly sharedDatasetAccumulators = new Map<number, DatasetAccumulatorEntry>();
+	private runtimeBridge: RuntimeBridgeInstance | null = null;
+	private requestedMode: 'legacy' | 'rust' = 'legacy';
+	private effectiveMode: 'legacy' | 'rust' = 'legacy';
+	private fallbackReason?: string;
+	private nativeRestartRequired = false;
 
 	constructor(
 		config: DevicePublishConfig & { enabled: boolean },
@@ -224,12 +232,32 @@ export class DevicePublish extends EventEmitter {
 			return;
 		}
 
-		// Eagerly create Rust MQTT engine so it's available when managers are created
+		this.requestedMode = (process.env.RUNTIME_ENGINE === 'rust') ? 'rust' : 'legacy';
+		this.effectiveMode = this.requestedMode;
+		this.fallbackReason = undefined;
+
+		if (this.effectiveMode === 'rust') {
+			const unsupported = this.checkUnsupportedNativeFeatures();
+			if (unsupported.length > 0) {
+				this.fallbackReason = unsupported.join('; ');
+				this.effectiveMode = 'legacy';
+				this.logger.error(
+					`RUNTIME_ENGINE=rust blocked: ${this.fallbackReason}. Falling back to legacy.`,
+				);
+			}
+		}
+
+		if (this.effectiveMode === 'rust') {
+			const started = this.startNativeRuntime(deviceConfig);
+			if (started) return;
+			// Bridge failed to load — effectiveMode already set to 'legacy', fall through
+		}
+
+		// Legacy path
 		if (!this.rustMqttEngine) {
 			this.rustMqttEngine = createMqttPublishEngine();
 		}
 
-		// Create and start all devices
 		for (let i = 0; i < deviceConfig.endpoints.length; i++) {
 			const config = deviceConfig.endpoints[i];
 
@@ -244,7 +272,198 @@ export class DevicePublish extends EventEmitter {
 		}
 	}
 
+	private startNativeRuntime(deviceConfig: DevicePublishConfig): boolean {
+		this.logger.info('Starting native Rust runtime pipeline');
+
+		const bridge = createRuntimeBridge(JSON.stringify({
+			sinkCapacity: 128,
+			sinkByteLimit: 128 * 1024 * 1024,
+			dispatchChannelCapacity: 64,
+			shutdownTimeoutMs: 15000,
+		}));
+
+		if (!bridge) {
+			this.fallbackReason = 'runtime-bridge.node not available';
+			this.effectiveMode = 'legacy';
+			this.logger.error('RUNTIME_ENGINE=rust: native bridge module not found. Falling back to legacy.');
+			return false;
+		}
+
+		this.runtimeBridge = bridge;
+
+		// Register MQTT destinations from DB
+		const destinations = PublishDestinationsModel.getAll(false);
+		const subscriptions = PublishSubscriptionsModel.getAll(false);
+		const mqttDestinations = destinations.filter(d => d.type === 'mqtt' && d.enabled && d.id !== undefined);
+
+		for (const dest of mqttDestinations) {
+			const brokerConfig = this.buildRustBrokerConfig(dest.config_json ?? null, dest.id!, dest.name);
+			if (!brokerConfig) {
+				this.logger.warn(`Skipping MQTT destination ${dest.name}: unable to build broker config`);
+				continue;
+			}
+
+			try {
+				bridge.registerMqttDestination(JSON.stringify({
+					destinationId: dest.id!,
+					name: brokerConfig.destinationName,
+					host: brokerConfig.host,
+					port: brokerConfig.port,
+					clientId: brokerConfig.clientId,
+					username: brokerConfig.username,
+					password: brokerConfig.password,
+					useTls: brokerConfig.protocol === 'mqtts' || brokerConfig.protocol === 'wss',
+					caPem: brokerConfig.ca,
+					clientCertPem: brokerConfig.cert,
+					clientKeyPem: brokerConfig.key,
+					maxInflight: 100,
+					keepAliveSecs: 60,
+					cleanSession: true,
+					defaultQos: 0,
+				}));
+				this.logger.info(`Registered native MQTT destination: ${dest.name} (id=${dest.id})`);
+			} catch (err) {
+				this.logger.error(`Failed to register MQTT destination ${dest.name}`, err);
+			}
+		}
+
+		// Build config snapshot with endpoint bindings
+		const endpointsPayload: Record<string, any> = {};
+
+		for (const endpoint of deviceConfig.endpoints) {
+			const name = endpoint.name || 'unknown';
+			const protocol = endpoint.protocol || name.split('-')[0];
+
+			const deviceContext = this.loadDeviceContext(name);
+			const externalNodeName = deviceContext?.device?.name ?? name;
+			const externalGroupName = '';
+
+			const endpointBindings: any[] = [];
+			for (const sub of subscriptions) {
+				const dest = mqttDestinations.find(d => d.id === sub.publish_destination_id);
+				if (!dest?.id) continue;
+				if (!sub.enabled) continue;
+
+				const route = sub.route_json ?? {};
+				const topics = sub.topics ?? [];
+				const topic = topics[0] ?? route.topic ?? '{topic}';
+
+				endpointBindings.push({
+					subscriptionId: sub.id ?? 0,
+					destinationId: dest.id,
+					address: topic,
+					payloadFormat: sub.payload_format ?? 'custom',
+					filterBadQuality: sub.payload_format === 'ecp',
+					compress: sub.compression === 'json+deflate',
+					compressionLevel: 3,
+					maxReadingsPerChunk: route.maxPointsPerMessage ?? 10000,
+					maxPacketSizeBytes: null,
+					sourceFilter: {
+						mode: route.sourceFilterMode ?? 'all',
+						includeSources: [],
+						includeDevices: route.includeDevices ?? [],
+						excludeDevices: route.excludeDevices ?? [],
+						includeMetrics: route.includeMetrics ?? [],
+						excludeMetrics: route.excludeMetrics ?? [],
+					},
+					minIntervalMs: route.minIntervalMs ?? 0,
+					mlSchema: null,
+					context: null,
+					datasetConfig: null,
+				});
+			}
+
+			endpointsPayload[name] = {
+				config: {
+					endpointName: name,
+					externalNodeName,
+					externalGroupName,
+					protocol,
+				},
+				bindings: endpointBindings,
+			};
+		}
+
+		bridge.updateConfig(JSON.stringify({ endpoints: endpointsPayload }));
+
+		// Start the pipeline BEFORE starting IPC consumers
+		bridge.start();
+		this.logger.info('Native pipeline started');
+
+		// Now add endpoints — each spawns a Rust IPC consumer thread
+		for (const endpoint of deviceConfig.endpoints) {
+			if (endpoint.enabled === false) continue;
+			const name = endpoint.name || 'unknown';
+			const protocol = endpoint.protocol || name.split('-')[0];
+
+			try {
+				bridge.addEndpoint(JSON.stringify({
+					endpointName: name,
+					socketAddr: endpoint.addr,
+					delimiter: endpoint.eomDelimiter,
+					protocol,
+					bufferTimeMs: endpoint.bufferTimeMs ?? 0,
+					bufferSize: endpoint.bufferSize ?? 0,
+					maxMessagesPerFlush: 50000,
+					maxBatchBytes: 10 * 1024 * 1024,
+					maxBacklog: 500000,
+					bufferCapacity: endpoint.bufferCapacity,
+				}));
+				this.logger.info(`Native IPC consumer started for endpoint: ${name}`);
+			} catch (err) {
+				this.logger.error(`Failed to start native consumer for ${name}`, err);
+			}
+		}
+
+		this.logger.info('Native Rust runtime pipeline active', {
+			endpoints: deviceConfig.endpoints.filter(e => e.enabled !== false).map(e => e.name),
+			destinations: mqttDestinations.map(d => d.name),
+		});
+		return true;
+	}
+
+	private checkUnsupportedNativeFeatures(): string[] {
+		const reasons: string[] = [];
+
+		const destinations = PublishDestinationsModel.getAll(false);
+		const subscriptions = PublishSubscriptionsModel.getAll(false);
+
+		const nonMqttDests = destinations.filter(d => d.enabled && d.type !== 'mqtt' && d.type !== 'iotistica');
+		if (nonMqttDests.length > 0) {
+			reasons.push(`unsupported destination types: ${nonMqttDests.map(d => d.type).join(', ')}`);
+		}
+
+		const mlSubs = subscriptions.filter(s => s.enabled && s.ml_dataset_id);
+		if (mlSubs.length > 0) {
+			reasons.push(`ML dataset bindings on ${mlSubs.length} subscription(s)`);
+		}
+
+		if (this.anomalyService) {
+			reasons.push('anomaly detection is active');
+		}
+
+		const deviceConfig = this.config as DevicePublishConfig;
+		const driftEndpoints = deviceConfig.endpoints.filter(e =>
+			e.driftOptions?.enabled === true,
+		);
+		if (driftEndpoints.length > 0) {
+			reasons.push(`schema drift enabled on ${driftEndpoints.length} endpoint(s)`);
+		}
+
+		return reasons;
+	}
+
 	private async onStop(): Promise<void> {
+		if (this.runtimeBridge) {
+			try {
+				this.runtimeBridge.shutdown();
+				this.logger.info('Native Rust runtime shutdown complete');
+			} catch (err) {
+				this.logger.error('Error shutting down native runtime', err);
+			}
+			this.runtimeBridge = null;
+		}
+
 		for (const device of this.devices) compactedReaders.delete(device);
 		await Promise.all(this.devices.map(device => device.stop()));
 
@@ -287,6 +506,23 @@ export class DevicePublish extends EventEmitter {
 	 * Get statistics for all devices (includes health status)
 	 */
 	public getStats(): Record<string, any> {
+		if (this.runtimeBridge) {
+			try {
+				const nativeStats = JSON.parse(this.runtimeBridge.getStats());
+				return {
+					_runtime: {
+						mode: this.effectiveMode,
+						requestedMode: this.requestedMode,
+						fallbackReason: this.fallbackReason,
+						restartRequired: this.nativeRestartRequired,
+					},
+					...nativeStats,
+				};
+			} catch {
+				return { _runtime: { mode: this.effectiveMode, error: 'failed to read native stats' } };
+			}
+		}
+
 		const stats: Record<string, any> = {};
 		const publishConfig = this.config as DevicePublishConfig;
 
@@ -295,6 +531,14 @@ export class DevicePublish extends EventEmitter {
 			const config = publishConfig.endpoints[i];
 			const name = config?.name || `device-${i + 1}`;
 			stats[name] = device.getRuntimeSnapshot(60000);
+		}
+
+		if (this.requestedMode !== 'legacy') {
+			stats._runtime = {
+				mode: this.effectiveMode,
+				requestedMode: this.requestedMode,
+				fallbackReason: this.fallbackReason,
+			};
 		}
 
 		return stats;
@@ -699,6 +943,24 @@ export class DevicePublish extends EventEmitter {
 	 * Called after destinations or subscriptions are created/updated/deleted via admin UI.
 	 */
 	public async reloadAllBindings(): Promise<void> {
+		if (this.runtimeBridge) {
+			const unsupported = this.checkUnsupportedNativeFeatures();
+			if (unsupported.length > 0) {
+				this.nativeRestartRequired = true;
+				this.logger.error(
+					`Configuration reload rejected: unsupported features detected (${unsupported.join('; ')}). ` +
+					'Restart required to switch runtime modes.',
+				);
+				return;
+			}
+			this.nativeRestartRequired = true;
+			this.logger.warn(
+				'Configuration reload in native runtime mode requires a restart. ' +
+				'Changes will take effect after agent restart.',
+			);
+			return;
+		}
+
 		await Promise.all(this.devices.map((device) => device.reloadBindings()));
 		this.logger.info('Reloaded publish bindings for all endpoints', { deviceCount: this.devices.length });
 	}
@@ -711,6 +973,21 @@ export class DevicePublish extends EventEmitter {
 	 * silently re-persist its old state on its next observe() call.
 	 */
 	public getDestinationHealthMap(): Map<number, boolean> {
+		if (this.runtimeBridge) {
+			try {
+				const health = JSON.parse(this.runtimeBridge.getHealth());
+				const map = new Map<number, boolean>();
+				for (const worker of health.workers ?? []) {
+					if (typeof worker.destination_id === 'number') {
+						map.set(worker.destination_id, worker.state === 'Connected');
+					}
+				}
+				return map;
+			} catch {
+				return new Map();
+			}
+		}
+
 		const merged = new Map<number, boolean>();
 		for (const device of this.devices) {
 			for (const [id, connected] of device.getDestinationHealthMap()) {

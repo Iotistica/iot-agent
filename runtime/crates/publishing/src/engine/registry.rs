@@ -396,7 +396,7 @@ pub struct ShutdownDestinationReport {
     pub clean_exit: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct WorkerSnapshot {
     pub destination_id: u32,
     pub snapshot: DeliverySnapshot,

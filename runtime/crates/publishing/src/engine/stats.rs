@@ -250,7 +250,7 @@ impl WorkerStats {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct DeliverySnapshot {
     pub destination_id: u32,
     pub destination_type: String,

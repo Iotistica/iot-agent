@@ -13,7 +13,8 @@ type UnixStream = std::net::TcpStream;
 
 // ── Consumer config ────────────────────────────────────────────────────────
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ConsumerConfig {
     pub endpoint_name: String,
     pub socket_addr: String,

@@ -149,6 +149,19 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
     test -s mqtt-publish.node && strip --strip-unneeded mqtt-publish.node && \
     node -e "require('./mqtt-publish.node')"
 
+# -- Build runtime-bridge addon (full Rust publish pipeline) --
+WORKDIR /app/modules/runtime-bridge
+
+COPY runtime/Cargo.toml runtime/Cargo.lock /app/runtime/
+COPY runtime/crates /app/runtime/crates
+COPY modules/runtime-bridge/package*.json ./
+RUN --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/app/runtime/target \
+    npm ci && \
+    OPENSSL_STATIC=1 npm run build && \
+    test -s runtime-bridge.node && strip --strip-unneeded runtime-bridge.node && \
+    node -e "require('./runtime-bridge.node')"
+
 # -- Build anomaly addon --
 WORKDIR /app/modules/anomaly
 
@@ -249,6 +262,9 @@ COPY --from=rust-builder --chown=agentuser:agentgroup /app/modules/publish/mqtt/
 
 # Copy anomaly detection engine addon (Rust), with JS fallback
 COPY --from=rust-builder --chown=agentuser:agentgroup /app/modules/anomaly/anomaly.node ./modules/anomaly/anomaly.node
+
+# Copy runtime bridge addon (Rust full publish pipeline), activated by RUNTIME_ENGINE=rust
+COPY --from=rust-builder --chown=agentuser:agentgroup /app/modules/runtime-bridge/runtime-bridge.node ./modules/runtime-bridge/runtime-bridge.node
 
 # Copy update scripts and entrypoint
 COPY bin/*.sh /app/bin/

@@ -1,0 +1,16 @@
+{
+  "name": "@iot-agent/runtime-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "main": "runtime-bridge.node",
+  "napi": {
+    "name": "runtime-bridge"
+  },
+  "scripts": {
+    "build": "napi build --release --cargo-cwd ../../runtime/crates/node-bridge --js false --dts false",
+    "build-debug": "napi build --cargo-cwd ../../runtime/crates/node-bridge --js false --dts false"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^2.18.0"
+  }
+}

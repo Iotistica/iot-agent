@@ -44,7 +44,8 @@ mod inner {
 
     const PUBLISH_TIMEOUT: Duration = Duration::from_secs(30);
 
-    #[derive(Clone)]
+    #[derive(Clone, serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
     pub struct MqttConfig {
         pub name: String,
         pub host: String,
